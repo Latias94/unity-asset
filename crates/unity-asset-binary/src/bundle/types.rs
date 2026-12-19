@@ -34,6 +34,7 @@ pub struct BundleLimits {
     pub max_node_size: usize,
     pub max_blocks: usize,
     pub max_nodes: usize,
+    /// A positive LRU budget retains at least the most recent block.
     pub cache_bytes: usize,
 }
 impl std::fmt::Debug for BundleLimits {
@@ -63,7 +64,7 @@ impl Default for BundleLimits {
             max_node_size: 2 << 30,
             max_blocks: 1 << 20,
             max_nodes: 1 << 20,
-            cache_bytes: 32 << 20,
+            cache_bytes: 128 << 20,
         }
     }
 }
@@ -71,6 +72,67 @@ impl Default for BundleLimits {
 pub(super) struct Cache {
     used: usize,
     items: VecDeque<(usize, Arc<[u8]>)>,
+}
+impl Cache {
+    fn insert(&mut self, index: usize, bytes: &Arc<[u8]>, budget: usize) {
+        if budget == 0 {
+            return;
+        }
+        while self.items.len() >= 128
+            || self
+                .used
+                .checked_add(bytes.len())
+                .is_none_or(|size| size > budget)
+        {
+            let Some((_, oldest)) = self.items.pop_back() else {
+                break;
+            };
+            self.used -= oldest.len();
+        }
+        self.used += bytes.len();
+        self.items.push_front((index, bytes.clone()));
+    }
+}
+#[test]
+fn oversized_single_block_cache() -> Result<()> {
+    let payload = [42; 1024];
+    let compressed = lz4_flex::block::compress(&payload);
+    let mut info = vec![0; 16];
+    info.extend(1u32.to_be_bytes());
+    info.extend(1024u32.to_be_bytes());
+    info.extend((compressed.len() as u32).to_be_bytes());
+    info.extend(2u16.to_be_bytes());
+    info.extend(1u32.to_be_bytes());
+    info.extend(0u64.to_be_bytes());
+    info.extend(1024u64.to_be_bytes());
+    info.extend(0u32.to_be_bytes());
+    info.extend(b"data\0");
+    let mut data = b"UnityFS\0".to_vec();
+    data.extend(6u32.to_be_bytes());
+    data.extend(b"5.x.x\x002018.4.0f1\0");
+    data.extend(((data.len() + 20 + info.len() + compressed.len()) as u64).to_be_bytes());
+    data.extend((info.len() as u32).to_be_bytes());
+    data.extend((info.len() as u32).to_be_bytes());
+    data.extend(64u32.to_be_bytes());
+    data.extend(info);
+    data.extend(compressed);
+    for cache_bytes in [64, 0] {
+        let bundle = AssetBundle::from_bytes_with_limits(
+            data.clone(),
+            BundleLimits {
+                cache_bytes,
+                ..Default::default()
+            },
+        )?;
+        let first = bundle.block(0)?;
+        assert_eq!(bundle.node_bytes(0)?, payload);
+        let second = bundle.block(0)?;
+        assert_eq!(Arc::ptr_eq(&first, &second), cache_bytes > 0);
+        let cache = bundle.cache.lock().unwrap();
+        assert_eq!(cache.items.len(), usize::from(cache_bytes > 0));
+        assert_eq!(cache.used, if cache_bytes > 0 { 1024 } else { 0 });
+    }
+    Ok(())
 }
 #[derive(Debug)]
 pub struct AssetBundle {
@@ -185,14 +247,7 @@ impl AssetBundle {
                 false,
             )?
             .into();
-        if bytes.len() <= self.limits.cache_bytes {
-            let mut c = cache();
-            while c.items.len() >= 128 || c.used + bytes.len() > self.limits.cache_bytes {
-                c.used -= c.items.pop_back().unwrap().1.len()
-            }
-            c.used += bytes.len();
-            c.items.push_front((i, bytes.clone()));
-        }
+        cache().insert(i, &bytes, self.limits.cache_bytes);
         Ok(bytes)
     }
     pub fn node_bytes(&self, i: usize) -> Result<Vec<u8>> {

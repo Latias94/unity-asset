@@ -219,7 +219,7 @@ impl<'a> Metadata<'a> {
             }
         }
         let native = match binary {
-            Some(bytes) => Native::read(bytes, defs.len(), header.version)?,
+            Some(bytes) => Native::read(bytes, defs.len(), header.version, header.table(12)?)?,
             None => None,
         };
         Ok(Self {
@@ -241,12 +241,7 @@ impl<'a> Metadata<'a> {
         if let Some(&i) = self.byval.get(&index) {
             return (Sig::Named(self.names[i].clone()), None);
         }
-        // A compact metadata export may use IL2CPP_TYPE_* tags directly.
-        let sig = u8::try_from(index)
-            .ok()
-            .and_then(Sig::primitive)
-            .unwrap_or(Sig::Unknown(index));
-        (sig, None)
+        (Sig::Unknown, None)
     }
     fn attributes(&self, image: &Image) -> Result<HashMap<u32, Attributes>> {
         let mut result = HashMap::<u32, Attributes>::new();
@@ -330,13 +325,7 @@ impl<'a> Metadata<'a> {
                         20
                     },
                 )?;
-                let base = if parent == NONE {
-                    None
-                } else if let (Sig::Named(name), _) = self.resolve(parent) {
-                    Some(name)
-                } else {
-                    None
-                };
+                let base = (parent != NONE).then(|| self.resolve(parent).0);
                 let generic = word(
                     row,
                     if legacy {
@@ -347,10 +336,12 @@ impl<'a> Metadata<'a> {
                         stride - 64
                     },
                 )?;
+                let mut arity = 0;
                 if generic != NONE {
                     let container = rows(containers, generic.saturating_mul(16), 16)?;
                     let start = word(container, 12)?;
                     let n = word(container, 4)?;
+                    arity = n as usize;
                     for p in rows(
                         parameters,
                         start.saturating_mul(16),
@@ -364,7 +355,7 @@ impl<'a> Metadata<'a> {
                 let token = word(row, if legacy { 8 } else { stride - 4 })?;
                 let mut def = Definition {
                     base,
-                    generic: generic != NONE,
+                    arity,
                     serializable: word(row, stride - 60)? & 0x2000 != 0
                         || attrs.get(&token).is_some_and(|a| a.serializable),
                     ..Default::default()
@@ -376,7 +367,7 @@ impl<'a> Metadata<'a> {
                 {
                     let index = word(field, 4)?;
                     let (mut sig, flags) = self.resolve(index);
-                    if matches!(sig, Sig::Unknown(_))
+                    if matches!(sig, Sig::Unknown)
                         && let Some(&ty) = defaults.get(&(start + j as u32))
                     {
                         sig = self.resolve(ty).0;

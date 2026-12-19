@@ -79,6 +79,8 @@ fn dll() -> Vec<u8> {
         ("UnityEngine", "GameObject"),
         ("System", "Object"),
         ("System", "NonSerializedAttribute"),
+        ("UnityEngine", "ScriptableObject"),
+        ("UnityEngine", "Matrix4x4"),
     ] {
         md.type_refs.push(TypeRefRow {
             type_name: md.strings.add(name),
@@ -93,6 +95,10 @@ fn dll() -> Vec<u8> {
         ("Stats", reference(5), 15, 0x2002),
         ("Mode", reference(6), 16, 1),
         ("Link", reference(8), 17, 0x2001),
+        ("Box`1", reference(8), 19, 0x2001),
+        ("GenericBase`1", reference(10), 20, 1),
+        ("Settings", token(TableId::TypeSpec, 1), 21, 1),
+        ("TransformData", reference(10), 23, 1),
     ] {
         md.type_defs.push(TypeDefRow {
             flags,
@@ -107,6 +113,17 @@ fn dll() -> Vec<u8> {
             method_list: 1,
         });
     }
+    for owner in [6, 7] {
+        md.generic_params.push(clrmeta::GenericParamRow {
+            number: 0,
+            flags: 0,
+            owner: token(TableId::TypeDef, owner),
+            name: md.strings.add("T"),
+        });
+    }
+    md.type_specs.push(clrmeta::TypeSpecRow {
+        signature: md.blobs.add(&[0x15, 0x12, 7 << 2, 1, 8]),
+    });
     md.nested_classes.push(NestedClassRow {
         nested_class: 3,
         enclosing_class: 2,
@@ -130,6 +147,11 @@ fn dll() -> Vec<u8> {
         ("value__", 6, &[8]),
         ("id", 6, &[8]),
         ("next", 6, &[0x12, 20]),
+        ("item", 6, &[0x13, 0]),
+        ("inherited", 6, &[0x13, 0]),
+        ("boxed", 6, &[0x15, 0x12, 6 << 2, 1, 8]),
+        ("after", 6, &[8]),
+        ("matrix", 6, &[0x11, 45]),
     ];
     for &(name, flags, sig) in fields {
         md.fields.push(FieldRow {
@@ -158,6 +180,8 @@ fn dll() -> Vec<u8> {
         (TableId::CustomAttribute, md.custom_attributes.len()),
         (TableId::Assembly, md.assemblies.len()),
         (TableId::NestedClass, md.nested_classes.len()),
+        (TableId::GenericParam, md.generic_params.len()),
+        (TableId::TypeSpec, md.type_specs.len()),
     ] {
         md.tables_header.set_row_count(table, len as u32);
     }
@@ -296,7 +320,7 @@ fn managed_layout_and_decode() -> Result<()> {
         link = link.get("next").unwrap();
     }
     assert_eq!(link.get("id").unwrap().as_i64(), Some(10));
-    assert_eq!(generator.generate_all().len(), 2);
+    assert_eq!(generator.generate_all().len(), 4);
     generator.bind_script(ScriptId([3; 16]), "Game", "Demo", "Player");
     let registry = generator.to_json_registry();
     for resolver in [&generator as &dyn SchemaResolver, &registry] {
@@ -313,12 +337,137 @@ fn managed_layout_and_decode() -> Result<()> {
         );
         assert!(
             resolver
-                .resolve_script(&key(), "Other", "Demo", "Player")?
+                .resolve_script(
+                    &SchemaKey {
+                        script_id: None,
+                        ..key()
+                    },
+                    "Other",
+                    "Demo",
+                    "Player"
+                )?
                 .is_none()
         );
     }
     Ok(())
 }
+#[test]
+fn scriptable_object_closed_generic_layout() -> Result<()> {
+    let mut generator = AssemblyTypeTreeGenerator::new(VERSION).with_builtin_tpk(false);
+    generator.load_dll(&dll())?;
+    for class in ["Link", "Missing", "GenericBase`1", "Box`1"] {
+        assert!(
+            generator
+                .resolve_script(&key(), "Game", "Demo", class)?
+                .is_none()
+        );
+    }
+    let schema = generator
+        .resolve_script(&key(), "Game", "Demo", "Settings")?
+        .unwrap();
+    assert_eq!(schema.coverage, SchemaCoverage::Complete);
+    let mut raw = vec![0; 32];
+    for number in [-13i32, 12345, 9876] {
+        raw.extend(number.to_le_bytes());
+    }
+    let mut reader = BinaryReader::new(&raw, Endian::Little);
+    let value = schema.tree.decode(&mut reader, Default::default())?;
+    assert_eq!(value.get("inherited").unwrap().as_i64(), Some(-13));
+    assert_eq!(
+        value.get("boxed").unwrap().get("item").unwrap().as_i64(),
+        Some(12345)
+    );
+    assert_eq!(value.get("after").unwrap().as_i64(), Some(9876));
+    assert_eq!(reader.remaining(), 0);
+    Ok(())
+}
+
+#[cfg(feature = "builtin-tpk")]
+#[test]
+fn builtin_header_policy_and_matrix_layout() -> Result<()> {
+    let mut generator = AssemblyTypeTreeGenerator::new(VERSION);
+    generator.load_dll(&dll())?;
+    let editor = SchemaKey {
+        mode: SchemaMode::Editor,
+        ..key()
+    };
+    assert!(
+        generator
+            .resolve_script(&editor, "Game", "Demo", "Settings")?
+            .is_some()
+    );
+    generator.set_use_builtin_tpk(false);
+    assert!(
+        generator
+            .resolve_script(&editor, "Game", "Demo", "Settings")
+            .is_err()
+    );
+    generator.set_use_builtin_tpk(true);
+    let tree = generator.generate("Game", "Demo.TransformData")?;
+    let registry = CompositeTypeTreeRegistry(vec![std::sync::Arc::new(generator)]);
+    assert!(
+        registry
+            .resolve_with_options(&editor, Some(("Game", "Demo", "Settings")), false)
+            .is_err()
+    );
+    let mesh = TpkTypeTreeRegistry::builtin()?
+        .resolve(&SchemaKey {
+            class_id: 43.into(),
+            script_id: None,
+            ..key()
+        })?
+        .unwrap();
+    fn matrix_names(tree: &TypeTree) -> Vec<&str> {
+        let matrix = tree
+            .nodes()
+            .iter()
+            .position(|node| node.type_name == "Matrix4x4f")
+            .unwrap();
+        tree.children(matrix)
+            .map(|index| tree.nodes()[index].name.as_str())
+            .collect()
+    }
+    assert_eq!(matrix_names(&tree).len(), 16);
+    assert_eq!(matrix_names(&tree), matrix_names(&mesh.tree));
+    Ok(())
+}
+
+#[test]
+fn script_registry_roundtrip() -> Result<()> {
+    let mut generator = AssemblyTypeTreeGenerator::new(VERSION);
+    generator.load_dll(&dll())?;
+    generator.bind_script(ScriptId([3; 16]), "Game", "Demo", "Actor");
+    let mut bytes = Vec::new();
+    generator.to_json_registry().to_writer(&mut bytes)?;
+    let registry = JsonTypeTreeRegistry::from_reader(bytes.as_slice())?;
+    let unbound = SchemaKey {
+        script_id: None,
+        ..key()
+    };
+    assert!(registry.resolve(&unbound)?.is_none());
+    for (class, last) in [("Actor", "baseId"), ("Settings", "after")] {
+        let script = registry
+            .resolve_script(&unbound, "Game.DLL", "Demo", class)?
+            .unwrap();
+        assert_eq!(script.coverage, SchemaCoverage::Complete);
+        assert_eq!(field_names(&script.tree).last(), Some(&last));
+    }
+    let by_id = registry
+        .resolve_script(&key(), "Game", "Demo", "Settings")?
+        .unwrap();
+    assert_eq!(field_names(&by_id.tree).last(), Some(&"baseId"));
+    let other = SchemaKey {
+        unity_version: "2021.3.0f1".into(),
+        ..key()
+    };
+    assert!(
+        registry
+            .resolve_script(&other, "Game", "Demo", "Actor")?
+            .is_none()
+    );
+    Ok(())
+}
+
 fn metadata(version: u32) -> Vec<u8> {
     let mut heap = vec![0];
     let mut text = |s: &str| {
@@ -457,6 +606,20 @@ fn metadata_layouts() -> Result<()> {
     Ok(())
 }
 #[test]
+fn small_unresolved_type_index_truncates_the_layout() -> Result<()> {
+    let mut data = metadata(29);
+    let fields = u32::from_le_bytes(data[96..100].try_into().unwrap()) as usize;
+    put(&mut data, fields + 16, 8);
+    let mut generator = AssemblyTypeTreeGenerator::new(VERSION);
+    generator.load_il2cpp_metadata(&data)?;
+    let schema = generator
+        .resolve_script(&key(), "Game", "Demo", "Player")?
+        .unwrap();
+    assert_eq!(schema.coverage, SchemaCoverage::Partial);
+    assert_eq!(field_names(&schema.tree).last(), Some(&"baseId"));
+    Ok(())
+}
+#[test]
 fn native_type_signatures_and_visibility() -> Result<()> {
     let mut native = vec![0; 512];
     // PE32 image base + first section RVA. Each pointer targets an Il2CppType.
@@ -510,7 +673,7 @@ fn load_game_layouts() -> Result<()> {
     std::fs::write(managed.join("Game.dll"), dll())?;
     let mut generator = AssemblyTypeTreeGenerator::new(VERSION);
     generator.load_game_dir(root.path())?;
-    assert_eq!(generator.generate_all().len(), 2);
+    assert_eq!(generator.generate_all().len(), 4);
     let dir = data.join("il2cpp_data/Metadata");
     std::fs::create_dir_all(&dir)?;
     std::fs::write(dir.join("global-metadata.dat"), metadata(29))?;
