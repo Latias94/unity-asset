@@ -116,9 +116,13 @@ fn external_tpk() -> Result<()> {
     Ok(())
 }
 mod containers;
+#[cfg(feature = "typetree-gen")]
+mod generator;
 mod registries;
 mod schema;
 mod serialized;
+#[cfg(feature = "unitycn")]
+mod unitycn;
 
 #[test]
 fn known_texture_and_owned_input() -> Result<()> {

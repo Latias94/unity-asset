@@ -7,6 +7,9 @@ impl AssetBundle {
     pub fn from_bytes(data: Vec<u8>) -> Result<Self> {
         Self::from_view(data.into())
     }
+    pub fn from_bytes_with_limits(data: Vec<u8>, limits: BundleLimits) -> Result<Self> {
+        Self::parse(data.into(), limits)
+    }
     pub fn from_view(data: DataView) -> Result<Self> {
         Self::parse(data, BundleLimits::default())
     }
@@ -26,6 +29,18 @@ impl AssetBundle {
         if header.signature != "UnityFS" {
             header.extra = r.u8()?
         }
+        #[cfg(feature = "unitycn")]
+        let (decryptor, limits) = {
+            let mut limits = limits;
+            let key = limits.unitycn_key.take();
+            let decryptor = if header.flags & header.encryption_mask() != 0 {
+                Some(ArchiveStorageDecryptor::parse(&mut r, key)?)
+            } else {
+                None
+            };
+            (decryptor, limits)
+        };
+        #[cfg(not(feature = "unitycn"))]
         if header.flags & header.encryption_mask() != 0 {
             return Err(Error::unsupported("encrypted bundle"));
         }
@@ -49,6 +64,19 @@ impl AssetBundle {
             r.align(16)?
         }
         let body = data.subview(r.position()..end)?;
+        #[cfg(feature = "unitycn")]
+        let decrypted;
+        #[cfg(feature = "unitycn")]
+        let info = if header.flags & 0x100 != 0
+            && header.flags & 63 != 0
+            && let Some(d) = &decryptor
+        {
+            check_limit("encrypted block info", info.len(), limits.max_block_size)?;
+            decrypted = d.decrypt_block(info, 0)?;
+            &decrypted[..]
+        } else {
+            info
+        };
         let bytes = Codec::from_flags(header.flags)?.decode(
             info,
             Some(raw),
@@ -104,6 +132,8 @@ impl AssetBundle {
             header,
             blocks,
             nodes,
+            #[cfg(feature = "unitycn")]
+            decryptor,
             data: body,
             limits,
             cache: Default::default(),
@@ -174,6 +204,8 @@ impl AssetBundle {
         }];
         Ok(Self {
             header,
+            #[cfg(feature = "unitycn")]
+            decryptor: None,
             data,
             blocks,
             nodes,

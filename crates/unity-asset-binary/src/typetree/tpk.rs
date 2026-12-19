@@ -29,6 +29,33 @@ pub struct TpkTypeTreeRegistry {
     cache: Mutex<HashMap<u16, Arc<TypeTree>>>,
 }
 impl TpkTypeTreeRegistry {
+    /// Shared class database and compiled tree cache.
+    #[cfg(feature = "builtin-tpk")]
+    pub fn builtin() -> Result<&'static Self> {
+        static TPK: std::sync::OnceLock<std::result::Result<TpkTypeTreeRegistry, String>> =
+            std::sync::OnceLock::new();
+        TPK.get_or_init(|| {
+            Self::from_bytes(include_bytes!("../../resources/lzma.tpk")).map_err(|e| e.to_string())
+        })
+        .as_ref()
+        .map_err(|e| Error::format(format!("embedded TPK: {e}")))
+    }
+    /// Stable order, including classes removed in recent releases.
+    pub fn class_ids(&self) -> Vec<i32> {
+        let mut ids: Vec<_> = self.classes.keys().copied().collect();
+        ids.sort_unstable();
+        ids
+    }
+    /// Newest available schema, preferring release over editor at the same version.
+    pub fn resolve_latest(&self, class_id: i32) -> Option<TypeTree> {
+        let root = self
+            .classes
+            .get(&class_id)?
+            .values()
+            .rev()
+            .find_map(|r| r.release.or(r.editor))?;
+        self.build(root).ok().map(|tree| (*tree).clone())
+    }
     pub fn from_path(path: impl AsRef<Path>) -> Result<Self> {
         Self::from_bytes(&std::fs::read(path)?)
     }

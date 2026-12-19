@@ -25,7 +25,7 @@ impl TreeBlob {
                 return Err(Error::format("missing mhtt"));
             }
             blob.version = payload.u32()?;
-            blob.tree = Some(Arc::new(read_blob(&mut payload, blob.version, common)?));
+            blob.tree = read_blob(&mut payload, blob.version, common)?;
             for _ in 0..payload.count(16)? {
                 blob.ref_hashes.push(payload.array()?)
             }
@@ -33,11 +33,11 @@ impl TreeBlob {
                 return Err(Error::format("unexpected mhtt trailer"));
             }
         } else {
-            blob.tree = Some(Arc::new(if v == 10 || v >= 12 {
+            blob.tree = if v == 10 || v >= 12 {
                 read_blob(r, v, common)?
             } else {
-                legacy(r, v)?
-            }));
+                Some(Arc::new(legacy(r, v)?))
+            };
         }
         Ok(blob)
     }
@@ -100,7 +100,11 @@ impl TreeBlob {
         Ok(Some(Arc::new(TypeTree::new(nodes)?)))
     }
 }
-fn read_blob(r: &mut BinaryReader, v: u32, common: &CommonStrings) -> Result<TypeTree> {
+fn read_blob(
+    r: &mut BinaryReader,
+    v: u32,
+    common: &CommonStrings,
+) -> Result<Option<Arc<TypeTree>>> {
     let count = check_limit("nodes", r.count(if v >= 19 { 32 } else { 24 })?, 1 << 20)?;
     let len = r.u32()? as usize;
     let mut nodes = Vec::new();
@@ -122,6 +126,9 @@ fn read_blob(r: &mut BinaryReader, v: u32, common: &CommonStrings) -> Result<Typ
         nodes.push((n, offsets));
     }
     let strings = r.read_slice(len)?;
+    if count == 0 {
+        return Ok(None);
+    }
     let resolve = |offset: u32| -> Result<String> {
         if offset & 0x80000000 != 0 {
             return common
@@ -150,7 +157,7 @@ fn read_blob(r: &mut BinaryReader, v: u32, common: &CommonStrings) -> Result<Typ
             .collect::<Result<_>>()?,
     )?;
     tree.strings = strings.into();
-    Ok(tree)
+    Ok(Some(Arc::new(tree)))
 }
 fn legacy(r: &mut BinaryReader, v: u32) -> Result<TypeTree> {
     let mut pending = vec![1];

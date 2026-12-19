@@ -26,17 +26,39 @@ pub struct BlockInfo {
     pub start: usize,
     pub(super) lock: Mutex<()>,
 }
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct BundleLimits {
+    #[cfg(feature = "unitycn")]
+    pub unitycn_key: Option<[u8; 16]>,
     pub max_block_size: usize,
     pub max_node_size: usize,
     pub max_blocks: usize,
     pub max_nodes: usize,
     pub cache_bytes: usize,
 }
+impl std::fmt::Debug for BundleLimits {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BundleLimits")
+            .field("max_block_size", &self.max_block_size)
+            .field("max_node_size", &self.max_node_size)
+            .field("max_blocks", &self.max_blocks)
+            .field("max_nodes", &self.max_nodes)
+            .field("cache_bytes", &self.cache_bytes)
+            .finish_non_exhaustive()
+    }
+}
+#[cfg(feature = "unitycn")]
+impl BundleLimits {
+    pub fn with_unitycn_key(mut self, key: [u8; 16]) -> Self {
+        self.unitycn_key = Some(key);
+        self
+    }
+}
 impl Default for BundleLimits {
     fn default() -> Self {
         Self {
+            #[cfg(feature = "unitycn")]
+            unitycn_key: None,
             max_block_size: crate::compression::MAX_OUTPUT,
             max_node_size: 2 << 30,
             max_blocks: 1 << 20,
@@ -52,6 +74,8 @@ pub(super) struct Cache {
 }
 #[derive(Debug)]
 pub struct AssetBundle {
+    #[cfg(feature = "unitycn")]
+    pub(super) decryptor: Option<super::ArchiveStorageDecryptor>,
     pub header: BundleHeader,
     pub(super) nodes: Vec<DirectoryNode>,
     pub(super) blocks: Vec<BlockInfo>,
@@ -141,6 +165,18 @@ impl AssetBundle {
             }
         }
         let src = &self.data[b.offset..b.offset + b.compressed_size];
+        #[cfg(feature = "unitycn")]
+        let decrypted;
+        #[cfg(feature = "unitycn")]
+        let src = if b.flags & 0x100 != 0
+            && let Some(d) = &self.decryptor
+        {
+            check_limit("encrypted block", src.len(), self.limits.max_block_size)?;
+            decrypted = d.decrypt_block(src, i)?;
+            &decrypted[..]
+        } else {
+            src
+        };
         let bytes: Arc<[u8]> = CompressionCodec::from_flags(b.flags.into())?
             .decode(
                 src,
