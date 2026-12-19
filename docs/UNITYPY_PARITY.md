@@ -14,6 +14,10 @@ This table describes the Rust SDK and CLI behavior for common UnityPy workflows.
 | Editor YAML | `YamlScanner` handles metadata. `YamlDocument` retains source spans from `granit-parser` and patches individual fields. | The last duplicate key wins in the projection. Regenerating a body may drop shadowed keys or comments. |
 | Built-in and generated schemas | Embedded lzma.tpk fallback, pure Rust .NET and IL2CPP generation, 389 generated class views and typed pointers. | The latest schema determines accessor names. Object data still uses its file schema. |
 | Decode media | 76/76 texture formats, Switch swizzle, tight sprites, CompressedMesh, renderer OBJ with MTL and textures, ShaderLab, fonts, video, JSON and TextAsset bytes. | Texture editing writes one base mip with raw or supported compressed formats (26 compressed encoders). |
-| Audio | Pure Rust FSB5 Vorbis to WAV or lossless Ogg, PCM, IMA ADPCM and MPEG to WAV. | Unsupported FSB5 codecs yield an extracted bank. Invalid input reports a decode error. |
+| Audio | Pure Rust FSB5 Vorbis to WAV or lossless Ogg, PCM, IMA ADPCM and MPEG to WAV. | Both formats preserve unsupported FSB5 banks as `.fsb` with status `extracted_container`. Invalid input reports a decode error. |
+
+Renderer dry runs decode meshes and linked textures and list the MTL and PNG paths in `related`. Resume checks external stream fingerprints. Empty material slots select `__default__`. Unknown font data uses `.bin`.
+
+For MonoBehaviour JSON, `partial` means the export includes only fields covered by the available script schema. The manifest records a reason. Complete script layouts produce `decoded`.
 
 The CLI integration suite checks the bundled banner and audio streams, atlas crops, signed IDs, the 724-vertex mesh, and binary and YAML edits. The [media table](../README.md#media-export) lists output formats. The isolated [search workspace](../tools/search/) has separate tests and release ownership.

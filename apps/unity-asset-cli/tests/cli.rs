@@ -8,6 +8,10 @@ use std::{
 use tempfile::tempdir;
 use unity_asset_binary::AssetBundle;
 
+#[cfg(feature = "decode")]
+mod media;
+mod scripts;
+
 fn samples() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/samples")
 }
@@ -347,30 +351,7 @@ fn decoded_media_matches_real_samples() {
 // A stripped v17 TextAsset. The tiny external tree also exercises decoding when
 // metadata contains no embedded schema and the script contains arbitrary bytes.
 fn text_fixture(dir: &Path) -> (PathBuf, PathBuf) {
-    let mut meta = b"2020.3.0f1\0".to_vec();
-    meta.extend(19i32.to_le_bytes());
-    meta.push(0);
-    meta.extend(1i32.to_le_bytes());
-    meta.extend(49i32.to_le_bytes());
-    meta.extend([0, 255, 255]);
-    meta.extend([0; 16]);
-    meta.extend(1i32.to_le_bytes());
-    meta.resize(meta.len().next_multiple_of(4), 0);
-    meta.extend((-42i64).to_le_bytes());
-    meta.extend([0; 4]);
-    meta.extend(8u32.to_le_bytes());
-    meta.extend([0; 13]);
-    let offset = (20 + meta.len()).next_multiple_of(16);
-    let mut file = Vec::new();
-    for n in [meta.len(), offset + 8, 17, offset] {
-        file.extend((n as u32).to_be_bytes())
-    }
-    file.extend([0; 4]);
-    file.extend(meta);
-    file.resize(offset, 0);
-    file.extend(b"\x03\0\0\0old\0");
-    let path = dir.join("text.assets");
-    fs::write(&path, file).unwrap();
+    let path = asset_fixture(dir, &[(49, b"\x03\0\0\0old\0".to_vec())], &[]);
     let registry = dir.join("text.json");
     fs::write(&registry,serde_json::json!({"schema":2,"entries":[{"class_id":49,"type_tree":{"nodes":[
         {"type_name":"TextAsset","name":"Base"}, {"type_name":"string","name":"m_Script","level":1}
@@ -827,36 +808,82 @@ fn vorbis_and_texture_commands() {
             .is_some_and(|data| !data.is_empty())
     );
 }
+fn asset_fixture(dir: &Path, objects: &[(i32, Vec<u8>)], scripts: &[i64]) -> PathBuf {
+    let mut meta = b"2020.3.0f1\0".to_vec();
+    meta.extend(19i32.to_le_bytes());
+    meta.push(0);
+    let count = objects.len() as u32;
+    meta.extend(count.to_le_bytes());
+    let mut script = 0i16;
+    for (id, _) in objects {
+        meta.extend(id.to_le_bytes());
+        meta.push(0);
+        if *id == 114 {
+            meta.extend(script.to_le_bytes());
+            script += 1;
+            meta.extend([script as u8; 16]);
+        } else {
+            meta.extend((-1i16).to_le_bytes());
+        }
+        meta.extend([0; 16]);
+    }
+    meta.extend(count.to_le_bytes());
+    meta.resize(meta.len().next_multiple_of(4), 0);
+    let mut data = Vec::new();
+    for (index, (_, bytes)) in objects.iter().enumerate() {
+        data.resize(data.len().next_multiple_of(8), 0);
+        meta.extend((index as i64 - 42).to_le_bytes());
+        meta.extend((data.len() as u32).to_le_bytes());
+        meta.extend((bytes.len() as u32).to_le_bytes());
+        meta.extend((index as i32).to_le_bytes());
+        data.extend_from_slice(bytes);
+    }
+    meta.extend((scripts.len() as u32).to_le_bytes());
+    for path in scripts {
+        meta.extend([0; 4]);
+        meta.extend(path.to_le_bytes());
+    }
+    meta.extend([0; 9]);
+    let offset = (20 + meta.len()).next_multiple_of(16);
+    let mut file = Vec::new();
+    for size in [meta.len(), offset + data.len(), 17, offset] {
+        file.extend((size as u32).to_be_bytes());
+    }
+    file.extend([0; 4]);
+    file.extend(meta);
+    file.resize(offset, 0);
+    file.extend(data);
+    let path = dir.join("text.assets");
+    fs::write(&path, file).unwrap();
+    path
+}
+
+fn sized(bytes: &[u8]) -> Vec<u8> {
+    let mut data = (bytes.len() as u32).to_le_bytes().to_vec();
+    data.extend(bytes);
+    data.resize(data.len().next_multiple_of(4), 0);
+    data
+}
+
 #[cfg(feature = "decode")]
 #[test]
 fn shader_font_and_mono_export() {
-    for (id, class, field, extension) in [
-        (48i32, "Shader", "m_Script", "shader"),
-        (128, "Font", "m_FontData", "ttf"),
-        (114, "MonoBehaviour", "m_Name", "json"),
+    for (id, class, field, data, extension) in [
+        (48, "Shader", "m_Script", &b"old"[..], "shader"),
+        (128, "Font", "m_FontData", b"\0\x01\0\0font", "ttf"),
+        (128, "Font", "m_FontData", b"old", "bin"),
+        (114, "MonoBehaviour", "m_Name", b"old", "json"),
     ] {
         let dir = tempdir().unwrap();
-        let (path, registry) = text_fixture(dir.path());
-        let mut file = fs::read(&path).unwrap();
-        let position = file
-            .windows(4)
-            .position(|bytes| bytes == 49i32.to_le_bytes())
-            .unwrap();
-        file[position..position + 4].copy_from_slice(&id.to_le_bytes());
-        if id == 114 {
-            file.splice(position + 7..position + 7, [1; 16]);
-            for start in [0, 4, 12] {
-                let size = u32::from_be_bytes(file[start..start + 4].try_into().unwrap());
-                file[start..start + 4].copy_from_slice(&(size + 16).to_be_bytes());
-            }
-        }
-        fs::write(&path, file).unwrap();
+        let path = asset_fixture(dir.path(), &[(id, sized(data))], &[]);
+        let registry = dir.path().join("registry.json");
         let field_type = if id == 128 { "TypelessData" } else { "string" };
         let schema = serde_json::json!({"schema":2,"entries":[{"class_id":id,"type_tree":{"nodes":[
             {"type_name":class,"name":"Base"},
             {"type_name":field_type,"name":field,"level":1,"meta_flags":16384}
         ]}}]});
         fs::write(&registry, schema.to_string()).unwrap();
+        let out = dir.path().join("out");
         run(
             "export",
             &path,
@@ -866,12 +893,27 @@ fn shader_font_and_mono_export() {
                 "--typetree-registry",
                 name(&registry),
                 "-o",
-                name(&dir.path().join("out")),
+                name(&out),
             ],
         );
-        let row = &report(&dir.path().join("out"))[0];
-        assert_eq!(row["status"], "decoded");
+        let row = &report(&out)[0];
+        if id == 114 {
+            assert_eq!(row["status"], "partial");
+            assert!(
+                row["reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("partial script schema")
+            );
+        } else {
+            assert_eq!(row["status"], "decoded");
+        }
         assert_eq!(output(row).extension().unwrap(), extension);
-        assert!(fs::read_to_string(output(row)).unwrap().contains("old"));
+        assert!(
+            fs::read(output(row))
+                .unwrap()
+                .windows(data.len())
+                .any(|window| window == data)
+        );
     }
 }

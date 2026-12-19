@@ -33,6 +33,47 @@ fn replace_streamed_banner() -> Result<()> {
     Ok(())
 }
 #[test]
+fn switch_image_requires_layout() -> Result<()> {
+    use decode::texture::TextureEncodeOptions;
+    let mut class = UnityClass::new(28, "Texture2D");
+    class.set("m_Width", 4);
+    class.set("m_Height", 4);
+    class.set("m_TextureFormat", 4);
+    class.set("image data", UnityValue::Bytes(vec![42]));
+    let mut blob = vec![0; 12];
+    blob[8] = 1;
+    class.set("m_PlatformBlob", UnityValue::Bytes(blob.clone()));
+    let image = decode_texture2d(
+        &(0..64).collect::<Vec<_>>(),
+        4,
+        4,
+        TextureFormat::RGBA32,
+        false,
+    )?;
+    let mut texture = typed::Texture2DMut::new(&mut class)?;
+    assert!(
+        texture
+            .set_image(&image, TextureFormat::RGBA32, &Default::default())
+            .is_err()
+    );
+    assert_eq!(
+        texture.as_ref().image_data().unwrap().as_bytes(),
+        Some(&[42][..])
+    );
+    let mut options = TextureEncodeOptions {
+        platform: 38,
+        platform_blob: Some(blob),
+        ..Default::default()
+    };
+    texture.set_image(&image, TextureFormat::RGBA32, &options)?;
+    options.platform_blob.as_mut().unwrap()[8] = 2;
+    texture.set_image(&image, TextureFormat::RGBA32, &options)?;
+    let decoded = Texture2D::from_class(&class)?.with_platform(38);
+    assert_eq!(decoded.platform_blob, options.platform_blob);
+    assert_eq!(decoded.decode_to_image(None)?, image);
+    Ok(())
+}
+#[test]
 fn renderer_links() -> Result<()> {
     let mut env = Environment::new();
     let scene = r#"%YAML 1.1
@@ -45,7 +86,7 @@ GameObject:
 --- !u!23 &2
 MeshRenderer:
   m_GameObject: {fileID: 1}
-  m_Materials: [{fileID: 5}]
+  m_Materials: [{fileID: 5}, {fileID: 0}]
 --- !u!33 &3
 MeshFilter:
   m_Mesh: {fileID: 4}
@@ -57,7 +98,10 @@ Mesh:
     m_Channels: [{stream: 0, offset: 0, format: 0, dimension: 3}]
     m_DataSize: [0,0,0,0,0,0,0,0,0,0,0,0,0,0,128,63,0,0,0,0,0,0,0,0,0,0,0,0,0,0,128,63,0,0,0,0]
   m_IndexBuffer: [0,0,1,0,2,0]
-  m_SubMeshes: [{firstByte: 0, indexCount: 3, topology: 0, vertexCount: 3}]
+  m_SubMeshes:
+  - {firstByte: 0, indexCount: 3, topology: 0, vertexCount: 3}
+  - {firstByte: 0, indexCount: 3, topology: 0, vertexCount: 3}
+  - {firstByte: 0, indexCount: 3, topology: 0, vertexCount: 3}
 --- !u!21 &5
 Material:
   m_Name: Red
@@ -89,6 +133,9 @@ Texture2D:
         .find_map(|line| line.strip_prefix("usemtl "))
         .unwrap();
     assert!(mtl.contains(&format!("newmtl {material}\n")));
+    assert!(material.starts_with("Red_"));
+    assert_eq!(mtl.matches("newmtl __default__\n").count(), 1);
+    assert_eq!(obj.matches("usemtl __default__\nf 3 2 1").count(), 2);
     let png = mtl
         .lines()
         .find_map(|line| line.strip_prefix("map_Kd "))

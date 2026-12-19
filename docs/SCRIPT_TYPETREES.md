@@ -8,13 +8,16 @@ The typetree-gen feature enables the pure Rust AssemblyTypeTreeGenerator. The en
 
 ~~~sh
 unity-asset inspect-object game.assets --managed-dir Game_Data/Managed --path-id 42 --strict --json
-unity-asset dump-typetree-registry --managed-dir Game_Data/Managed -o managed.json
+unity-asset dump-typetree-registry --managed-dir Game_Data/Managed --unity-version 2022.3.48f1 -o managed.json
+unity-asset dump-typetree-registry game.assets --managed-dir Game_Data/Managed -o combined.json
 unity-asset dump-typetree-registry --il2cpp-metadata global-metadata.dat --il2cpp-binary GameAssembly.dll -o scripts.json
 unity-asset dump-typetree-registry game.assets -o embedded.json
 unity-asset list-objects game.assets --typetree-registry embedded.json --json
 ~~~
 
-The dump command accepts an optional asset input when an assembly source is provided. Schema 2 entries include class_id, mode and type_tree.nodes. Embedded schemas retain unity_version and script_id when available. Assembly dumps label generated trees by assembly and full_name. Use the original assembly inputs for name-based resolution. The generic JSON reader matches script IDs and class IDs, so a multi-script dump requires explicit script ID bindings before reuse as a class registry.
+With `--managed-dir` or `--il2cpp-metadata`, the dump command generates release layouts for each distinct Unity version in the input assets. Supply `--unity-version <VER>` to select one version explicitly. With no version information the default is `2021.3.0f1`. Embedded trees keep their original version, mode and script ID. The `--no-builtin-tpk` flag also disables built-in headers during generation.
+
+Generated schema 2 entries retain `assembly`, `full_name`, `unity_version` and `coverage`. Reload a dump with `--typetree-registry combined.json` to resolve each script by its MonoScript identity. A partial layout stays partial after reloading.
 
 ## Resolving a script
 

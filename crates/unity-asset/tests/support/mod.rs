@@ -5,11 +5,14 @@ pub fn sample() -> PathBuf {
 }
 /// Minimal v17 file with no embedded schema, one negative ID and a PPtr.
 pub fn opaque() -> Vec<u8> {
+    opaque_class(49)
+}
+pub fn opaque_class(class_id: i32) -> Vec<u8> {
     let mut m = b"2022.3.0f1\0".to_vec();
     m.extend(19i32.to_le_bytes());
     m.push(0);
     m.extend(1i32.to_le_bytes());
-    m.extend(49i32.to_le_bytes());
+    m.extend(class_id.to_le_bytes());
     m.extend([0, 255, 255]);
     m.extend([0; 16]);
     m.extend(1i32.to_le_bytes());
