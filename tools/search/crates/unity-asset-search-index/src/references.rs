@@ -103,6 +103,7 @@ impl SearchIndex {
             }
             hits.push(ReferenceHit {
                 location: Location {
+                    bundle_file_index: None,
                     path: source_path.clone(),
                     guid: source_guid,
                     file_id: None,
@@ -159,6 +160,7 @@ pub(crate) fn stable_id_for(guid: Option<&str>, path: &str, file_id: Option<i64>
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct ContextKey {
+    bundle_file_index: Option<u32>,
     doc_file_id: Option<i64>,
     doc_class_id: Option<u32>,
     object_name: Option<String>,
@@ -175,6 +177,7 @@ pub(crate) fn group_reference_contexts_and_objects(
     let mut locations = Vec::new();
     for ctx in contexts {
         let key = ContextKey {
+            bundle_file_index: ctx.bundle_file_index,
             doc_file_id: ctx.doc_file_id,
             doc_class_id: ctx.doc_class_id,
             object_name: ctx.object_name.clone(),
@@ -198,6 +201,7 @@ pub(crate) fn group_reference_contexts_and_objects(
         let file_id = base.doc_file_id;
         if binary {
             locations.push(ReferenceContext {
+                bundle_file_index: base.bundle_file_index,
                 doc_file_id: file_id,
                 doc_class_id: base.doc_class_id,
                 object_name: base.object_name.clone(),
@@ -207,11 +211,17 @@ pub(crate) fn group_reference_contexts_and_objects(
                 source_column: None,
             });
         }
+        let mut stable_id = stable_id_for(source_guid, source_path, file_id);
+        if let Some(node) = base.bundle_file_index {
+            stable_id.push_str(&format!("@bundle:{node}"));
+        }
         objects.push(ReferenceObject {
+            bundle_file_index: base.bundle_file_index,
             doc_file_id: file_id,
             doc_class_id: base.doc_class_id,
-            stable_id: stable_id_for(source_guid, source_path, file_id),
+            stable_id,
             location: Location {
+                bundle_file_index: base.bundle_file_index,
                 path: source_path.to_owned(),
                 guid: source_guid.map(str::to_owned),
                 file_id,

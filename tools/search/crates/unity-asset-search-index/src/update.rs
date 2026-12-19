@@ -67,7 +67,13 @@ impl SearchIndex {
             succeeded: false,
         };
         let writers = lease.writers.as_mut().expect("active lease");
-        let full = full || writers.needs_rebuild || self.options_changed();
+        let full = full
+            || writers.needs_rebuild
+            || self.snapshot().state.options_changed(
+                inner.options,
+                &paths.project_root,
+                &paths.scan_roots,
+            );
         let operation = if full {
             "full_scan_full"
         } else if changed.is_some() {
@@ -115,6 +121,8 @@ impl SearchIndex {
             old.state.clone()
         };
         next.options = inner.options;
+        next.project_root.clone_from(&paths.project_root);
+        next.scan_roots.clone_from(&paths.scan_roots);
         next.generation = w
             .generation
             .checked_add(1)
@@ -171,7 +179,7 @@ impl SearchIndex {
             next.files.insert(file.rel_path.clone(), file.fingerprint);
             progress.inc_processed(1);
         }
-        if full || !removed.is_empty() || !files.is_empty() {
+        if full || old.state.generation == 0 || !removed.is_empty() || !files.is_empty() {
             progress.set_phase(4, false, 0);
             w.generation = next.generation;
             state::commit(&paths.state_path, &next, &mut w.writer, &mut w.refs_writer)?;
@@ -190,6 +198,8 @@ impl SearchIndex {
         let present =
             scan::detect_project_ignore_files(&paths.project_root, &scan::supported_ignore_files());
         let mut status = inner.status.lock().unwrap();
+        status.project_root.clone_from(&paths.project_root);
+        status.scan_roots.clone_from(&paths.scan_roots);
         status.project_ignore_files_present = present;
         status.last_scan_ms = Some(scan_ms);
         status.last_index_duration_ms = Some(start.elapsed().as_millis());

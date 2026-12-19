@@ -125,6 +125,7 @@ impl Hierarchy {
     fn context(&self, id: PathId, class: ClassId, name: Option<&str>) -> ReferenceContext {
         let go = self.owners.get(&id).copied().unwrap_or(id);
         ReferenceContext {
+            bundle_file_index: None,
             doc_file_id: (!id.is_null()).then_some(id.0),
             doc_class_id: class.0.try_into().ok(),
             object_name: self

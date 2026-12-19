@@ -5,18 +5,35 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     io::Write,
-    path::Path,
+    path::{Path, PathBuf},
 };
 use tantivy::{Index, IndexWriter};
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct IndexState {
     pub(crate) generation: u64,
+    #[serde(default)]
+    pub(crate) project_root: PathBuf,
+    #[serde(default)]
+    pub(crate) scan_roots: Vec<PathBuf>,
     pub(crate) dependents: BTreeMap<String, BTreeSet<String>>,
     #[serde(default)]
     pub(crate) options: SearchIndexOptions,
     pub(crate) files: BTreeMap<String, Fingerprint>,
     #[serde(default)]
     pub(crate) scripts: BTreeMap<String, ScriptGuidEntry>,
+}
+
+impl IndexState {
+    pub(crate) fn options_changed(
+        &self,
+        options: SearchIndexOptions,
+        project: &Path,
+        roots: &[PathBuf],
+    ) -> bool {
+        // A fresh index still permits an initial path-only request.
+        self.options != options
+            || (self.generation != 0 && (self.project_root != project || self.scan_roots != roots))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -33,7 +50,15 @@ pub(crate) struct ScriptGuidEntry {
 pub(crate) fn load(path: &Path, main: &Index, refs: &Index) -> Result<(IndexState, bool)> {
     let a = main.load_metas()?.payload;
     let b = refs.load_metas()?.payload;
-    let state = match fs::read(path) {
+    // A matching v3 pair is safe to read with --no-auto-reindex. Its missing
+    // scope forces a rebuild on the first update, including path-only updates.
+    let manifest = match fs::read(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && a.is_some() && a == b => {
+            fs::read(path.with_file_name("state-v3.json"))
+        }
+        result => result,
+    };
+    let state = match manifest {
         Ok(bytes) => serde_json::from_slice::<IndexState>(&bytes).ok(),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && a.is_none() && b.is_none() => {
             return Ok((IndexState::default(), false));
@@ -41,10 +66,11 @@ pub(crate) fn load(path: &Path, main: &Index, refs: &Index) -> Result<(IndexStat
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(e.into()),
     };
-    if let Some(state) = state {
-        if a == b && a == Some(state.generation.to_string()) {
-            return Ok((state, false));
-        }
+    if let Some(state) = state
+        && a == b
+        && a == Some(state.generation.to_string())
+    {
+        return Ok((state, false));
     }
     // Start above both durable commits, even when the manifest was lost.
     let generation = [a, b]
