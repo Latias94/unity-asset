@@ -1,5 +1,6 @@
 //! Sprite render data, atlas lookup and top-left-origin image extraction.
-use crate::{Result, UnityAssetError as Error, uint};
+mod render;
+use crate::{Result, UnityAssetError as Error, mesh::Mesh, uint};
 use image::{RgbaImage, imageops};
 use indexmap::IndexMap;
 use unity_asset_core::{Guid, PPtr, UnityClass, UnityValue as Value};
@@ -193,21 +194,40 @@ impl SpriteAtlas {
 pub struct Sprite {
     pub name: String,
     pub rect: Rect,
+    pub pivot: [f32; 2],
+    pub pixels_to_units: f32,
+    pub mesh: Option<Mesh>,
     pub render_data: SpriteAtlasData,
     pub sprite_atlas: Option<PPtr>,
     pub render_data_key: Option<RenderDataKey>,
 }
 impl Sprite {
     pub fn from_class(c: &UnityClass) -> Result<Self> {
+        let rd = c
+            .get("m_RD")
+            .ok_or_else(|| Error::invalid_data("missing m_RD"))?;
+        let render_data = SpriteAtlasData::parse(rd)?;
+        let render_data_key = c.get("m_RenderDataKey").map(key).transpose()?;
+        let mesh = if render_data.settings().packing_mode == 0 || render_data_key.is_some() {
+            Mesh::sprite(rd)?
+        } else {
+            None
+        };
         Ok(Self {
             name: c.name().unwrap_or_default().into(),
             rect: Rect::parse(c.get("m_Rect"))?,
-            render_data: SpriteAtlasData::parse(
-                c.get("m_RD")
-                    .ok_or_else(|| Error::invalid_data("missing m_RD"))?,
-            )?,
+            pivot: match c.get("m_Pivot") {
+                Some(v) => [component(v, "x")?, component(v, "y")?],
+                None => [0.5; 2],
+            },
+            pixels_to_units: c
+                .get("m_PixelsToUnits")
+                .and_then(Value::as_f64)
+                .unwrap_or(100.) as f32,
+            mesh,
+            render_data,
             sprite_atlas: pointer(c.get("m_SpriteAtlas")),
-            render_data_key: c.get("m_RenderDataKey").map(key).transpose()?,
+            render_data_key,
         })
     }
     /// Some bundles link sprites by render key even with a null atlas PPtr.
@@ -226,9 +246,15 @@ impl Sprite {
         mut lookup: impl FnMut(PPtr) -> Result<&'a RgbaImage>,
     ) -> Result<RgbaImage> {
         let data = self.resolve(atlas)?;
-        data.crop(
-            lookup(data.texture)?,
-            data.alpha_texture.map(lookup).transpose()?,
-        )
+        let texture = lookup(data.texture)?;
+        let alpha = data.alpha_texture.map(lookup).transpose()?;
+        let cropped = data.crop(texture, alpha)?;
+        if data.settings().packing_mode == 0
+            && let Some(mesh) = &self.mesh
+            && mesh.triangles().next().is_some()
+        {
+            return self.render(mesh, data, texture, alpha, &cropped);
+        }
+        Ok(cropped)
     }
 }

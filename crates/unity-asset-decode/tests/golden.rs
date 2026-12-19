@@ -113,8 +113,8 @@ fn mesh_matches_reference_geometry() {
 }
 #[cfg(feature = "audio")]
 #[test]
-fn native_vorbis_bank_is_extractable_but_never_ogg() {
-    use unity_asset_decode::{UnityAssetError, audio::*};
+fn real_vorbis_bank_decodes_all_clips() {
+    use unity_asset_decode::audio::*;
     let (b, f) = load("char_118_yuki.ab");
     let resolver = BundleResourceResolver::new(&b);
     let clip = AudioClip::from_class(&class(&f, "AudioClip")).unwrap();
@@ -130,10 +130,69 @@ fn native_vorbis_bank_is_extractable_but_never_ogg() {
     );
     assert_eq!(sub.vorbis_crc, Some(0xd6e0bbd4));
     assert_eq!(sub.payload.len(), 4000);
+    // Independently calculated Ogg CRC for the 44.1 kHz mono BOS page.
+    let first = extract_fsb5_vorbis_ogg(&data, 0).unwrap();
+    assert_eq!(&first[22..26], &0x5057787fu32.to_le_bytes());
     assert_eq!(&sub.payload[..4], &[0x27, 0, 0x8c, 0xfd]);
-    assert!(
-        matches!(clip.decode(Some(&resolver)),Err(UnityAssetError::Unsupported(msg)) if msg=="FSB5 Vorbis decoding requires FMOD Vorbis setup reconstruction")
-    );
+    let mut count = 0;
+    for h in f.handles() {
+        let c = h.read().unwrap().class;
+        if c.class_name != "AudioClip" {
+            continue;
+        }
+        let clip = AudioClip::from_class(&c).unwrap();
+        let data = clip.data(Some(&resolver)).unwrap();
+        let sub = extract_fsb5(&data, 0).unwrap();
+        let ogg = extract_fsb5_vorbis_ogg(&data, 0).unwrap();
+        assert_eq!(&ogg[..6], b"OggS\0\x02");
+        let mut pages = ogg.as_slice();
+        let mut sequence = 0u32;
+        let mut payload = sub.payload;
+        let mut position = 0u64;
+        while !pages.is_empty() {
+            assert_eq!(&pages[..4], b"OggS");
+            assert_eq!(&pages[18..22], &sequence.to_le_bytes());
+            let granule = u64::from_le_bytes(pages[6..14].try_into().unwrap());
+            assert!(granule >= position && granule <= u64::from(sub.samples));
+            position = granule;
+            let start = 27 + pages[26] as usize;
+            let len: usize = pages[27..start].iter().map(|&n| n as usize).sum();
+            let (page, tail) = pages.split_at(start + len);
+            assert_eq!(page[5] & 4 != 0, tail.is_empty());
+            if sequence == 0 {
+                assert_eq!(page[start + 28], 0xb8);
+            }
+            if sequence >= 2 {
+                let expected = u16::from_le_bytes(payload[..2].try_into().unwrap()) as usize;
+                assert_eq!(len, expected);
+                assert_eq!(&page[start..], &payload[2..2 + len]);
+                payload = &payload[2 + len..];
+            }
+            sequence += 1;
+            pages = tail;
+        }
+        assert_eq!(position, u64::from(sub.samples));
+        assert!(
+            payload.len() < 2 || payload.starts_with(&[0, 0]),
+            "{} leftover bytes for {}: {:?}",
+            payload.len(),
+            clip.name,
+            &payload[..payload.len().min(6)]
+        );
+        let pcm = clip.decode(Some(&resolver)).unwrap();
+        assert_eq!(
+            pcm.samples.len(),
+            sub.samples as usize * sub.channels as usize
+        );
+        assert_eq!(pcm.sample_rate, sub.frequency);
+        assert!(pcm.samples.iter().all(|s| s.is_finite()));
+        assert!(pcm.samples.iter().any(|s| s.abs() > 0.001));
+        let wav = pcm.to_wav(WavFormat::Pcm16).unwrap();
+        assert_eq!(&wav[8..12], b"WAVE");
+        assert!(wav[44..].iter().any(|&b| b != 0));
+        count += 1;
+    }
+    assert_eq!(count, 35);
 }
 #[cfg(all(feature = "sprite", feature = "texture-advanced"))]
 #[test]

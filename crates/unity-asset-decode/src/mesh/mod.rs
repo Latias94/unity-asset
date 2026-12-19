@@ -1,5 +1,7 @@
 //! Unity vertex streams and submesh index ranges. Coordinates stay in Unity
 //! space until OBJ export, which mirrors X and reverses winding.
+pub mod compressed;
+pub use compressed::{PackedFloatVector, PackedIntVector};
 mod vertex;
 use crate::{ResourceResolver, Result, StreamingInfo, UnityAssetError as Error, bytes, uint};
 use std::fmt::Write;
@@ -99,6 +101,8 @@ pub struct Mesh {
     pub vertices: Vec<[f32; 3]>,
     pub normals: Vec<[f32; 3]>,
     pub tangents: Vec<[f32; 4]>,
+    pub bone_weights: Vec<[f32; 4]>,
+    pub bone_indices: Vec<[u32; 4]>,
     pub colors: Vec<[f32; 4]>,
     /// Preserve up to four components in each Unity UV set.
     pub uv: [Vec<[f32; 4]>; 8],
@@ -117,18 +121,24 @@ impl Mesh {
         let stream_data = StreamingInfo::parse(c.get("m_StreamData"))?;
         let raw = bytes(c.get_path("m_VertexData.m_DataSize"))?;
         let data = stream_data.data(&raw, resolver)?;
-        let compressed = |key| c.get_path(key).and_then(Value::as_u64).unwrap_or_default() > 0;
-        if (data.is_empty() && compressed("m_CompressedMesh.m_Vertices.m_NumItems"))
-            || compressed("m_CompressedMesh.m_Triangles.m_NumItems")
-                && c.get("m_IndexBuffer")
-                    .and_then(Value::as_raw_bytes)
-                    .is_none_or(<[u8]>::is_empty)
-        {
-            return Err(Error::unsupported(
-                "CompressedMesh unpacking not implemented",
-            ));
-        }
-        let count = uint(c.get_path("m_VertexData.m_VertexCount"), "m_VertexCount")? as usize;
+        let compressed = c.get("m_CompressedMesh");
+        let packed_positions = c
+            .get_path("m_CompressedMesh.m_Vertices.m_NumItems")
+            .and_then(Value::as_u64)
+            .unwrap_or_default()
+            != 0;
+        let count = if packed_positions {
+            let items = uint(
+                c.get_path("m_CompressedMesh.m_Vertices.m_NumItems"),
+                "m_NumItems",
+            )?;
+            if !items.is_multiple_of(3) {
+                return Err(Error::invalid_data("incomplete compressed position"));
+            }
+            (items / 3) as usize
+        } else {
+            uint(c.get_path("m_VertexData.m_VertexCount"), "m_VertexCount")? as usize
+        };
         let channels = c
             .get_path("m_VertexData.m_Channels")
             .and_then(Value::as_array)
@@ -147,22 +157,45 @@ impl Mesh {
             stream_data: stream_data.clone(),
             ..Default::default()
         };
-        let legacy_streams = match year {
-            ..4 => return Err(Error::unsupported("pre-Unity 4 vertex streams")),
-            4 => Some(
-                c.get_path("m_VertexData.m_Streams")
-                    .and_then(Value::as_array)
-                    .ok_or_else(|| Error::unsupported("missing Unity 4 vertex streams"))?,
-            ),
-            _ => None,
+        if !packed_positions || !data.is_empty() {
+            let legacy_streams = match year {
+                ..4 => return Err(Error::unsupported("pre-Unity 4 vertex streams")),
+                4 => Some(
+                    c.get_path("m_VertexData.m_Streams")
+                        .and_then(Value::as_array)
+                        .ok_or_else(|| Error::unsupported("missing Unity 4 vertex streams"))?,
+                ),
+                _ => None,
+            };
+            mesh.unpack(channels, &data, year, count, legacy_streams)?;
+        }
+        let mut indices = if let Some(v) = compressed {
+            mesh.decompress(v, width)?
+        } else {
+            vec![]
         };
-        mesh.unpack(channels, &data, year, count, legacy_streams)?;
-        let indices = bytes(c.get("m_IndexBuffer"))?;
+        let packed_indices = !indices.is_empty();
+        if !packed_indices {
+            indices = bytes(c.get("m_IndexBuffer"))?;
+        }
+        if mesh.vertices.len() != count {
+            return Err(Error::invalid_data("missing position channel"));
+        }
         let subs = c
             .get("m_SubMeshes")
             .and_then(Value::as_array)
             .unwrap_or_default();
-        if !indices.is_empty() && subs.is_empty() {
+        if packed_indices && subs.is_empty() {
+            let sub = Value::object(
+                [(
+                    "indexCount".into(),
+                    Value::UInt((indices.len() / width) as u64),
+                )]
+                .into(),
+            );
+            mesh.sub_meshes
+                .push(SubMesh::parse(&sub, &indices, width, count)?);
+        } else if !indices.is_empty() && subs.is_empty() {
             return Err(Error::invalid_data("missing mesh index ranges"));
         }
         for v in subs {
@@ -170,6 +203,59 @@ impl Mesh {
                 .push(SubMesh::parse(v, &indices, width, count)?)
         }
         Ok(mesh)
+    }
+    #[cfg(feature = "sprite")]
+    pub(crate) fn sprite(rd: &Value) -> Result<Option<Self>> {
+        let Some(vertex) = rd.get("m_VertexData") else {
+            return Ok(None);
+        };
+        let indices = bytes(rd.get("m_IndexBuffer"))?;
+        if indices.is_empty() {
+            return Ok(None);
+        }
+        let count = uint(vertex.get("m_VertexCount"), "m_VertexCount")? as usize;
+        let data = bytes(vertex.get("m_DataSize"))?;
+        let channels = vertex
+            .get("m_Channels")
+            .and_then(Value::as_array)
+            .unwrap_or_default();
+        let mut mesh = Self::default();
+        // Sprite render data may use the pre-2018 UV0 slot.
+        let old = channels
+            .get(3)
+            .and_then(|v| v.get("dimension"))
+            .and_then(Value::as_u64)
+            == Some(2)
+            && channels
+                .get(4)
+                .and_then(|v| v.get("dimension"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                == 0;
+        mesh.unpack(channels, &data, if old { 2017 } else { 2019 }, count, None)?;
+        if mesh.vertices.len() != count {
+            return Err(Error::invalid_data("missing sprite position channel"));
+        }
+        let ranges = rd
+            .get("m_SubMeshes")
+            .and_then(Value::as_array)
+            .unwrap_or_default();
+        if ranges.is_empty() {
+            if !indices.len().is_multiple_of(6) {
+                return Err(Error::invalid_data("invalid sprite indices"));
+            }
+            let range = Value::object(
+                [("indexCount".into(), Value::UInt((indices.len() / 2) as u64))].into(),
+            );
+            mesh.sub_meshes
+                .push(SubMesh::parse(&range, &indices, 2, count)?);
+        } else {
+            for range in ranges {
+                mesh.sub_meshes
+                    .push(SubMesh::parse(range, &indices, 2, count)?);
+            }
+        }
+        Ok(Some(mesh))
     }
     pub fn triangles(&self) -> impl Iterator<Item = &[u32; 3]> {
         self.sub_meshes.iter().flat_map(|s| &s.triangles)

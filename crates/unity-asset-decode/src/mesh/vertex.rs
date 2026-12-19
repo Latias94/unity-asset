@@ -186,9 +186,8 @@ impl Mesh {
                 _ => {} // Blend channels still contribute to the stream stride.
             }
         }
-        if count != self.vertices.len() {
-            return Err(Error::invalid_data("missing position channel"));
-        }
+        // Positions may be provided separately by CompressedMesh. The caller
+        // checks the final position count after merging both sources.
         Ok(())
     }
 }

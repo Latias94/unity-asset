@@ -169,3 +169,18 @@ fn silent_layer_three_frames_with_and_without_id3() {
         assert!(audio.samples.iter().all(|&s| s == 0.));
     }
 }
+
+#[test]
+fn unknown_vorbis_crc_and_truncation_are_errors() {
+    let mut headers = ((256u64 << 34) | 17).to_le_bytes().to_vec();
+    headers.extend(((11u32 << 25) | 8).to_le_bytes());
+    headers.extend(0u32.to_le_bytes());
+    let unknown = bank(1, 15, 1, &headers, &[], &[4, 0, 0]);
+    assert!(matches!(
+        extract_fsb5_vorbis_ogg(&unknown, 0),
+        Err(unity_asset_decode::UnityAssetError::Unsupported(_))
+    ));
+    headers[12..16].copy_from_slice(&0xd6e0bbd4u32.to_le_bytes());
+    let truncated = bank(1, 15, 1, &headers, &[], &[4, 0, 0]);
+    assert!(extract_fsb5_vorbis_ogg(&truncated, 0).is_err());
+}
