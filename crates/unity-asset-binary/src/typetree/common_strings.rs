@@ -3,8 +3,8 @@
 //! In blob TypeTrees, string offsets can reference a global common string buffer by setting the
 //! high bit (0x80000000). The remaining bits are an offset into this common string buffer.
 
-use once_cell::sync::Lazy;
 use std::collections::HashMap;
+use std::sync::LazyLock;
 
 static COMMON_STRINGS: &[&str] = &[
     "AABB",
@@ -120,7 +120,7 @@ static COMMON_STRINGS: &[&str] = &[
     "fixed_array",
 ];
 
-static COMMON_STRING_BY_OFFSET: Lazy<HashMap<u32, &'static str>> = Lazy::new(|| {
+static COMMON_STRING_BY_OFFSET: LazyLock<HashMap<u32, &'static str>> = LazyLock::new(|| {
     let mut map = HashMap::with_capacity(COMMON_STRINGS.len());
     let mut offset: u32 = 0;
     for s in COMMON_STRINGS {
@@ -132,4 +132,16 @@ static COMMON_STRING_BY_OFFSET: Lazy<HashMap<u32, &'static str>> = Lazy::new(|| 
 
 pub fn get_common_string(offset: u32) -> Option<&'static str> {
     COMMON_STRING_BY_OFFSET.get(&offset).copied()
+}
+
+/// A version-specific offset table, with the built-in Unity table as fallback.
+#[derive(Default, Debug, Clone)]
+pub struct CommonStrings(pub HashMap<u32, String>);
+impl CommonStrings {
+    pub fn get(&self, offset: u32) -> Option<&str> {
+        self.0
+            .get(&offset)
+            .map(String::as_str)
+            .or_else(|| get_common_string(offset))
+    }
 }
