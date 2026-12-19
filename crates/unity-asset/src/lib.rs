@@ -17,10 +17,6 @@ pub mod export_renderer;
 pub use export_renderer::{MeshRendererExport, export_material_mtl, export_mesh_renderer};
 pub mod graph;
 pub mod ids;
-#[cfg(feature = "decode")]
-mod png;
-#[cfg(feature = "decode")]
-pub use png::read_png;
 pub mod project;
 #[cfg(feature = "write")]
 pub mod save;

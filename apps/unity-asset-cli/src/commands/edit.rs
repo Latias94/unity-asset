@@ -229,9 +229,7 @@ pub fn text(a: TextEdit, resolver: Resolver) -> Result<()> {
 #[cfg(feature = "decode")]
 pub fn texture(args: crate::cli::TextureEdit, resolver: Resolver) -> Result<()> {
     use unity_asset::{ObjectView, SaveTarget, typed::Texture2DMut};
-    use unity_asset_decode::texture::{
-        Texture2D, TextureEncodeOptions, TextureFormat, decode_texture2d,
-    };
+    use unity_asset_decode::texture::{Texture2D, TextureEncodeOptions, TextureFormat};
     let input = args.input.path();
     ensure!(input.is_file(), "expected a bundle or serialized file");
     let env = environment(input, resolver.clone())?;
@@ -253,8 +251,9 @@ pub fn texture(args: crate::cli::TextureEdit, resolver: Resolver) -> Result<()> 
         platform_blob: original.platform_blob,
         ..Default::default()
     };
-    let (width, height, rgba) = unity_asset::read_png(&fs::read(&args.image)?)?;
-    let image = decode_texture2d(&rgba, width, height, TextureFormat::RGBA32, false)?;
+    let image = unity_asset_decode::image::open(&args.image)
+        .with_context(|| format!("failed to open image {}", args.image.display()))?
+        .to_rgba8();
     let mut session = env.edit();
     session.edit_typed::<Texture2DMut>(id, |texture| {
         texture.set_image(&image, target, &options).map(|_| ())
@@ -277,7 +276,7 @@ pub fn texture(args: crate::cli::TextureEdit, resolver: Resolver) -> Result<()> 
         let updated = Texture2D::from_class(check.get_object(unique(&check, args.path_id)?)?)?
             .with_platform(file.target_platform());
         ensure!(
-            updated.decode_to_image(None)?.dimensions() == (width, height),
+            updated.decode_to_image(None)?.dimensions() == image.dimensions(),
             "texture verification failed"
         );
     }

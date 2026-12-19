@@ -26,13 +26,10 @@ field!(
 impl Texture2DMut<'_> {
     pub fn set_image(
         &mut self,
-        image: &dyn std::any::Any,
+        image: &unity_asset_decode::image::RgbaImage,
         target: unity_asset_decode::texture::TextureFormat,
         options: &unity_asset_decode::texture::TextureEncodeOptions,
     ) -> Result<unity_asset_decode::texture::TextureFormat> {
-        let image = image
-            .downcast_ref()
-            .ok_or_else(|| Error::invalid_data("expected image::RgbaImage"))?;
         let (bytes, format) =
             unity_asset_decode::texture::encode_texture_image(image, target, options)?;
         let size =

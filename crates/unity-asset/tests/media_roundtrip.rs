@@ -94,9 +94,10 @@ Texture2D:
         .find_map(|line| line.strip_prefix("map_Kd "))
         .unwrap();
     assert_eq!(files.textures, [dir.path().join(png)]);
-    assert_eq!(
-        read_png(&std::fs::read(&files.textures[0])?)?,
-        (1, 1, vec![255, 0, 0, 255])
-    );
+    let exported = unity_asset::decode::image::open(&files.textures[0])
+        .unwrap()
+        .to_rgba8();
+    assert_eq!(exported.dimensions(), (1, 1));
+    assert_eq!(exported.into_raw(), vec![255, 0, 0, 255]);
     Ok(())
 }

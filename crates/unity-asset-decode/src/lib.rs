@@ -15,6 +15,8 @@ pub mod shader;
 #[cfg(feature = "sprite")]
 pub mod sprite;
 #[cfg(feature = "texture")]
+pub use image;
+#[cfg(feature = "texture")]
 pub mod texture;
 #[cfg(feature = "video")]
 pub mod video;
