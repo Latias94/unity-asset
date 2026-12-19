@@ -1,3 +1,4 @@
+use super::write_stdout;
 use crate::{cli::YamlFormat, scan};
 use anyhow::{Context, Result};
 use rayon::prelude::*;
@@ -54,9 +55,8 @@ pub fn run(input: &Path, format: YamlFormat, jobs: usize) -> Result<()> {
         .into_iter()
         .collect::<Result<Vec<_>>>()?;
     if matches!(format, YamlFormat::Json) && input.is_dir() {
-        println!("[{}]", rows.join(","));
+        write_stdout(format!("[{}]\n", rows.join(",")))
     } else {
-        println!("{}", rows.join("\n"));
+        write_stdout(format!("{}\n", rows.join("\n")))
     }
-    Ok(())
 }

@@ -13,19 +13,33 @@ use std::{
 
 #[derive(Default)]
 pub struct DocumentStore {
-    document: OnceLock<Box<YamlDocument>>,
+    document: OnceLock<Box<CachedDocument>>,
     input: Option<DataView>,
+}
+struct CachedDocument {
+    document: YamlDocument,
+    #[cfg(feature = "write")]
+    fingerprint: Fingerprint,
+}
+impl CachedDocument {
+    fn parse(data: &[u8]) -> Result<Self> {
+        Ok(Self {
+            document: YamlDocument::from_bytes(data)?,
+            #[cfg(feature = "write")]
+            fingerprint: Fingerprint::content(data),
+        })
+    }
 }
 impl DocumentStore {
     fn get(&self, path: &Path) -> Result<&YamlDocument> {
         if let Some(doc) = self.document.get() {
-            return Ok(doc);
+            return Ok(&doc.document);
         }
         let doc = match &self.input {
-            Some(data) => YamlDocument::from_bytes(data)?,
-            None => YamlDocument::load(path)?,
+            Some(data) => CachedDocument::parse(data)?,
+            None => CachedDocument::parse(&std::fs::read(path)?)?,
         };
-        Ok(self.document.get_or_init(|| Box::new(doc)))
+        Ok(&self.document.get_or_init(|| Box::new(doc)).document)
     }
 }
 #[derive(Default)]
@@ -35,7 +49,7 @@ struct CachedObject {
 }
 
 #[cfg(feature = "write")]
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Fingerprint {
     Content(u64),
     // Project YAML is indexed without opening the full document.
@@ -49,16 +63,93 @@ impl Fingerprint {
         hash.write(data);
         Self::Content(hash.finish())
     }
-    pub(crate) fn matches(self, path: &Path) -> std::io::Result<bool> {
-        Ok(self
-            == match self {
-                Self::Content(_) => Self::content(&std::fs::read(path)?),
-                Self::Metadata(..) => {
-                    let meta = path.metadata()?;
-                    Self::Metadata(meta.len(), meta.modified()?)
-                }
-            })
+}
+
+#[cfg(feature = "write")]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct DiskFile {
+    pub(crate) identity: (u64, u64),
+    pub(crate) links: u64,
+    pub(crate) permissions: std::fs::Permissions,
+    metadata: Fingerprint,
+    content: Fingerprint,
+}
+#[cfg(feature = "write")]
+impl DiskFile {
+    pub(crate) fn inspect(path: &Path) -> Result<Option<Self>> {
+        let metadata = match path.symlink_metadata() {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        #[cfg(windows)]
+        let reparse_point =
+            std::os::windows::fs::MetadataExt::file_attributes(&metadata) & 0x400 != 0;
+        #[cfg(not(windows))]
+        let reparse_point = false;
+        if !metadata.is_file() || reparse_point {
+            return Err(Error::conflict(format!(
+                "expected a regular file, not a link or directory: {}",
+                path.display()
+            )));
+        }
+        let mut file = File::open(path)?;
+        let metadata = file.metadata()?;
+        #[cfg(unix)]
+        let (identity, links) = file_identity(&metadata);
+        #[cfg(windows)]
+        let (identity, links) = file_identity(&file)?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        Ok(Some(Self {
+            identity,
+            links,
+            permissions: metadata.permissions(),
+            metadata: Fingerprint::Metadata(metadata.len(), metadata.modified()?),
+            content: Fingerprint::content(&bytes),
+        }))
     }
+
+    fn matches(&self, expected: Fingerprint) -> bool {
+        expected == self.metadata || expected == self.content
+    }
+}
+
+#[cfg(all(feature = "write", unix))]
+fn file_identity(metadata: &std::fs::Metadata) -> ((u64, u64), u64) {
+    use std::os::unix::fs::MetadataExt;
+    ((metadata.dev(), metadata.ino()), metadata.nlink())
+}
+
+#[cfg(all(feature = "write", windows))]
+fn file_identity(file: &File) -> std::io::Result<((u64, u64), u64)> {
+    use std::os::windows::io::{AsRawHandle, RawHandle};
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileInformation {
+        attributes: u32,
+        timestamps: [u32; 6],
+        volume_serial: u32,
+        file_size: [u32; 2],
+        links: u32,
+        index_high: u32,
+        index_low: u32,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandle(handle: RawHandle, info: *mut FileInformation) -> i32;
+    }
+
+    let mut info = FileInformation::default();
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let index = (u64::from(info.index_high) << 32) | u64::from(info.index_low);
+    Ok((
+        (u64::from(info.volume_serial), index),
+        u64::from(info.links),
+    ))
 }
 
 pub struct Source {
@@ -112,6 +203,22 @@ impl Source {
         }
         self.yaml.get(self.origin.path())
     }
+    #[cfg(feature = "write")]
+    pub(crate) fn verify_disk_file(&self, current: &DiskFile) -> Result<()> {
+        let cached = self.yaml.document.get().map(|doc| doc.fingerprint);
+        if self
+            .fingerprint
+            .into_iter()
+            .chain(cached)
+            .any(|expected| !current.matches(expected))
+        {
+            return Err(Error::conflict(format!(
+                "source changed since load: {}",
+                self.origin.path().display()
+            )));
+        }
+        Ok(())
+    }
     pub(crate) fn file_name(&self, i: usize) -> &str {
         self.bundle()
             .map_or_else(|| self.origin.name(), |b| &b.nodes()[i].name)
@@ -156,13 +263,13 @@ impl Source {
         let kind = FileKind::sniff(Path::new(origin.name()), &data, data.len() as u64);
         let mut s = Self::new(origin, kind);
         #[cfg(feature = "write")]
-        if s.origin.entry().is_none() {
+        if s.origin.entry().is_none() && kind != FileKind::Yaml {
             s.fingerprint = Some(Fingerprint::content(&data));
         }
         match kind {
             FileKind::Yaml if s.origin.entry().is_some() => s.yaml.input = Some(data),
             FileKind::Yaml => {
-                s.yaml.document = OnceLock::from(Box::new(YamlDocument::from_bytes(&data)?))
+                s.yaml.document = OnceLock::from(Box::new(CachedDocument::parse(&data)?))
             }
             FileKind::Bundle => {
                 let b = AssetBundle::parse(data, limits)?;

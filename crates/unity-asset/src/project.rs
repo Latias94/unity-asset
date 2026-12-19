@@ -134,7 +134,10 @@ impl ProjectIndex {
                         Ok(_) => return WalkState::Continue,
                         Err(e) => Err(Error::format(e.to_string())),
                     };
-                    records.lock().unwrap().push(result);
+                    records
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .push(result);
                     WalkState::Continue
                 })
             });
@@ -144,7 +147,7 @@ impl ProjectIndex {
         };
         let mut entries = records
             .into_inner()
-            .unwrap()
+            .unwrap_or_else(|error| error.into_inner())
             .into_iter()
             .collect::<Result<Vec<_>>>()?;
         use rayon::slice::ParallelSliceMut;

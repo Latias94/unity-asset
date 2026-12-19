@@ -92,8 +92,11 @@ impl Environment {
         if self.store.find(&origin).is_some() {
             return Err(Error::conflict("duplicate input name"));
         }
+        let start = self.sources().len();
         let id = self.store.expand(origin, data.into(), false)?;
-        self.store.entries[id.0 as usize].memory_only = true;
+        for source in &mut self.store.entries[start..] {
+            source.memory_only = true;
+        }
         Ok(id)
     }
     /// # Safety

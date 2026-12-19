@@ -1,10 +1,32 @@
 use crate::{ObjectId, ObjectView, PPtr, Result, UnityValue, YamlRef};
+use serde::Serialize;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fmt::{Debug, Write},
 };
 
 type Edges<K, E> = BTreeMap<K, Vec<(K, E)>>;
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct TraversalLimits {
+    pub max_depth: Option<usize>,
+    pub max_nodes: Option<usize>,
+    pub max_edges: Option<usize>,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TraversalLimit {
+    Depth(usize),
+    Nodes(usize),
+    Edges(usize),
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TraversalResult<K> {
+    pub nodes: BTreeSet<K>,
+    pub truncated: bool,
+    /// The first limit that prevented further traversal, if any.
+    pub limit: Option<TraversalLimit>,
+    pub edges_examined: usize,
+}
 #[derive(Debug, Clone)]
 pub struct ReferenceGraph<K, E> {
     out: Edges<K, E>,
@@ -76,6 +98,68 @@ impl<K: Ord + Clone, E: Clone> ReferenceGraph<K, E> {
     pub fn reverse_closure(&self, start: &K) -> BTreeSet<K> {
         Self::reachable(&self.incoming, start, &mut BTreeSet::new())
     }
+    /// Breadth-first traversal. The start is at depth zero and counts toward
+    /// the node limit. Every inspected edge counts, even when its target was seen.
+    pub fn closure_with_limits(&self, start: &K, limits: TraversalLimits) -> TraversalResult<K> {
+        Self::reachable_with_limits(&self.out, start, limits)
+    }
+    pub fn reverse_closure_with_limits(
+        &self,
+        start: &K,
+        limits: TraversalLimits,
+    ) -> TraversalResult<K> {
+        Self::reachable_with_limits(&self.incoming, start, limits)
+    }
+    fn reachable_with_limits(
+        edges: &Edges<K, E>,
+        start: &K,
+        limits: TraversalLimits,
+    ) -> TraversalResult<K> {
+        let mut nodes = BTreeSet::new();
+        let mut edges_examined = 0;
+        let limit = 'search: {
+            if !edges.contains_key(start) {
+                break 'search None;
+            }
+            if limits.max_nodes == Some(0) {
+                break 'search Some(TraversalLimit::Nodes(0));
+            }
+            nodes.insert(start.clone());
+            let mut queue = VecDeque::from([(start, 0)]);
+            while let Some((node, depth)) = queue.pop_front() {
+                for (neighbor, _) in &edges[node] {
+                    if let Some(max) = limits.max_edges
+                        && edges_examined == max
+                    {
+                        break 'search Some(TraversalLimit::Edges(max));
+                    }
+                    edges_examined += 1;
+                    if nodes.contains(neighbor) {
+                        continue;
+                    }
+                    if let Some(max) = limits.max_depth
+                        && depth == max
+                    {
+                        break 'search Some(TraversalLimit::Depth(max));
+                    }
+                    if let Some(max) = limits.max_nodes
+                        && nodes.len() == max
+                    {
+                        break 'search Some(TraversalLimit::Nodes(max));
+                    }
+                    nodes.insert(neighbor.clone());
+                    queue.push_back((neighbor, depth + 1));
+                }
+            }
+            None
+        };
+        TraversalResult {
+            nodes,
+            truncated: limit.is_some(),
+            limit,
+            edges_examined,
+        }
+    }
     /// Cyclic strongly connected components, including self-loops. Iterative Kosaraju
     /// avoids exhausting the thread stack on large scene hierarchies.
     pub fn cycles(&self) -> Vec<Vec<K>> {
@@ -128,25 +212,108 @@ impl<K: Ord + Clone, E: Clone> ReferenceGraph<K, E> {
         dot
     }
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Reference {
     Binary(PPtr),
     Yaml(YamlRef),
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Resolution {
+    Resolved(ObjectId),
+    Null,
+    /// No eligible external file is loaded.
+    Unloaded,
+    /// A loaded file does not contain the referenced object.
+    Missing,
+    Ambiguous,
+    Invalid,
+}
+impl Resolution {
+    pub fn target(self) -> Option<ObjectId> {
+        match self {
+            Self::Resolved(id) => Some(id),
+            _ => None,
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct ReferenceIssue {
+    pub from: ObjectId,
+    pub reference: Reference,
+    pub resolution: Resolution,
+}
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct ReferenceCounts {
+    pub resolved: usize,
+    pub null: usize,
+    pub unloaded: usize,
+    pub missing: usize,
+    pub ambiguous: usize,
+    pub invalid: usize,
+}
+#[derive(Debug, Default, Clone)]
+pub struct ReferenceReport {
+    pub graph: ObjectGraph,
+    pub issues: Vec<ReferenceIssue>,
+    pub counts: ReferenceCounts,
+}
 pub type ObjectGraph = ReferenceGraph<ObjectId, Reference>;
 impl ObjectGraph {
     pub fn project(view: &dyn ObjectView) -> Result<Self> {
-        Self::build(view, false)
+        Ok(ReferenceReport::build(view, false, false)?.graph)
     }
     pub fn binary(view: &dyn ObjectView) -> Result<Self> {
-        Self::build(view, true)
+        Ok(ReferenceReport::build(view, true, false)?.graph)
     }
-    fn build(view: &dyn ObjectView, binary_only: bool) -> Result<Self> {
-        let mut graph = Self::new();
+}
+impl ReferenceReport {
+    pub fn project(view: &dyn ObjectView) -> Result<Self> {
+        Self::build(view, false, true)
+    }
+    /// Count references originating in binary objects; graph edges remain binary-only.
+    pub fn binary(view: &dyn ObjectView) -> Result<Self> {
+        Self::build(view, true, true)
+    }
+    fn record(
+        &mut self,
+        from: ObjectId,
+        reference: Reference,
+        resolution: Resolution,
+        binary_only: bool,
+        diagnostics: bool,
+    ) {
+        if let Resolution::Resolved(target) = resolution
+            && (!binary_only || matches!(target, ObjectId::Binary { .. }))
+        {
+            self.graph.add_edge(from, target, reference);
+        }
+        if diagnostics {
+            let count = match resolution {
+                Resolution::Resolved(_) => &mut self.counts.resolved,
+                Resolution::Null => &mut self.counts.null,
+                Resolution::Unloaded => &mut self.counts.unloaded,
+                Resolution::Missing => &mut self.counts.missing,
+                Resolution::Ambiguous => &mut self.counts.ambiguous,
+                Resolution::Invalid => &mut self.counts.invalid,
+            };
+            *count += 1;
+            if !matches!(resolution, Resolution::Resolved(_) | Resolution::Null) {
+                self.issues.push(ReferenceIssue {
+                    from,
+                    reference,
+                    resolution,
+                });
+            }
+        }
+    }
+    fn build(view: &dyn ObjectView, binary_only: bool, diagnostics: bool) -> Result<Self> {
+        let mut report = Self::default();
         for src in view.environment().sources() {
             if !binary_only && src.kind == crate::FileKind::Yaml {
                 for e in src.document()?.entries() {
-                    graph.add_node(ObjectId::Yaml {
+                    report.graph.add_node(ObjectId::Yaml {
                         source: src.id,
                         anchor: e.anchor,
                     });
@@ -154,7 +321,7 @@ impl ObjectGraph {
             }
             for (file_index, f) in src.serialized_files() {
                 for o in f.objects() {
-                    graph.add_node(ObjectId::Binary {
+                    report.graph.add_node(ObjectId::Binary {
                         source: src.id,
                         file_index,
                         path_id: o.path_id,
@@ -162,7 +329,7 @@ impl ObjectGraph {
                 }
             }
         }
-        for id in graph.nodes().copied().collect::<Vec<_>>() {
+        for id in report.graph.nodes().copied().collect::<Vec<_>>() {
             if let ObjectId::Binary {
                 source,
                 file_index,
@@ -190,12 +357,19 @@ impl ObjectGraph {
                     }
                 };
                 for &p in pointers {
-                    if let Some(target) = view
-                        .resolve_pptr(id, p)?
-                        .filter(|t| !binary_only || matches!(t, ObjectId::Binary { .. }))
-                    {
-                        graph.add_edge(id, target, Reference::Binary(p));
-                    }
+                    let resolution = if diagnostics {
+                        view.resolve_pptr_detailed(id, p)?
+                    } else {
+                        view.resolve_pptr(id, p)?
+                            .map_or(Resolution::Null, Resolution::Resolved)
+                    };
+                    report.record(
+                        id,
+                        Reference::Binary(p),
+                        resolution,
+                        binary_only,
+                        diagnostics,
+                    );
                 }
                 continue;
             }
@@ -203,9 +377,13 @@ impl ObjectGraph {
             let mut values: Vec<_> = class.properties().values().collect();
             while let Some(v) = values.pop() {
                 if let Some(r) = YamlRef::from_unity_value(v) {
-                    if let Some(t) = view.resolve_yaml_ref(id.source(), r)? {
-                        graph.add_edge(id, t, Reference::Yaml(r))
-                    }
+                    let resolution = if diagnostics {
+                        view.resolve_yaml_ref_detailed(id.source(), r)?
+                    } else {
+                        view.resolve_yaml_ref(id.source(), r)?
+                            .map_or(Resolution::Null, Resolution::Resolved)
+                    };
+                    report.record(id, Reference::Yaml(r), resolution, binary_only, diagnostics);
                 } else {
                     match v {
                         UnityValue::Array(a) => values.extend(a),
@@ -215,6 +393,6 @@ impl ObjectGraph {
                 }
             }
         }
-        Ok(graph)
+        Ok(report)
     }
 }

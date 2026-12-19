@@ -110,12 +110,12 @@ pub fn repack(a: Repack, limits: unity_asset_binary::BundleLimits) -> Result<()>
         let b = AssetBundle::from_bytes_with_limits(fs::read(&p)?, limits)
             .with_context(|| p.display().to_string())?;
         let bytes = BundleWriter::save(&b, &BundleEdits::new(), a.packer.into())?;
-        println!(
-            "{}: {} nodes, {} bytes",
+        super::write_stdout(format!(
+            "{}: {} nodes, {} bytes\n",
             p.display(),
             b.nodes().len(),
             bytes.len()
-        );
+        ))?;
         if a.verify {
             verify_nodes(
                 &b,
@@ -143,7 +143,7 @@ pub fn yaml(a: YamlEdit) -> Result<()> {
     doc.set_path(PathId(a.anchor), &a.field, value)?;
     let text = doc.to_yaml_string();
     if a.dry_run {
-        print!("{text}");
+        super::write_stdout(text)?;
     } else if a.in_place {
         atomic_write(&input.canonicalize()?, text.as_bytes())?;
     } else {

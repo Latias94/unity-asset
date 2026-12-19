@@ -17,6 +17,53 @@ fn generic_graph_cycles_closure_and_dot() {
     assert!(g.to_dot().contains("\"1\" -> \"2\""));
 }
 #[test]
+fn bounded_closures_are_breadth_first_and_report_actual_truncation() {
+    let mut graph = ReferenceGraph::new();
+    for (from, to) in [(1, 2), (1, 3), (2, 4), (2, 1), (4, 5)] {
+        graph.add_edge(from, to, "link");
+    }
+    let depth = TraversalLimits {
+        max_depth: Some(1),
+        ..Default::default()
+    };
+    let forward = graph.closure_with_limits(&1, depth);
+    assert_eq!(forward.nodes, BTreeSet::from([1, 2, 3]));
+    assert!(forward.truncated);
+    assert_eq!(forward.limit, Some(TraversalLimit::Depth(1)));
+    let reverse = graph.reverse_closure_with_limits(&5, depth);
+    assert_eq!(reverse.nodes, BTreeSet::from([4, 5]));
+    assert_eq!(reverse.limit, Some(TraversalLimit::Depth(1)));
+
+    let nodes = TraversalLimits {
+        max_nodes: Some(3),
+        ..Default::default()
+    };
+    let limited = graph.closure_with_limits(&1, nodes);
+    assert_eq!(limited.nodes, BTreeSet::from([1, 2, 3]));
+    assert_eq!(limited.limit, Some(TraversalLimit::Nodes(3)));
+    let edges = TraversalLimits {
+        max_edges: Some(4),
+        ..Default::default()
+    };
+    let limited = graph.closure_with_limits(&1, edges);
+    assert_eq!(limited.nodes, BTreeSet::from([1, 2, 3, 4]));
+    assert_eq!(limited.edges_examined, 4);
+    assert_eq!(limited.limit, Some(TraversalLimit::Edges(4)));
+
+    let leaf = graph.closure_with_limits(
+        &5,
+        TraversalLimits {
+            max_depth: Some(0),
+            max_nodes: Some(1),
+            max_edges: Some(0),
+        },
+    );
+    assert_eq!(leaf.nodes, BTreeSet::from([5]));
+    assert!(!leaf.truncated);
+    assert_eq!(leaf.limit, None);
+    assert!(!graph.closure_with_limits(&0, nodes).truncated);
+}
+#[test]
 fn yaml_and_binary_share_one_graph_with_negative_ids() -> Result<()> {
     let d = tempfile::tempdir()?;
     let root = d.path();
@@ -52,6 +99,21 @@ fn yaml_and_binary_share_one_graph_with_negative_ids() -> Result<()> {
         None
     );
     let g = env.build_graph()?;
+    let report = ReferenceReport::project(&env.snapshot())?;
+    assert_eq!(report.graph.outgoing(&a), g.outgoing(&a));
+    assert!(report.issues.contains(&ReferenceIssue {
+        from: a,
+        reference: Reference::Yaml(YamlRef::external(-2, Guid([205; 16]), 3)),
+        resolution: Resolution::Unloaded,
+    }));
+    assert_eq!(
+        env.resolve_yaml_ref_detailed(a.source(), YamlRef::local(-3))?,
+        Resolution::Missing
+    );
+    assert_eq!(
+        env.resolve_yaml_ref_detailed(a.source(), YamlRef::NULL)?,
+        Resolution::Null
+    );
     assert_eq!(g.outgoing(&a).len(), 1);
     assert_eq!(g.outgoing(&a)[0].0, texture);
     assert!(g.closure(&b).contains(&texture));

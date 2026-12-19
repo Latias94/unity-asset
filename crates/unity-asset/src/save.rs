@@ -5,24 +5,82 @@ use crate::{
         SerializedFileWriter, UnityPyPacker,
         typetree::{DecodeOptions, SchemaCoverage},
     },
+    store::DiskFile,
     *,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fmt,
     fs::{self, File},
     io::Write,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SaveTarget {
     ExportDir(PathBuf),
     InPlace,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SavePhase {
+    Stage,
+    Revalidate,
+    Replace,
+    SyncDirectory,
+    Refresh,
+}
+#[derive(Debug)]
+pub struct SaveFailure {
+    pub phase: SavePhase,
+    /// The output associated with the error, if it is path-specific.
+    pub failed: Option<PathBuf>,
+    /// Renamed outputs, including the failed path if a later phase failed.
+    pub committed: Vec<PathBuf>,
+    /// Unreplaced outputs other than the failed path.
+    pub pending: Vec<PathBuf>,
+    pub error: Box<Error>,
+}
+impl fmt::Display for SaveFailure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "save {:?} failed", self.phase)?;
+        if let Some(path) = &self.failed {
+            write!(formatter, " for {}", path.display())?;
+        }
+        write!(
+            formatter,
+            ": {}; already committed: {:?}; pending: {:?}",
+            self.error, self.committed, self.pending
+        )
+    }
+}
+impl std::error::Error for SaveFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&*self.error)
+    }
+}
+impl From<SaveFailure> for Error {
+    fn from(failure: SaveFailure) -> Self {
+        match &*failure.error {
+            Self::Io(error) => Self::Io(std::io::Error::new(error.kind(), failure)),
+            _ => Self::conflict(failure.to_string()),
+        }
+    }
+}
+#[derive(Debug)]
+struct PlannedOutput {
+    source: SourceId,
+    bytes: Vec<u8>,
+    key: PathBuf,
+    previous: Option<DiskFile>,
+}
 #[derive(Debug)]
 pub struct SavePlan {
-    outputs: BTreeMap<PathBuf, (SourceId, Vec<u8>)>,
-    in_place: bool,
+    outputs: BTreeMap<PathBuf, PlannedOutput>,
+    inputs: BTreeMap<PathBuf, (PathBuf, Option<DiskFile>)>,
+    in_place: Option<(Arc<()>, u64, u64)>,
 }
 impl SavePlan {
     pub fn paths(&self) -> impl ExactSizeIterator<Item = &Path> {
@@ -31,35 +89,164 @@ impl SavePlan {
     pub fn bytes(&self, path: impl AsRef<Path>) -> Option<&[u8]> {
         self.outputs
             .get(path.as_ref())
-            .map(|(_, bytes)| bytes.as_slice())
+            .map(|output| output.bytes.as_slice())
     }
     /// Only exports may be written independently of the owning environment.
     pub fn write(&self) -> Result<()> {
-        if self.in_place {
+        if self.in_place.is_some() {
             return Err(Error::conflict(
                 "use Environment::commit_in_place to refresh sources",
             ));
         }
-        self.publish(|_, _| {})
+        self.publish(|_, _| {}).map_err(Into::into)
     }
-    fn publish(&self, mut committed: impl FnMut(&Path, SourceId)) -> Result<()> {
-        let mut pending = Vec::new();
-        for (path, (id, bytes)) in &self.outputs {
-            pending.push((path, *id, stage(path, bytes)?));
+    pub fn commit(&mut self, env: &mut Environment) -> Result<()> {
+        self.commit_detailed(env).map_err(Into::into)
+    }
+    /// Replace staged files after checking for drift. Replacement is atomic per
+    /// file, not as a batch. Files renamed before a failure are not rolled back.
+    pub fn commit_detailed(
+        &mut self,
+        env: &mut Environment,
+    ) -> std::result::Result<(), SaveFailure> {
+        let Some((identity, source_revision, schema_revision)) = &self.in_place else {
+            return self.publish(|_, _| {});
+        };
+        if !Arc::ptr_eq(identity, &env.identity)
+            || *source_revision != env.source_revision()
+            || *schema_revision != env.schema_revision()
+        {
+            return Err(self.failure(
+                SavePhase::Revalidate,
+                None,
+                Vec::new(),
+                Error::conflict("save plan belongs to another environment or revision"),
+            ));
         }
-        let mut done = Vec::new();
-        for (path, id, tmp) in pending {
-            if let Err(e) = tmp.replace(path) {
-                return Err(Error::Io(std::io::Error::new(
-                    e.kind(),
-                    format!(
-                        "replace failed for {}: {e}; already committed: {done:?}",
-                        path.display()
-                    ),
-                )));
+        let mut ready = BTreeMap::new();
+        for (path, output) in &self.outputs {
+            let prepare = || -> Result<Source> {
+                let old = env.source(output.source)?;
+                let mut new = Source::parse(
+                    old.origin.clone(),
+                    output.bytes.clone().into(),
+                    env.store.limits,
+                )?;
+                new.id = old.id;
+                new.is_dependency = old.is_dependency;
+                Ok(new)
+            };
+            let new = prepare()
+                .map_err(|error| self.failure(SavePhase::Stage, Some(path), Vec::new(), error))?;
+            ready.insert(output.source, new);
+        }
+        let mut updated = Vec::new();
+        let result = self.publish(|path, id| {
+            env.store.entries[id.0 as usize] = ready.remove(&id).unwrap();
+            env.store.revision += 1;
+            updated.push(path.to_owned());
+        });
+        let mut refresh_failure = None;
+        for path in &updated {
+            let refresh = (|| -> Result<()> {
+                if let Some(index) = env.project.as_mut()
+                    && index.get(path).is_some()
+                {
+                    index.update_path(path)?;
+                }
+                env.dependencies([self.outputs[path].source.0 as usize])
+            })();
+            if let Err(error) = refresh {
+                refresh_failure.get_or_insert((path.clone(), error));
             }
-            done.push(path);
-            committed(path, id);
+        }
+        result?;
+        if let Some((path, error)) = refresh_failure {
+            return Err(self.failure(SavePhase::Refresh, Some(&path), updated, error));
+        }
+        Ok(())
+    }
+
+    fn failure(
+        &self,
+        phase: SavePhase,
+        failed: Option<&Path>,
+        committed: Vec<PathBuf>,
+        error: Error,
+    ) -> SaveFailure {
+        let pending = self
+            .outputs
+            .keys()
+            .filter(|path| Some(path.as_path()) != failed && committed.binary_search(path).is_err())
+            .cloned()
+            .collect();
+        SaveFailure {
+            phase,
+            failed: failed.map(Path::to_owned),
+            committed,
+            pending,
+            error: Box::new(error),
+        }
+    }
+
+    fn stage_all(&self) -> std::result::Result<Vec<StagedFile>, SaveFailure> {
+        self.outputs
+            .iter()
+            .map(|(path, output)| {
+                let permissions = output.previous.as_ref().map(|file| &file.permissions);
+                stage(path, &output.bytes, permissions)
+                    .map_err(|error| self.failure(SavePhase::Stage, Some(path), Vec::new(), error))
+            })
+            .collect()
+    }
+
+    fn publish(
+        &self,
+        committed: impl FnMut(&Path, SourceId),
+    ) -> std::result::Result<(), SaveFailure> {
+        self.replace_staged(self.stage_all()?, committed)
+    }
+
+    fn replace_staged(
+        &self,
+        staged: Vec<StagedFile>,
+        mut committed: impl FnMut(&Path, SourceId),
+    ) -> std::result::Result<(), SaveFailure> {
+        let revalidation_failure =
+            |path: &Path, error| self.failure(SavePhase::Revalidate, Some(path), Vec::new(), error);
+        for (path, (output, expected)) in &self.inputs {
+            if DiskFile::inspect(path).map_err(|error| revalidation_failure(output, error))?
+                != *expected
+            {
+                return Err(revalidation_failure(
+                    output,
+                    Error::conflict(format!("source changed since planning: {}", path.display())),
+                ));
+            }
+        }
+        for (path, output) in &self.outputs {
+            let check = || -> Result<bool> {
+                Ok(destination_key(path)? == output.key
+                    && DiskFile::inspect(path)? == output.previous)
+            };
+            if !check().map_err(|error| revalidation_failure(path, error))? {
+                return Err(revalidation_failure(
+                    path,
+                    Error::conflict("destination changed since planning"),
+                ));
+            }
+        }
+
+        let mut done = Vec::new();
+        for ((path, output), tmp) in self.outputs.iter().zip(staged) {
+            if let Err(error) = tmp.replace(path) {
+                return Err(self.failure(SavePhase::Replace, Some(path), done, error.into()));
+            }
+            done.push(path.clone());
+            committed(path, output.source);
+            if let Err(error) = sync_parent(path) {
+                return Err(self.failure(SavePhase::SyncDirectory, Some(path), done, error.into()));
+            }
         }
         Ok(())
     }
@@ -108,15 +295,6 @@ impl Environment {
                             "export memory, archive, WebFile or split entries to a directory",
                         ));
                     }
-                    if !src
-                        .fingerprint
-                        .is_some_and(|fp| fp.matches(path).unwrap_or(false))
-                    {
-                        return Err(Error::conflict(format!(
-                            "source changed or unavailable since load: {}",
-                            path.display()
-                        )));
-                    }
                     path.to_owned()
                 }
                 SaveTarget::ExportDir(dir) => {
@@ -142,13 +320,13 @@ impl Environment {
             if inputs.contains(&key) {
                 return Err(Error::conflict("export would overwrite a loaded input"));
             }
-            if !keys.insert(key) {
+            if !keys.insert(key.clone()) {
                 return Err(Error::conflict(format!(
                     "duplicate output {}",
                     destination.display()
                 )));
             }
-            paths.insert(destination, id);
+            paths.insert(destination, (id, key));
         }
         for key in &keys {
             if key.ancestors().skip(1).any(|p| keys.contains(p)) {
@@ -158,47 +336,71 @@ impl Environment {
                 )));
             }
         }
+        let in_place = target == SaveTarget::InPlace;
+        let mut physical_targets = BTreeSet::new();
         let mut outputs = BTreeMap::new();
-        for (path, id) in paths {
+        let mut inputs = BTreeMap::new();
+        for (path, (id, key)) in paths {
+            let src = self.source(id)?;
+            let previous = DiskFile::inspect(&path)?;
+            if let Some(file) = &previous
+                && (!physical_targets.insert(file.identity) || (in_place && file.links != 1))
+            {
+                return Err(Error::conflict(format!(
+                    "ambiguous physical target: {}",
+                    path.display()
+                )));
+            }
+            if in_place {
+                src.verify_disk_file(previous.as_ref().ok_or_else(|| {
+                    Error::conflict(format!("source no longer exists: {}", path.display()))
+                })?)?;
+            } else if !src.memory_only {
+                let origin = src.origin.path();
+                if !inputs.contains_key(origin) {
+                    let current = DiskFile::inspect(origin)?.ok_or_else(|| {
+                        Error::conflict(format!("source no longer exists: {}", origin.display()))
+                    })?;
+                    if origin.extension().is_some_and(|ext| ext == "split0") {
+                        for index in 1.. {
+                            let part = origin.with_extension(format!("split{index}"));
+                            let state = DiskFile::inspect(&part)?;
+                            let last = state.is_none();
+                            inputs.insert(part, (path.clone(), state));
+                            if last {
+                                break;
+                            }
+                        }
+                    } else if src.origin.entry().is_none() {
+                        src.verify_disk_file(&current)?;
+                    }
+                    inputs.insert(origin.to_owned(), (path.clone(), Some(current)));
+                }
+            }
             outputs.insert(
                 path,
-                (id, encode_source(self, self.source(id)?, changes, packer)?),
+                PlannedOutput {
+                    source: id,
+                    bytes: encode_source(self, src, changes, packer)?,
+                    key,
+                    previous,
+                },
             );
         }
         Ok(SavePlan {
             outputs,
-            in_place: target == SaveTarget::InPlace,
+            inputs,
+            in_place: in_place.then(|| {
+                (
+                    self.identity.clone(),
+                    self.source_revision(),
+                    self.schema_revision(),
+                )
+            }),
         })
     }
     pub fn commit_in_place(&mut self, changes: &ChangeSet) -> Result<()> {
-        let plan = self.plan_save(changes, SaveTarget::InPlace)?;
-        let mut ready = BTreeMap::new();
-        for (id, data) in plan.outputs.values() {
-            let old = self.source(*id)?;
-            let mut new =
-                Source::parse(old.origin.clone(), data.clone().into(), self.store.limits)?;
-            new.id = *id;
-            new.is_dependency = old.is_dependency;
-            ready.insert(*id, new);
-        }
-        let mut updated = Vec::new();
-        let result = plan.publish(|path, id| {
-            self.store.entries[id.0 as usize] = ready.remove(&id).unwrap();
-            self.store.revision += 1;
-            updated.push((path.to_owned(), id.0 as usize));
-        });
-        let refresh = (|| -> Result<()> {
-            if let Some(index) = self.project.as_mut() {
-                for (path, _) in &updated {
-                    if index.get(path).is_some() {
-                        index.update_path(path)?;
-                    }
-                }
-            }
-            self.dependencies(updated.iter().map(|(_, i)| *i))
-        })();
-        result?;
-        refresh.map_err(|e| Error::conflict(format!("committed {updated:?}, refresh failed: {e}")))
+        self.plan_save(changes, SaveTarget::InPlace)?.commit(self)
     }
 }
 
@@ -343,14 +545,25 @@ impl StagedFile {
 }
 /// Write and sync a sibling temporary file before replacing the destination.
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
-    Ok(stage(path, bytes)?.replace(path)?)
+    stage(path, bytes, None)?.replace(path)?;
+    Ok(sync_parent(path)?)
 }
-fn stage(path: &Path, bytes: &[u8]) -> Result<StagedFile> {
+fn output_parent(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+fn sync_parent(path: &Path) -> std::io::Result<()> {
+    if cfg!(unix) {
+        File::open(output_parent(path))?.sync_all()?;
+    }
+    Ok(())
+}
+fn stage(path: &Path, bytes: &[u8], permissions: Option<&fs::Permissions>) -> Result<StagedFile> {
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-    let parent = path
-        .parent()
-        .ok_or_else(|| Error::invalid_data("output directory"))?;
+    let parent = output_parent(path);
     fs::create_dir_all(parent)?;
+    let parent = parent.canonicalize()?;
     let (tmp, mut f) = loop {
         let p = parent.join(format!(
             ".unity-{}-{}.tmp",
@@ -364,8 +577,130 @@ fn stage(path: &Path, bytes: &[u8]) -> Result<StagedFile> {
         }
     };
     let tmp = StagedFile(tmp);
-    let result = f.write_all(bytes).and_then(|()| f.sync_all());
+    let result = (|| -> std::io::Result<()> {
+        f.write_all(bytes)?;
+        if cfg!(unix)
+            && let Some(permissions) = permissions
+        {
+            f.set_permissions(permissions.clone())?;
+        }
+        f.sync_all()
+    })();
     drop(f);
     result?;
     Ok(tmp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ORIGINAL: &[u8] = b"--- !u!1 &1\nGameObject:\n  m_Name: Old\n";
+    const EXTERNAL_EDIT: &[u8] = b"--- !u!1 &1\nGameObject:\n  m_Name: Ext\n";
+
+    fn setup(root: &Path) -> Result<(Environment, ChangeSet)> {
+        for name in ["a.asset", "b.asset", "c.asset"] {
+            fs::write(root.join(name), ORIGINAL)?;
+        }
+        let env = Environment::load(root)?;
+        let mut edit = env.edit();
+        for id in env.objects()? {
+            edit.set_path(id, "m_Name", "New")?;
+        }
+        let changes = edit.finish();
+        Ok((env, changes))
+    }
+
+    #[test]
+    fn source_drift_after_staging_prevents_all_replacement() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (env, changes) = setup(dir.path())?;
+        for target in [
+            SaveTarget::InPlace,
+            SaveTarget::ExportDir(dir.path().join("out")),
+        ] {
+            let plan = env.plan_save(&changes, target)?;
+            let paths: Vec<_> = plan.paths().map(Path::to_owned).collect();
+            let staged = plan.stage_all().unwrap();
+            let source = dir.path().join("b.asset");
+            let modified = fs::metadata(&source)?.modified()?;
+            fs::write(&source, EXTERNAL_EDIT)?;
+            File::options()
+                .write(true)
+                .open(&source)?
+                .set_modified(modified)?;
+
+            let failure = plan
+                .replace_staged(staged, |_, _| panic!("unexpected replacement"))
+                .unwrap_err();
+            assert_eq!(failure.phase, SavePhase::Revalidate);
+            assert!(failure.committed.is_empty());
+            assert_eq!(failure.failed.as_ref(), Some(&paths[1]));
+            assert_eq!(failure.pending, [paths[0].clone(), paths[2].clone()]);
+            assert_eq!(fs::read(&source)?, EXTERNAL_EDIT);
+            assert_eq!(fs::read(dir.path().join("a.asset"))?, ORIGINAL);
+            fs::write(&source, ORIGINAL)?;
+            File::options()
+                .write(true)
+                .open(&source)?
+                .set_modified(modified)?;
+        }
+        assert_eq!(fs::read_dir(dir.path().join("out"))?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn replacement_failure_reports_committed_and_pending_outputs() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (env, changes) = setup(dir.path())?;
+        let plan = env.plan_save(&changes, SaveTarget::ExportDir(dir.path().join("out")))?;
+        let paths: Vec<_> = plan.paths().map(Path::to_owned).collect();
+        let staged = plan.stage_all().unwrap();
+        fs::remove_file(&staged[1].0)?;
+
+        let failure = plan.replace_staged(staged, |_, _| {}).unwrap_err();
+        assert_eq!(failure.phase, SavePhase::Replace);
+        assert_eq!(failure.failed.as_ref(), Some(&paths[1]));
+        assert_eq!(failure.committed, [paths[0].clone()]);
+        assert_eq!(failure.pending, [paths[2].clone()]);
+        assert_eq!(fs::read(&paths[0])?, plan.bytes(&paths[0]).unwrap());
+        assert_eq!(fs::read_dir(paths[0].parent().unwrap())?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn in_place_rejects_hardlinks() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (env, changes) = setup(dir.path())?;
+        fs::hard_link(dir.path().join("a.asset"), dir.path().join("alias.asset"))?;
+        assert!(matches!(
+            env.plan_save(&changes, SaveTarget::InPlace),
+            Err(Error::Conflict(_))
+        ));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn in_place_preserves_unix_permissions_and_rejects_new_symlinks() -> Result<()> {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = tempfile::tempdir()?;
+        let (mut env, changes) = setup(dir.path())?;
+        let first = dir.path().join("a.asset");
+        fs::set_permissions(&first, fs::Permissions::from_mode(0o640))?;
+        let mut plan = env.plan_save(&changes, SaveTarget::InPlace)?;
+        let staged = plan.stage_all().unwrap();
+        let alias = dir.path().join("alias.asset");
+        fs::rename(&first, &alias)?;
+        symlink(&alias, &first)?;
+        let failure = plan.replace_staged(staged, |_, _| {}).unwrap_err();
+        assert_eq!(failure.phase, SavePhase::Revalidate);
+        assert!(failure.committed.is_empty());
+        fs::remove_file(&first)?;
+        fs::rename(&alias, &first)?;
+        plan.commit(&mut env)?;
+        assert_eq!(fs::metadata(&first)?.permissions().mode() & 0o777, 0o640);
+        Ok(())
+    }
 }

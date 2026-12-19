@@ -135,15 +135,18 @@ pub trait ObjectView {
         .ok_or_else(|| Error::not_found("object"))
     }
     fn resolve_yaml_ref(&self, context: SourceId, r: YamlRef) -> Result<Option<ObjectId>> {
+        Ok(self.resolve_yaml_ref_detailed(context, r)?.target())
+    }
+    fn resolve_yaml_ref_detailed(&self, context: SourceId, r: YamlRef) -> Result<Resolution> {
         if r.file_id.is_null() {
-            return Ok(None);
+            return Ok(Resolution::Null);
         }
         let env = self.environment();
         let source = match r.guid {
             None => context,
             Some(g) => {
                 let Some(source) = guid_source(env, g) else {
-                    return Ok(None);
+                    return Ok(Resolution::Unloaded);
                 };
                 source
             }
@@ -154,7 +157,11 @@ pub trait ObjectView {
                 source,
                 anchor: r.file_id,
             };
-            return Ok(self.contains(id)?.then_some(id));
+            return Ok(if self.contains(id)? {
+                Resolution::Resolved(id)
+            } else {
+                Resolution::Missing
+            });
         }
         let mut found = s
             .serialized_files()
@@ -164,8 +171,11 @@ pub trait ObjectView {
                 file_index,
                 path_id: r.file_id,
             });
-        let first = found.next();
-        Ok(first.filter(|_| found.next().is_none()))
+        Ok(match (found.next(), found.next()) {
+            (Some(_), Some(_)) => Resolution::Ambiguous,
+            (Some(id), None) => Resolution::Resolved(id),
+            (None, _) => Resolution::Missing,
+        })
     }
     fn externals(&self, context: ObjectId) -> Result<Vec<&FileIdentifier>> {
         let (s, i) = context.file()?;
@@ -185,8 +195,17 @@ pub trait ObjectView {
         Ok(stored.collect())
     }
     fn resolve_pptr(&self, context: ObjectId, p: PPtr) -> Result<Option<ObjectId>> {
-        if p.is_null() || p.file_id < 0 {
-            return Ok(None);
+        match self.resolve_pptr_detailed(context, p)? {
+            Resolution::Ambiguous => Err(Error::conflict("ambiguous external file")),
+            resolution => Ok(resolution.target()),
+        }
+    }
+    fn resolve_pptr_detailed(&self, context: ObjectId, p: PPtr) -> Result<Resolution> {
+        if p.is_null() {
+            return Ok(Resolution::Null);
+        }
+        if p.file_id < 0 {
+            return Ok(Resolution::Invalid);
         }
         let (source, file_index) = context.file()?;
         let path_id = p.path_id;
@@ -196,10 +215,14 @@ pub trait ObjectView {
                 file_index,
                 path_id,
             };
-            return Ok(self.contains(id)?.then_some(id));
+            return Ok(if self.contains(id)? {
+                Resolution::Resolved(id)
+            } else {
+                Resolution::Missing
+            });
         }
         let Some(&ext) = self.externals(context)?.get(p.file_id as usize - 1) else {
-            return Ok(None);
+            return Ok(Resolution::Invalid);
         };
         let env = self.environment();
         let here = env.source(source)?;
@@ -209,10 +232,14 @@ pub trait ObjectView {
         if let Some(src) = guid
             && env.source(src)?.kind == FileKind::Yaml
         {
-            return self.resolve_yaml_ref(src, YamlRef::local(path_id.0));
+            return self.resolve_yaml_ref_detailed(src, YamlRef::local(path_id.0));
+        }
+        if ext.path.is_empty() && ext.guid.is_zero() {
+            return Ok(Resolution::Invalid);
         }
         let web_parent = here.origin.web_parent();
         let mut ranked = BTreeSet::new();
+        let mut file_loaded = guid.is_some();
         for s in env.sources() {
             if guid.is_some_and(|g| g != s.id) {
                 continue;
@@ -223,6 +250,7 @@ pub trait ObjectView {
                 {
                     continue;
                 }
+                file_loaded = true;
                 if f.object(path_id).is_none() {
                     continue;
                 }
@@ -249,12 +277,16 @@ pub trait ObjectView {
         }
         let mut matches = ranked.into_iter();
         let Some((rank, id)) = matches.next() else {
-            return Ok(None);
+            return Ok(if file_loaded {
+                Resolution::Missing
+            } else {
+                Resolution::Unloaded
+            });
         };
         if matches.next().is_some_and(|(r, _)| r == rank) {
-            return Err(Error::conflict("ambiguous external file"));
+            return Ok(Resolution::Ambiguous);
         }
-        Ok(Some(id))
+        Ok(Resolution::Resolved(id))
     }
     fn find_by_container(&self, pattern: &str) -> Result<Vec<ContainerMatch>> {
         let mut matches = Vec::new();
