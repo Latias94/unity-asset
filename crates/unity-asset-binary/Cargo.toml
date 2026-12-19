@@ -30,11 +30,17 @@ lz4_flex.workspace = true
 lzma-rust2.workspace = true
 brotli.workspace = true
 memmap2 = { workspace = true, optional = true }
+aes = { workspace = true, optional = true }
+clrmeta = { workspace = true, optional = true }
+object = { workspace = true, optional = true }
 
 [features]
-default = ["write"]
+default = ["write", "builtin-tpk", "unitycn", "typetree-gen"]
 write = []
 mmap = ["dep:memmap2"]
+builtin-tpk = []
+unitycn = ["dep:aes"]
+typetree-gen = ["dep:clrmeta", "dep:object"]
 
 [dev-dependencies]
 anyhow.workspace = true
@@ -42,5 +48,5 @@ hex.workspace = true
 tempfile.workspace = true
 
 [package.metadata.docs.rs]
-features = ["write", "mmap"]
+features = ["write", "mmap", "builtin-tpk", "unitycn", "typetree-gen"]
 rustdoc-args = ["--cfg", "docsrs"]

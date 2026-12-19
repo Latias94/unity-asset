@@ -34,9 +34,13 @@ serde_json.workspace = true
 zip.workspace = true
 
 [features]
-default = ["write", "mmap"]
+default = ["write", "mmap", "builtin-tpk", "unitycn", "typetree-gen", "generated-classes"]
 write = ["unity-asset-binary/write"]
 mmap = ["unity-asset-binary/mmap"]
+builtin-tpk = ["unity-asset-binary/builtin-tpk"]
+unitycn = ["unity-asset-binary/unitycn"]
+typetree-gen = ["unity-asset-binary/typetree-gen"]
+generated-classes = []
 decode = ["dep:unity-asset-decode"]
 
 [dev-dependencies]
@@ -45,5 +49,5 @@ serde_json.workspace = true
 tempfile.workspace = true
 
 [package.metadata.docs.rs]
-features = ["write", "mmap"]
+features = ["write", "mmap", "builtin-tpk", "unitycn", "typetree-gen", "generated-classes"]
 rustdoc-args = ["--cfg", "docsrs"]

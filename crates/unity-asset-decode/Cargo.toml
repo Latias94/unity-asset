@@ -18,16 +18,33 @@ indexmap.workspace = true
 serde.workspace = true
 image = { workspace = true, optional = true }
 texture2ddecoder = { workspace = true, optional = true }
+texture-compressor = { workspace = true, optional = true }
 symphonia = { workspace = true, optional = true }
+flate2 = { workspace = true, optional = true }
+lz4_flex = { workspace = true, optional = true }
 
 [features]
 default = []
 texture = ["dep:image"]
 texture-advanced = ["texture", "dep:texture2ddecoder"]
-audio = ["dep:symphonia"]
+texture-encode = ["texture", "dep:texture-compressor"]
+audio = ["dep:symphonia", "dep:flate2"]
 mesh = []
-sprite = ["texture"]
-full = ["texture", "texture-advanced", "audio", "mesh", "sprite"]
+sprite = ["texture", "mesh"]
+shader = ["dep:lz4_flex"]
+font = []
+video = []
+full = [
+    "texture",
+    "texture-advanced",
+    "texture-encode",
+    "audio",
+    "mesh",
+    "sprite",
+    "shader",
+    "font",
+    "video",
+]
 
 [dev-dependencies]
 hex.workspace = true
