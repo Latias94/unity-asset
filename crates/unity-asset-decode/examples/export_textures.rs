@@ -1,85 +1,39 @@
-//! Export Texture2D objects from a Unity binary file.
-//!
-//! Run:
-//! `cargo run -p unity-asset-decode --example export_textures --features texture -- <path> <out_dir>`
-//!
-//! For broader format support, enable `texture-advanced` (or `full`):
-//! `cargo run -p unity-asset-decode --example export_textures --features texture-advanced -- <path> <out_dir>`
+//! Export all Texture2D objects in a bundle to PNG, named by node and path ID.
+//! Run with --features texture-advanced and pass a bundle and output directory.
+#[cfg(feature = "texture")]
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    use std::{env, fs, path::PathBuf};
+    use unity_asset_binary::AssetBundle;
+    use unity_asset_core::class_ids::ids;
+    use unity_asset_decode::{BundleResourceResolver, texture::Texture2D};
 
-use std::path::PathBuf;
-use unity_asset_core::constants::class_ids;
-use unity_asset_decode::file::load_unity_file;
-use unity_asset_decode::texture::Texture2DConverter;
-use unity_asset_decode::{object::ObjectHandle, unity_version::UnityVersion};
-
-fn main() -> unity_asset_decode::Result<()> {
-    let path = std::env::args_os()
-        .nth(1)
-        .map(PathBuf::from)
-        .ok_or_else(|| unity_asset_decode::BinaryError::invalid_format("missing <path>"))?;
-    let out_dir = std::env::args_os()
-        .nth(2)
-        .map(PathBuf::from)
-        .ok_or_else(|| unity_asset_decode::BinaryError::invalid_format("missing <out_dir>"))?;
-
-    std::fs::create_dir_all(&out_dir).map_err(|e| {
-        unity_asset_decode::BinaryError::generic(format!(
-            "Failed to create output dir {}: {}",
-            out_dir.display(),
-            e
-        ))
-    })?;
-
-    let file = load_unity_file(&path)?;
-    let converter = Texture2DConverter::new(UnityVersion::default());
-
-    let mut exported = 0usize;
-    let mut seen = 0usize;
-
-    let mut process = |handle: ObjectHandle<'_>| -> unity_asset_decode::Result<()> {
-        if handle.class_id() != class_ids::TEXTURE_2D {
-            return Ok(());
+    let mut args = env::args_os().skip(1);
+    let input = args.next().ok_or("missing bundle path")?;
+    let output = PathBuf::from(args.next().ok_or("missing output directory")?);
+    let bundle = AssetBundle::from_bytes(fs::read(input)?)?;
+    let resolver = BundleResourceResolver::new(&bundle);
+    fs::create_dir_all(&output)?;
+    for (index, node) in bundle.nodes().iter().enumerate() {
+        if !node.is_serialized_file() {
+            continue;
         }
-        seen += 1;
-        let obj = handle.read()?;
-        let tex = converter.from_unity_object(&obj)?;
-        let image = converter.decode_to_image(&tex)?;
-
-        let stem = obj
-            .name()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| format!("pathid_{}", obj.path_id()));
-        let file_name = format!("{}_{}.png", stem, obj.path_id());
-        let out_path = out_dir.join(file_name);
-
-        unity_asset_decode::texture::TextureExporter::export_png(&image, &out_path)?;
-        exported += 1;
-        Ok(())
-    };
-
-    match file {
-        unity_asset_decode::file::UnityFile::SerializedFile(sf) => {
-            for h in sf.object_handles() {
-                process(h)?;
+        let file = bundle.serialized_file(index)?;
+        for handle in file.handles() {
+            if handle.info().class_id.as_i32() != ids::TEXTURE_2D {
+                continue;
             }
-        }
-        unity_asset_decode::file::UnityFile::AssetBundle(bundle) => {
-            for sf in &bundle.assets {
-                for h in sf.object_handles() {
-                    process(h)?;
-                }
-            }
-        }
-        unity_asset_decode::file::UnityFile::WebFile(_) => {
-            return Err(unity_asset_decode::BinaryError::invalid_format(
-                "WebFile container: pick an entry and parse it via unity-asset Environment/CLI",
-            ));
+            let texture =
+                Texture2D::from_class(&handle.read()?.class)?.with_version(file.unity_version())?;
+            let id = handle.info().path_id.as_i64();
+            let path = output.join(format!("{index}_{id}.png"));
+            texture.save_png(&path, Some(&resolver))?;
+            println!("{} -> {}", texture.name, path.display());
         }
     }
-
-    println!("scanned Texture2D: {}", seen);
-    println!("exported: {}", exported);
-    println!("output: {}", out_dir.display());
-
     Ok(())
+}
+
+#[cfg(not(feature = "texture"))]
+fn main() -> Result<(), &'static str> {
+    Err("enable the texture or texture-advanced feature")
 }

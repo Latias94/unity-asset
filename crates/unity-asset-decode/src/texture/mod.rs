@@ -1,211 +1,313 @@
-//! Texture processing module
-//!
-//! This module provides comprehensive texture processing capabilities for Unity assets,
-//! organized following UnityPy and unity-rs best practices.
-//!
-//! # Architecture
-//!
-//! The module is organized into several sub-modules:
-//! - `formats` - Texture format definitions and metadata
-//! - `types` - Core data structures (Texture2D, etc.)
-//! - `converter` - Main conversion logic from Unity objects
-//! - `decoders` - Specialized decoders for different format categories
-//! - `helpers` - Utility functions for export and data manipulation
-//!
-//! # Examples
-//!
-//! ```rust,no_run
-//! use unity_asset_decode::texture::{TextureFormat, Texture2DConverter, TextureDecoder};
-//! use unity_asset_decode::unity_version::UnityVersion;
-//!
-//! // Create a converter
-//! let converter = Texture2DConverter::new(UnityVersion::default());
-//!
-//! // Convert Unity object to Texture2D (assuming you have a UnityObject)
-//! // let texture = converter.from_unity_object(&unity_object)?;
-//!
-//! // Create a decoder and decode to image
-//! let decoder = TextureDecoder::new();
-//! // let image = decoder.decode(&texture)?;
-//!
-//! // Export the image
-//! // TextureExporter::export_png(&image, "output.png")?;
-//! ```
+//! Texture2D and Texture2DArray base mip decoding and uncompressed encoding.
+mod formats;
+use crate::{ResourceResolver, Result, StreamingInfo, UnityAssetError as Error, bytes, uint};
+use formats::Codec;
+pub use formats::TextureFormat;
+use image::{Rgba, RgbaImage};
+use unity_asset_binary::UnityVersion;
+use unity_asset_core::UnityClass;
 
-pub mod converter;
-pub mod decoders;
-pub mod formats;
-pub mod helpers;
-pub mod types;
-
-// Re-export main types for easy access
-pub use converter::{Texture2DConverter, Texture2DProcessor}; // Processor is legacy alias
-pub use decoders::{Decoder, TextureDecoder};
-pub use formats::{TextureFormat, TextureFormatInfo};
-pub use helpers::{TextureExporter, TextureSwizzler};
-pub use types::{GLTextureSettings, StreamingInfo, Texture2D};
-
-// Re-export decoder types for advanced usage
-pub use decoders::{BasicDecoder, CompressedDecoder, CrunchDecoder, MobileDecoder};
-
-// Re-export export options
-pub use helpers::export::ExportOptions;
-
-/// Main texture processing facade
-///
-/// This struct provides a high-level interface for texture processing,
-/// combining conversion, decoding, and export functionality.
-pub struct TextureProcessor {
-    converter: Texture2DConverter,
-    decoder: TextureDecoder,
+#[derive(Debug, Clone)]
+pub struct Texture2D {
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub format: TextureFormat,
+    pub mip_count: u32,
+    pub image_data: Vec<u8>,
+    pub stream_data: StreamingInfo,
+    /// Absent version selects modern Unity Crunch. Supply the serialized file version for legacy DXT.
+    pub unity_version: Option<UnityVersion>,
+}
+impl Texture2D {
+    pub fn from_class(c: &UnityClass) -> Result<Self> {
+        let format = if let Some(v) = c.get("m_TextureFormat").or_else(|| c.get("m_Format")) {
+            TextureFormat::from(
+                v.as_i64()
+                    .and_then(|n| i32::try_from(n).ok())
+                    .ok_or_else(|| Error::invalid_data("invalid texture format"))?,
+            )
+        } else {
+            graphics_format(uint(c.get("m_GraphicsFormat"), "m_GraphicsFormat")?)?
+        };
+        Ok(Self {
+            name: c.name().unwrap_or_default().into(),
+            width: uint(c.get("m_Width"), "m_Width")?,
+            height: uint(c.get("m_Height"), "m_Height")?,
+            format,
+            mip_count: c
+                .get("m_MipCount")
+                .map_or(Ok(1), |v| uint(Some(v), "m_MipCount"))?,
+            image_data: bytes(c.get("image data").or_else(|| c.get("m_ImageData")))?,
+            stream_data: StreamingInfo::parse(c.get("m_StreamData"))?,
+            unity_version: None,
+        })
+    }
+    pub fn with_version(mut self, version: &str) -> Result<Self> {
+        self.unity_version = Some(UnityVersion::parse(version)?);
+        Ok(self)
+    }
+    /// Decode to top-left origin, ready for image export.
+    pub fn decode_to_image(&self, resolver: Option<&dyn ResourceResolver>) -> Result<RgbaImage> {
+        self.decode_with_flip(resolver, true)
+    }
+    pub fn decode_with_flip(
+        &self,
+        resolver: Option<&dyn ResourceResolver>,
+        flip_y: bool,
+    ) -> Result<RgbaImage> {
+        self.decode(&self.stream_data.data(&self.image_data, resolver)?, flip_y)
+    }
+    fn decode(&self, data: &[u8], flip_y: bool) -> Result<RgbaImage> {
+        let modern = self
+            .unity_version
+            .as_ref()
+            .is_none_or(|v| (v.major, v.minor) >= (2017, 3));
+        decode(data, self.width, self.height, self.format, flip_y, modern)
+    }
+    pub fn save_png(
+        &self,
+        path: impl AsRef<std::path::Path>,
+        resolver: Option<&dyn ResourceResolver>,
+    ) -> Result<()> {
+        self.decode_to_image(resolver)?
+            .save_with_format(path, image::ImageFormat::Png)
+            .map_err(|e| Error::with_source("writing texture PNG", e))
+    }
 }
 
-impl TextureProcessor {
-    /// Create a new texture processor
-    pub fn new(version: crate::unity_version::UnityVersion) -> Self {
-        Self {
-            converter: Texture2DConverter::new(version),
-            decoder: TextureDecoder::new(),
+// Texture arrays in newer assets use GraphicsFormat, a separate numbering scheme.
+fn graphics_format(id: u32) -> Result<TextureFormat> {
+    use TextureFormat::*;
+    Ok(match id {
+        1 | 5 => R8,
+        2 | 6 => RG16,
+        3 | 7 => RGB24,
+        4 | 8 => RGBA32,
+        21 => R16,
+        22 => RG32,
+        23 => RGB48,
+        24 => RGBA64,
+        45 => RHalf,
+        46 => RGHalf,
+        48 => RGBAHalf,
+        49 => RFloat,
+        50 => RGFloat,
+        52 => RGBAFloat,
+        57 | 59 => BGRA32,
+        96 | 97 => DXT1,
+        100 | 101 => DXT5,
+        102 => BC4,
+        104 => BC5,
+        106 => BC6H,
+        108 | 109 => BC7,
+        118 => ETC_RGB4,
+        119 | 120 => ETC2_RGB,
+        121 | 122 => ETC2_RGBA1,
+        123 | 124 => ETC2_RGBA8,
+        125 => EAC_R,
+        126 => EAC_R_SIGNED,
+        127 => EAC_RG,
+        128 => EAC_RG_SIGNED,
+        129 | 130 => ASTC_RGBA_4x4,
+        131 | 132 => ASTC_RGBA_5x5,
+        133 | 134 => ASTC_RGBA_6x6,
+        135 | 136 => ASTC_RGBA_8x8,
+        137 | 138 => ASTC_RGBA_10x10,
+        139 | 140 => ASTC_RGBA_12x12,
+        _ => return Err(Error::unsupported(format!("GraphicsFormat {id}"))),
+    })
+}
+#[derive(Debug, Clone)]
+pub struct Texture2DArray {
+    pub texture: Texture2D,
+    pub depth: u32,
+}
+impl Texture2DArray {
+    pub fn from_class(c: &UnityClass) -> Result<Self> {
+        Ok(Self {
+            texture: Texture2D::from_class(c)?,
+            depth: uint(c.get("m_Depth"), "m_Depth")?,
+        })
+    }
+    /// Each layer includes its full mip chain.
+    pub fn layer_data(
+        &self,
+        index: u32,
+        resolver: Option<&dyn ResourceResolver>,
+    ) -> Result<Vec<u8>> {
+        if index >= self.depth {
+            return Err(Error::invalid_data("layer outside texture array"));
+        }
+        let t = &self.texture;
+        let s = &t.stream_data;
+        let total = if s.is_streamed() {
+            s.size as usize
+        } else {
+            t.image_data.len()
+        };
+        let len = total / self.depth as usize;
+        if len == 0 || total % self.depth as usize != 0 {
+            return Err(Error::invalid_data("invalid texture array length"));
+        }
+        let start = index as usize * len;
+        if s.is_streamed() {
+            let range = StreamingInfo {
+                path: s.path.clone(),
+                offset: s
+                    .offset
+                    .checked_add(start as u64)
+                    .ok_or_else(|| Error::invalid_data("layer offset overflow"))?,
+                size: len as u32,
+            };
+            Ok(range.data(&[], resolver)?.into_owned())
+        } else {
+            Ok(t.image_data[start..start + len].to_vec())
         }
     }
-
-    /// Process Unity object to Texture2D
-    pub fn convert_object(
+    pub fn decode_layer(
         &self,
-        obj: &crate::object::UnityObject,
-    ) -> crate::error::Result<Texture2D> {
-        self.converter.from_unity_object(obj)
-    }
-
-    /// Decode texture to RGBA image
-    pub fn decode_texture(&self, texture: &Texture2D) -> crate::error::Result<image::RgbaImage> {
-        self.decoder.decode(texture)
-    }
-
-    /// Full pipeline: convert object -> decode -> export
-    pub fn process_and_export<P: AsRef<std::path::Path>>(
-        &self,
-        obj: &crate::object::UnityObject,
-        output_path: P,
-    ) -> crate::error::Result<()> {
-        let texture = self.convert_object(obj)?;
-        let image = self.decode_texture(&texture)?;
-        TextureExporter::export_auto(&image, output_path)
-    }
-
-    /// Check if a format can be processed
-    pub fn can_process(&self, format: TextureFormat) -> bool {
-        self.decoder.can_decode(format)
-    }
-
-    /// Get list of supported formats
-    pub fn supported_formats(&self) -> Vec<TextureFormat> {
-        self.decoder.supported_formats()
+        index: u32,
+        resolver: Option<&dyn ResourceResolver>,
+    ) -> Result<RgbaImage> {
+        self.texture
+            .decode(&self.layer_data(index, resolver)?, true)
     }
 }
 
-impl Default for TextureProcessor {
-    fn default() -> Self {
-        Self::new(crate::unity_version::UnityVersion::default())
-    }
-}
-
-/// Convenience functions for common operations
-/// Create a texture processor with default settings
-pub fn create_processor() -> TextureProcessor {
-    TextureProcessor::default()
-}
-
-/// Quick function to check if a format is supported
-pub fn is_format_supported(format: TextureFormat) -> bool {
-    let decoder = TextureDecoder::new();
-    decoder.can_decode(format)
-}
-
-/// Get all supported texture formats
-pub fn get_supported_formats() -> Vec<TextureFormat> {
-    let decoder = TextureDecoder::new();
-    decoder.supported_formats()
-}
-
-/// Quick function to decode texture data
-pub fn decode_texture_data(
-    format: TextureFormat,
+pub fn decode_texture2d(
+    data: &[u8],
     width: u32,
     height: u32,
-    data: Vec<u8>,
-) -> crate::error::Result<image::RgbaImage> {
-    let texture = Texture2D {
-        name: "decoded_texture".to_string(),
-        width: width as i32,
-        height: height as i32,
-        format,
-        image_data: data,
-        ..Default::default()
+    format: TextureFormat,
+    flip_y: bool,
+) -> Result<RgbaImage> {
+    decode(data, width, height, format, flip_y, true)
+}
+fn decode(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    format: TextureFormat,
+    flip_y: bool,
+    modern: bool,
+) -> Result<RgbaImage> {
+    let count = u64::from(width) * u64::from(height);
+    if count == 0 {
+        return Err(Error::invalid_data("empty texture"));
+    }
+    if count > 1 << 28 {
+        return Err(Error::limit_exceeded("texture pixels", count, 1 << 28));
+    }
+    match format.codec(modern) {
+        Codec::Unsupported => Err(Error::unsupported(format!("decoding {format:?}"))),
+        Codec::Raw { stride, read, .. } => {
+            if (data.len() as u64) < count * stride as u64 {
+                return Err(Error::invalid_data("truncated texture"));
+            }
+            Ok(RgbaImage::from_fn(width, height, |x, y| {
+                let start = source_index(x, y, width, height, flip_y) * stride;
+                Rgba(read(&data[start..start + stride]))
+            }))
+        }
+        #[cfg(feature = "texture-advanced")]
+        Codec::Blocks(decode, layout) => {
+            use formats::Layout;
+            let (mut w, mut h) = (width as usize, height as usize);
+            let mut opaque = false;
+            match layout {
+                Layout::Square(side, bytes) => {
+                    if data.len() < w.div_ceil(side) * h.div_ceil(side) * bytes {
+                        return Err(Error::invalid_data(format!("truncated {format:?} blocks")));
+                    }
+                }
+                Layout::Pvrtc {
+                    block_width,
+                    opaque: rgb,
+                } => {
+                    // PVRTC stores at least two blocks along each axis, even for tiny mips.
+                    w = w.max(block_width * 2);
+                    h = h.max(8);
+                    opaque = rgb;
+                    if (data.len() as u64)
+                        < w.div_ceil(block_width) as u64 * h.div_ceil(4) as u64 * 8
+                    {
+                        return Err(Error::invalid_data("truncated PVRTC"));
+                    }
+                }
+                Layout::Crunch => validate_crunch(data, width, height)?,
+            }
+            if w as u64 * h as u64 > 1 << 28 {
+                return Err(Error::limit_exceeded(
+                    "padded pixels",
+                    w as u64 * h as u64,
+                    1 << 28,
+                ));
+            }
+            let mut pixels = vec![0; w * h];
+            decode(data, w, h, &mut pixels).map_err(Error::invalid_data)?;
+            if w != width as usize {
+                for y in 1..height as usize {
+                    pixels.copy_within(y * w..y * w + width as usize, y * width as usize)
+                }
+            }
+            if opaque {
+                for p in &mut pixels {
+                    *p |= 0xff00_0000
+                }
+            }
+            Ok(bgra_u32_to_rgba(&pixels, width, height, flip_y))
+        }
+    }
+}
+
+#[cfg(feature = "texture-advanced")]
+fn validate_crunch(data: &[u8], width: u32, height: u32) -> Result<()> {
+    if data.len() < 74
+        || !data.starts_with(b"Hx")
+        || u16::from_be_bytes([data[12], data[13]]) as u32 != width
+        || u16::from_be_bytes([data[14], data[15]]) as u32 != height
+        || u32::from_be_bytes(data[6..10].try_into().unwrap()) as usize > data.len()
+        || data[16] == 0
+        || data[16] > 16
+        || data[17] != 1
+        || 70 + 4 * data[16] as usize > data.len()
+    {
+        return Err(Error::invalid_data("invalid Crunch header"));
+    }
+    Ok(())
+}
+fn source_index(x: u32, y: u32, width: u32, height: u32, flip: bool) -> usize {
+    let row = if flip { height - 1 - y } else { y };
+    row as usize * width as usize + x as usize
+}
+#[cfg(feature = "texture-advanced")]
+fn bgra_u32_to_rgba(buf: &[u32], width: u32, height: u32, flip_y: bool) -> RgbaImage {
+    RgbaImage::from_fn(width, height, |x, y| {
+        let px = buf[source_index(x, y, width, height, flip_y)];
+        Rgba([
+            (px >> 16) as u8,
+            (px >> 8) as u8,
+            px as u8,
+            (px >> 24) as u8,
+        ])
+    })
+}
+pub fn encode_texture2d(image: &RgbaImage, format: TextureFormat, flip_y: bool) -> Result<Vec<u8>> {
+    let Codec::Raw {
+        stride,
+        write: Some(write),
+        ..
+    } = format.codec(true)
+    else {
+        return Err(Error::unsupported(format!("encoding {format:?}")));
     };
-
-    let decoder = TextureDecoder::new();
-    decoder.decode(&texture)
-}
-
-/// Quick function to export image with automatic format detection
-pub fn export_image<P: AsRef<std::path::Path>>(
-    image: &image::RgbaImage,
-    path: P,
-) -> crate::error::Result<()> {
-    TextureExporter::export_auto(image, path)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_format_support() {
-        // Basic formats should always be supported
-        assert!(is_format_supported(TextureFormat::RGBA32));
-        assert!(is_format_supported(TextureFormat::RGB24));
-        assert!(is_format_supported(TextureFormat::ARGB32));
+    let mut out = Vec::with_capacity(image.as_raw().len() / 4 * stride);
+    for y in 0..image.height() {
+        let row = if flip_y { image.height() - 1 - y } else { y };
+        for x in 0..image.width() {
+            write(image.get_pixel(x, row).0, &mut out)
+        }
     }
-
-    #[test]
-    fn test_processor_creation() {
-        let processor = create_processor();
-        assert!(processor.can_process(TextureFormat::RGBA32));
-    }
-
-    #[test]
-    fn test_supported_formats_list() {
-        let formats = get_supported_formats();
-        assert!(!formats.is_empty());
-        assert!(formats.contains(&TextureFormat::RGBA32));
-    }
-
-    #[test]
-    fn test_texture_format_info() {
-        let format = TextureFormat::RGBA32;
-        let info = format.info();
-        assert_eq!(info.name, "RGBA32");
-        assert_eq!(info.bits_per_pixel, 32);
-        assert!(!info.compressed);
-        assert!(info.has_alpha);
-        assert!(info.supported);
-    }
-
-    #[test]
-    fn test_format_categories() {
-        assert!(TextureFormat::RGBA32.is_basic_format());
-        assert!(!TextureFormat::RGBA32.is_compressed_format());
-        assert!(!TextureFormat::RGBA32.is_mobile_format());
-        assert!(!TextureFormat::RGBA32.is_crunch_compressed());
-
-        assert!(TextureFormat::DXT1.is_compressed_format());
-        assert!(!TextureFormat::DXT1.is_basic_format());
-
-        assert!(TextureFormat::ETC2_RGB.is_mobile_format());
-        assert!(!TextureFormat::ETC2_RGB.is_basic_format());
-
-        assert!(TextureFormat::DXT1Crunched.is_crunch_compressed());
-        assert!(!TextureFormat::DXT1Crunched.is_basic_format());
-    }
+    Ok(out)
 }

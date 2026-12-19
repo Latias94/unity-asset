@@ -1,357 +1,234 @@
-//! Unity Sprite processing module
-//!
-//! This module provides comprehensive Sprite processing capabilities,
-//! organized following UnityPy and unity-rs best practices.
-//!
-//! # Architecture
-//!
-//! The module is organized into several sub-modules:
-//! - `types` - Core data structures (Sprite, SpriteRenderData, etc.)
-//! - `parser` - Sprite parsing from Unity objects
-//! - `processor` - High-level sprite processing and image extraction
-//!
-//! # Examples
-//!
-//! ```rust,no_run
-//! use unity_asset_decode::sprite::{SpriteProcessor, SpriteConfig};
-//! use unity_asset_decode::unity_version::UnityVersion;
-//!
-//! // Create processor with custom configuration
-//! let version = UnityVersion::parse_version("2020.3.12f1")?;
-//! let config = SpriteConfig {
-//!     extract_images: true,
-//!     process_atlas: true,
-//!     max_sprite_size: Some((2048, 2048)),
-//!     apply_transformations: true,
-//! };
-//! let processor = SpriteProcessor::with_config(version, config);
-//!
-//! // Note: In real usage, you would create a UnityObject from parsed data
-//! // For demonstration, we'll just show the processor creation
-//! println!("Sprite processed successfully");
-//! # Ok::<(), unity_asset_decode::error::BinaryError>(())
-//! ```
+//! Sprite render data, atlas lookup and top-left-origin image extraction.
+use crate::{Result, UnityAssetError as Error, uint};
+use image::{RgbaImage, imageops};
+use indexmap::IndexMap;
+use unity_asset_core::{Guid, PPtr, UnityClass, UnityValue as Value};
 
-pub mod parser;
-pub mod processor;
-pub mod types;
-
-// Re-export main types for easy access
-pub use parser::SpriteParser;
-pub use processor::{SpriteProcessor, SpriteStats};
-pub use types::{
-    // Core sprite types
-    Sprite,
-    SpriteAtlas,
-    SpriteBorder,
-    // Configuration and results
-    SpriteConfig,
-    SpriteInfo,
-    SpriteOffset,
-    SpritePivot,
-    SpriteRect,
-    SpriteRenderData,
-    SpriteResult,
-    SpriteSettings,
-};
-
-/// Main sprite processing facade
-///
-/// This struct provides a high-level interface for sprite processing,
-/// combining parsing and processing functionality.
-pub struct SpriteManager {
-    processor: SpriteProcessor,
+pub type RenderDataKey = (Guid, i64);
+fn key(v: &Value) -> Result<RenderDataKey> {
+    let first = v
+        .get("first")
+        .ok_or_else(|| Error::invalid_data("missing sprite GUID"))?;
+    let mut data = [0; 16];
+    for (i, chunk) in data.chunks_exact_mut(4).enumerate() {
+        let field = format!("data[{i}]");
+        chunk.copy_from_slice(&uint(first.get(&field), &field)?.to_le_bytes());
+    }
+    let id = v
+        .get("second")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| Error::invalid_data("missing sprite key ID"))?;
+    Ok((Guid(data), id))
 }
-
-impl SpriteManager {
-    /// Create a new sprite manager
-    pub fn new(version: crate::unity_version::UnityVersion) -> Self {
+fn component(v: &Value, k: &str) -> Result<f32> {
+    v.get(k)
+        .and_then(Value::as_f64)
+        .map(|n| n as f32)
+        .filter(|n| n.is_finite())
+        .ok_or_else(|| Error::invalid_data(format!("invalid sprite {k}")))
+}
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Rect {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+impl Rect {
+    fn parse(v: Option<&Value>) -> Result<Self> {
+        let v = v.ok_or_else(|| Error::invalid_data("missing sprite rectangle"))?;
+        Ok(Self {
+            x: component(v, "x")?,
+            y: component(v, "y")?,
+            width: component(v, "width")?,
+            height: component(v, "height")?,
+        })
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PackingRotation {
+    None,
+    FlipHorizontal,
+    FlipVertical,
+    Rotate180,
+    Rotate90,
+    Unknown(u32),
+}
+#[derive(Debug, Clone, Copy)]
+pub struct SpriteSettings {
+    pub packed: bool,
+    pub packing_mode: u32,
+    pub packing_rotation: PackingRotation,
+    pub mesh_type: u32,
+}
+impl From<u32> for SpriteSettings {
+    fn from(raw: u32) -> Self {
+        use PackingRotation::*;
         Self {
-            processor: SpriteProcessor::new(version),
-        }
-    }
-
-    /// Create a sprite manager with custom configuration
-    pub fn with_config(version: crate::unity_version::UnityVersion, config: SpriteConfig) -> Self {
-        Self {
-            processor: SpriteProcessor::with_config(version, config),
-        }
-    }
-
-    /// Process sprite from Unity object
-    pub fn process_sprite(
-        &self,
-        object: &crate::object::UnityObject,
-    ) -> crate::error::Result<SpriteResult> {
-        self.processor.parse_sprite(object)
-    }
-
-    /// Process sprite with texture for image extraction
-    pub fn process_sprite_with_texture(
-        &self,
-        sprite_object: &crate::object::UnityObject,
-        texture: &crate::texture::Texture2D,
-    ) -> crate::error::Result<SpriteResult> {
-        self.processor
-            .process_sprite_with_texture(sprite_object, texture)
-    }
-
-    /// Process multiple sprites as an atlas
-    pub fn process_sprite_atlas(
-        &self,
-        sprites: &[&crate::object::UnityObject],
-    ) -> crate::error::Result<SpriteAtlas> {
-        self.processor.process_sprite_atlas(sprites)
-    }
-
-    /// Get sprite statistics
-    pub fn get_statistics(&self, sprites: &[&Sprite]) -> SpriteStats {
-        self.processor.get_sprite_stats(sprites)
-    }
-
-    /// Validate sprite data
-    pub fn validate_sprite(&self, sprite: &Sprite) -> crate::error::Result<()> {
-        self.processor.validate_sprite(sprite)
-    }
-
-    /// Get supported features
-    pub fn get_supported_features(&self) -> Vec<&'static str> {
-        self.processor.get_supported_features()
-    }
-
-    /// Check if a feature is supported
-    pub fn is_feature_supported(&self, feature: &str) -> bool {
-        self.processor.is_feature_supported(feature)
-    }
-
-    /// Get the current configuration
-    pub fn config(&self) -> &SpriteConfig {
-        self.processor.config()
-    }
-
-    /// Set the configuration
-    pub fn set_config(&mut self, config: SpriteConfig) {
-        self.processor.set_config(config);
-    }
-
-    /// Get the Unity version
-    pub fn version(&self) -> &crate::unity_version::UnityVersion {
-        self.processor.version()
-    }
-
-    /// Set the Unity version
-    pub fn set_version(&mut self, version: crate::unity_version::UnityVersion) {
-        self.processor.set_version(version);
-    }
-}
-
-impl Default for SpriteManager {
-    fn default() -> Self {
-        Self::new(crate::unity_version::UnityVersion::default())
-    }
-}
-
-/// Convenience functions for common operations
-/// Create a sprite manager with default settings
-pub fn create_manager(version: crate::unity_version::UnityVersion) -> SpriteManager {
-    SpriteManager::new(version)
-}
-
-/// Create a sprite manager optimized for performance
-pub fn create_performance_manager(version: crate::unity_version::UnityVersion) -> SpriteManager {
-    let config = SpriteConfig {
-        extract_images: false,
-        process_atlas: false,
-        max_sprite_size: Some((1024, 1024)),
-        apply_transformations: false,
-    };
-    SpriteManager::with_config(version, config)
-}
-
-/// Create a sprite manager with full features
-pub fn create_full_manager(version: crate::unity_version::UnityVersion) -> SpriteManager {
-    let config = SpriteConfig {
-        extract_images: true,
-        process_atlas: true,
-        max_sprite_size: None,
-        apply_transformations: true,
-    };
-    SpriteManager::with_config(version, config)
-}
-
-/// Parse sprite from Unity object (convenience function)
-pub fn parse_sprite(
-    object: &crate::object::UnityObject,
-    version: &crate::unity_version::UnityVersion,
-) -> crate::error::Result<Sprite> {
-    let parser = SpriteParser::new(version.clone());
-    let result = parser.parse_from_unity_object(object)?;
-    Ok(result.sprite)
-}
-
-/// Extract sprite image from texture (convenience function)
-pub fn extract_sprite_image(
-    sprite: &Sprite,
-    texture: &crate::texture::Texture2D,
-    version: &crate::unity_version::UnityVersion,
-) -> crate::error::Result<Vec<u8>> {
-    let processor = SpriteProcessor::new(version.clone());
-    processor.extract_sprite_image(sprite, texture)
-}
-
-/// Validate sprite data (convenience function)
-pub fn validate_sprite(sprite: &Sprite) -> crate::error::Result<()> {
-    let processor = SpriteProcessor::default();
-    processor.validate_sprite(sprite)
-}
-
-/// Get sprite area in pixels
-pub fn get_sprite_area(sprite: &Sprite) -> f32 {
-    sprite.get_area()
-}
-
-/// Check if sprite is 9-slice
-pub fn is_nine_slice_sprite(sprite: &Sprite) -> bool {
-    sprite.has_border()
-}
-
-/// Check if sprite is from atlas
-pub fn is_atlas_sprite(sprite: &Sprite) -> bool {
-    sprite.is_atlas_sprite()
-}
-
-/// Get sprite aspect ratio
-pub fn get_sprite_aspect_ratio(sprite: &Sprite) -> f32 {
-    sprite.get_aspect_ratio()
-}
-
-/// Check if Unity version supports sprite feature
-pub fn is_sprite_feature_supported(
-    version: &crate::unity_version::UnityVersion,
-    feature: &str,
-) -> bool {
-    match feature {
-        "basic_sprite" | "rect" | "pivot" => true,
-        "border" | "pixels_to_units" => version.major >= 5,
-        "polygon_sprites" | "sprite_atlas" => version.major >= 2017,
-        "sprite_mesh" | "sprite_physics" => version.major >= 2018,
-        _ => false,
-    }
-}
-
-/// Get recommended sprite configuration for Unity version
-pub fn get_recommended_config(version: &crate::unity_version::UnityVersion) -> SpriteConfig {
-    if version.major >= 2018 {
-        // Modern Unity - full features
-        SpriteConfig {
-            extract_images: true,
-            process_atlas: true,
-            max_sprite_size: None,
-            apply_transformations: true,
-        }
-    } else if version.major >= 2017 {
-        // Unity 2017 - atlas support
-        SpriteConfig {
-            extract_images: true,
-            process_atlas: true,
-            max_sprite_size: Some((2048, 2048)),
-            apply_transformations: true,
-        }
-    } else if version.major >= 5 {
-        // Unity 5+ - basic features
-        SpriteConfig {
-            extract_images: true,
-            process_atlas: false,
-            max_sprite_size: Some((1024, 1024)),
-            apply_transformations: false,
-        }
-    } else {
-        // Legacy Unity - minimal features
-        SpriteConfig {
-            extract_images: false,
-            process_atlas: false,
-            max_sprite_size: Some((512, 512)),
-            apply_transformations: false,
+            packed: raw & 1 != 0,
+            packing_mode: (raw >> 1) & 1,
+            packing_rotation: match (raw >> 2) & 15 {
+                0 => None,
+                1 => FlipHorizontal,
+                2 => FlipVertical,
+                3 => Rotate180,
+                4 => Rotate90,
+                n => Unknown(n),
+            },
+            mesh_type: (raw >> 6) & 1,
         }
     }
 }
-
-/// Sprite processing options
+fn pointer(v: Option<&Value>) -> Option<PPtr> {
+    v.and_then(PPtr::from_unity_value).filter(|p| !p.is_null())
+}
 #[derive(Debug, Clone)]
-pub struct ProcessingOptions {
-    pub parallel_processing: bool,
-    pub cache_results: bool,
-    pub validate_sprites: bool,
-    pub generate_thumbnails: bool,
+pub struct SpriteAtlasData {
+    pub texture: PPtr,
+    pub alpha_texture: Option<PPtr>,
+    pub texture_rect: Rect,
+    pub texture_rect_offset: [f32; 2],
+    pub settings_raw: u32,
 }
-
-impl Default for ProcessingOptions {
-    fn default() -> Self {
-        Self {
-            parallel_processing: false,
-            cache_results: true,
-            validate_sprites: true,
-            generate_thumbnails: false,
+impl SpriteAtlasData {
+    fn parse(v: &Value) -> Result<Self> {
+        let texture_rect_offset = match v.get("textureRectOffset") {
+            Some(p) => [component(p, "x")?, component(p, "y")?],
+            None => [0.; 2],
+        };
+        Ok(Self {
+            texture: v
+                .get("texture")
+                .and_then(PPtr::from_unity_value)
+                .ok_or_else(|| Error::invalid_data("missing sprite texture pointer"))?,
+            alpha_texture: pointer(v.get("alphaTexture")),
+            texture_rect: Rect::parse(v.get("textureRect"))?,
+            texture_rect_offset,
+            settings_raw: uint(v.get("settingsRaw"), "settingsRaw")?,
+        })
+    }
+    pub fn settings(&self) -> SpriteSettings {
+        self.settings_raw.into()
+    }
+    /// Inputs use the same orientation as Texture2D::decode_to_image. Unity
+    /// rectangles measure from the lower left. Round both edges independently.
+    pub fn crop(&self, texture: &RgbaImage, alpha: Option<&RgbaImage>) -> Result<RgbaImage> {
+        let r = self.texture_rect;
+        let (x, y, right, top) = (
+            r.x.round(),
+            r.y.round(),
+            (r.x + r.width).round(),
+            (r.y + r.height).round(),
+        );
+        if !(x >= 0.
+            && y >= 0.
+            && right > x
+            && top > y
+            && right <= texture.width() as f32
+            && top <= texture.height() as f32)
+        {
+            return Err(Error::invalid_data("invalid sprite textureRect"));
         }
+        let (left, upper) = (x as u32, texture.height() - top as u32);
+        let mut img =
+            imageops::crop_imm(texture, left, upper, (right - x) as u32, (top - y) as u32)
+                .to_image();
+        if self.alpha_texture.is_some() {
+            let alpha = alpha.ok_or_else(|| Error::not_found("sprite alphaTexture"))?;
+            if alpha.dimensions() != texture.dimensions() {
+                return Err(Error::invalid_data("alphaTexture size mismatch"));
+            }
+            for (x, y, p) in img.enumerate_pixels_mut() {
+                p[3] = alpha.get_pixel(left + x, upper + y)[0]
+            }
+        }
+        let settings = self.settings();
+        if !settings.packed {
+            return Ok(img);
+        }
+        use PackingRotation::*;
+        Ok(match settings.packing_rotation {
+            None => img,
+            FlipHorizontal => imageops::flip_horizontal(&img),
+            FlipVertical => imageops::flip_vertical(&img),
+            Rotate180 => imageops::rotate180(&img),
+            // Undo clockwise atlas packing in top-left image coordinates.
+            Rotate90 => imageops::rotate270(&img),
+            Unknown(n) => return Err(Error::unsupported(format!("sprite packing rotation {n}"))),
+        })
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_manager_creation() {
-        let version = crate::unity_version::UnityVersion::default();
-        let manager = create_manager(version);
-        assert!(manager.get_supported_features().contains(&"basic_sprite"));
+#[derive(Debug, Clone)]
+pub struct SpriteAtlas {
+    pub name: String,
+    pub render_data_map: IndexMap<RenderDataKey, SpriteAtlasData>,
+}
+impl SpriteAtlas {
+    pub fn from_class(c: &UnityClass) -> Result<Self> {
+        let mut render_data_map = IndexMap::new();
+        for entry in c
+            .get("m_RenderDataMap")
+            .and_then(Value::as_array)
+            .ok_or_else(|| Error::invalid_data("missing m_RenderDataMap"))?
+        {
+            let get = |k| {
+                entry
+                    .get(k)
+                    .ok_or_else(|| Error::invalid_data("invalid atlas map pair"))
+            };
+            if render_data_map
+                .insert(key(get("first")?)?, SpriteAtlasData::parse(get("second")?)?)
+                .is_some()
+            {
+                return Err(Error::conflict("duplicate sprite key"));
+            }
+        }
+        Ok(Self {
+            name: c.name().unwrap_or_default().into(),
+            render_data_map,
+        })
     }
-
-    #[test]
-    fn test_performance_manager() {
-        let version = crate::unity_version::UnityVersion::default();
-        let manager = create_performance_manager(version);
-        assert!(!manager.config().extract_images);
-        assert!(!manager.config().process_atlas);
+}
+#[derive(Debug, Clone)]
+pub struct Sprite {
+    pub name: String,
+    pub rect: Rect,
+    pub render_data: SpriteAtlasData,
+    pub sprite_atlas: Option<PPtr>,
+    pub render_data_key: Option<RenderDataKey>,
+}
+impl Sprite {
+    pub fn from_class(c: &UnityClass) -> Result<Self> {
+        Ok(Self {
+            name: c.name().unwrap_or_default().into(),
+            rect: Rect::parse(c.get("m_Rect"))?,
+            render_data: SpriteAtlasData::parse(
+                c.get("m_RD")
+                    .ok_or_else(|| Error::invalid_data("missing m_RD"))?,
+            )?,
+            sprite_atlas: pointer(c.get("m_SpriteAtlas")),
+            render_data_key: c.get("m_RenderDataKey").map(key).transpose()?,
+        })
     }
-
-    #[test]
-    fn test_full_manager() {
-        let version = crate::unity_version::UnityVersion::default();
-        let manager = create_full_manager(version);
-        assert!(manager.config().extract_images);
-        assert!(manager.config().process_atlas);
+    /// Some bundles link sprites by render key even with a null atlas PPtr.
+    pub fn resolve<'a>(&'a self, atlas: Option<&'a SpriteAtlas>) -> Result<&'a SpriteAtlasData> {
+        if let Some(data) = atlas.and_then(|a| a.render_data_map.get(&self.render_data_key?)) {
+            return Ok(data);
+        }
+        if self.sprite_atlas.is_some() || self.render_data.texture.is_null() {
+            return Err(Error::not_found("sprite atlas render data"));
+        }
+        Ok(&self.render_data)
     }
-
-    #[test]
-    fn test_feature_support() {
-        let version_2020 =
-            crate::unity_version::UnityVersion::parse_version("2020.3.12f1").unwrap();
-        assert!(is_sprite_feature_supported(&version_2020, "basic_sprite"));
-        assert!(is_sprite_feature_supported(
-            &version_2020,
-            "polygon_sprites"
-        ));
-        assert!(is_sprite_feature_supported(&version_2020, "sprite_mesh"));
-
-        let version_2017 =
-            crate::unity_version::UnityVersion::parse_version("2017.4.40f1").unwrap();
-        assert!(is_sprite_feature_supported(&version_2017, "sprite_atlas"));
-        assert!(!is_sprite_feature_supported(&version_2017, "sprite_mesh"));
-    }
-
-    #[test]
-    fn test_recommended_config() {
-        let version_2020 =
-            crate::unity_version::UnityVersion::parse_version("2020.3.12f1").unwrap();
-        let config = get_recommended_config(&version_2020);
-        assert!(config.extract_images);
-        assert!(config.process_atlas);
-        assert!(config.apply_transformations);
-
-        let version_5 = crate::unity_version::UnityVersion::parse_version("5.6.7f1").unwrap();
-        let config = get_recommended_config(&version_5);
-        assert!(config.extract_images);
-        assert!(!config.process_atlas);
+    pub fn decode_to_image<'a>(
+        &self,
+        atlas: Option<&SpriteAtlas>,
+        mut lookup: impl FnMut(PPtr) -> Result<&'a RgbaImage>,
+    ) -> Result<RgbaImage> {
+        let data = self.resolve(atlas)?;
+        data.crop(
+            lookup(data.texture)?,
+            data.alpha_texture.map(lookup).transpose()?,
+        )
     }
 }

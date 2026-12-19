@@ -1,236 +1,184 @@
-//! Audio processing module
-//!
-//! This module provides comprehensive audio processing capabilities for Unity assets,
-//! organized following UnityPy and unity-rs best practices.
-//!
-//! # Architecture
-//!
-//! The module is organized into several sub-modules:
-//! - `formats` - Audio format definitions and metadata
-//! - `types` - Core data structures (AudioClip, DecodedAudio, etc.)
-//! - `converter` - Main conversion logic from Unity objects
-//! - `decoder` - Audio decoding using Symphonia
-//! - `export` - Audio export functionality
-//!
-//! # Examples
-//!
-//! ```rust,no_run
-//! use unity_asset_decode::audio::{AudioCompressionFormat, AudioClipConverter, AudioDecoder};
-//! use unity_asset_decode::unity_version::UnityVersion;
-//!
-//! // Create a converter
-//! let converter = AudioClipConverter::new(UnityVersion::default());
-//!
-//! // Convert Unity object to AudioClip (assuming you have a UnityObject)
-//! // let audio_clip = converter.from_unity_object(&unity_object)?;
-//!
-//! // Create a decoder and decode to audio
-//! let decoder = AudioDecoder::new();
-//! // let decoded_audio = decoder.decode(&audio_clip)?;
-//!
-//! // Export the audio
-//! // AudioExporter::export_wav(&decoded_audio, "output.wav")?;
-//! ```
-
-pub mod converter;
-pub mod decoder;
-pub mod export;
-pub mod formats;
-pub mod types;
-
-// Re-export main types for easy access
-pub use converter::{AudioClipConverter, AudioClipProcessor}; // Processor is legacy alias
-pub use decoder::AudioDecoder;
-pub use export::{AudioExporter, AudioFormat, ExportOptions};
-pub use formats::{AudioCompressionFormat, AudioFormatInfo, FMODSoundType};
-pub use types::{
-    AudioAnalysis, AudioClip, AudioClipMeta, AudioInfo, AudioProperties, DecodedAudio,
-    StreamingInfo,
+//! Container-aware audio extraction. FMOD banks retain their native payloads.
+mod fsb5;
+mod ima;
+use crate::{ResourceResolver, Result, StreamingInfo, UnityAssetError as Error, bytes, uint};
+pub use fsb5::{Fsb5, Fsb5Codec, Fsb5Header, Fsb5Subsound, extract_fsb5, inspect_fsb5};
+use std::{
+    borrow::Cow,
+    io::{Cursor, ErrorKind},
 };
+use symphonia::core::{
+    audio::SampleBuffer, errors::Error as SymphoniaError, io::MediaSourceStream, probe::Hint,
+};
+use unity_asset_core::UnityClass;
 
-/// Main audio processing facade
-///
-/// This struct provides a high-level interface for audio processing,
-/// combining conversion, decoding, and export functionality.
-pub struct AudioProcessor {
-    converter: AudioClipConverter,
-    decoder: AudioDecoder,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AudioContainer {
+    Fsb5,
+    Ogg,
+    RiffWav,
+    Mp3,
+    Mp4Aac,
+    Unknown,
 }
-
-impl AudioProcessor {
-    /// Create a new audio processor
-    pub fn new(version: crate::unity_version::UnityVersion) -> Self {
-        Self {
-            converter: AudioClipConverter::new(version),
-            decoder: AudioDecoder::new(),
+pub fn sniff_audio_container(data: &[u8]) -> AudioContainer {
+    use AudioContainer::*;
+    if data.starts_with(b"FSB5") {
+        Fsb5
+    } else if data.starts_with(b"OggS") {
+        Ogg
+    } else if data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WAVE") {
+        RiffWav
+    } else if data.get(4..8) == Some(b"ftyp") {
+        Mp4Aac
+    } else if data.starts_with(b"ID3")
+        || matches!(data,[0xff,b,..] if b&0xe0==0xe0 && b&6!=0 && b&0x18!=8)
+    {
+        Mp3
+    } else {
+        Unknown
+    }
+}
+#[derive(Debug, Clone)]
+pub struct AudioClip {
+    pub name: String,
+    pub channels: u32,
+    pub frequency: u32,
+    pub bits_per_sample: u32,
+    pub subsound_index: u32,
+    pub resource: StreamingInfo,
+    pub audio_data: Vec<u8>,
+}
+impl AudioClip {
+    pub fn from_class(c: &UnityClass) -> Result<Self> {
+        let field = |k| c.get(k).map_or(Ok(0), |v| uint(Some(v), k));
+        Ok(Self {
+            name: c.name().unwrap_or_default().into(),
+            channels: field("m_Channels")?,
+            frequency: field("m_Frequency")?,
+            bits_per_sample: field("m_BitsPerSample")?,
+            subsound_index: field("m_SubsoundIndex")?,
+            resource: StreamingInfo::parse(c.get("m_Resource").or_else(|| c.get("m_StreamData")))?,
+            audio_data: bytes(c.get("m_AudioData").or_else(|| c.get("m_Data")))?,
+        })
+    }
+    pub fn data(&self, resolver: Option<&dyn ResourceResolver>) -> Result<Cow<'_, [u8]>> {
+        self.resource.data(&self.audio_data, resolver)
+    }
+    pub fn decode(&self, resolver: Option<&dyn ResourceResolver>) -> Result<DecodedAudio> {
+        decode_audio(&self.data(resolver)?, self.subsound_index as usize)
+    }
+}
+#[derive(Debug, Clone, PartialEq)]
+pub struct DecodedAudio {
+    pub sample_rate: u32,
+    pub channels: u16,
+    /// Frame-major, interleaved samples in native channel order.
+    pub samples: Vec<f32>,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WavFormat {
+    Pcm16,
+    Float32,
+}
+impl DecodedAudio {
+    pub fn to_wav(&self, format: WavFormat) -> Result<Vec<u8>> {
+        if self.channels == 0
+            || self.sample_rate == 0
+            || self.samples.is_empty()
+            || self.samples.len() % self.channels as usize != 0
+        {
+            return Err(Error::invalid_data("invalid audio frames"));
         }
-    }
-
-    /// Process Unity object to AudioClip
-    pub fn convert_object(
-        &self,
-        obj: &crate::object::UnityObject,
-    ) -> crate::error::Result<AudioClip> {
-        self.converter.from_unity_object(obj)
-    }
-
-    /// Decode audio clip to PCM data
-    pub fn decode_audio(&self, clip: &AudioClip) -> crate::error::Result<DecodedAudio> {
-        self.decoder.decode(clip)
-    }
-
-    /// Get audio data (either embedded or streamed)
-    pub fn get_audio_data(&self, clip: &AudioClip) -> crate::error::Result<Vec<u8>> {
-        self.converter.get_audio_data(clip)
-    }
-
-    /// Full pipeline: convert object -> decode -> export
-    pub fn process_and_export<P: AsRef<std::path::Path>>(
-        &self,
-        obj: &crate::object::UnityObject,
-        output_path: P,
-    ) -> crate::error::Result<()> {
-        let audio_clip = self.convert_object(obj)?;
-        let decoded_audio = self.decode_audio(&audio_clip)?;
-        AudioExporter::export_auto(&decoded_audio, output_path)
-    }
-
-    /// Check if a format can be processed
-    pub fn can_process(&self, format: AudioCompressionFormat) -> bool {
-        self.converter.can_process(format) && self.decoder.can_decode(format)
-    }
-
-    /// Get list of supported formats
-    pub fn supported_formats(&self) -> Vec<AudioCompressionFormat> {
-        let converter_formats = self.converter.supported_formats();
-        let decoder_formats = self.decoder.supported_formats();
-
-        // Return intersection of both lists
-        converter_formats
-            .into_iter()
-            .filter(|format| decoder_formats.contains(format))
-            .collect()
-    }
-
-    /// Load streaming data from external file
-    pub fn load_streaming_data(&self, clip: &AudioClip) -> crate::error::Result<Vec<u8>> {
-        self.converter.load_streaming_data(clip)
+        let (tag, width) = match format {
+            WavFormat::Pcm16 => (1u16, 2u16),
+            WavFormat::Float32 => (3, 4),
+        };
+        let overflow = || Error::invalid_data("WAV field overflow");
+        let alignment = self.channels.checked_mul(width).ok_or_else(overflow)?;
+        let rate = self
+            .sample_rate
+            .checked_mul(alignment as u32)
+            .ok_or_else(overflow)?;
+        let len = u32::try_from(self.samples.len())
+            .ok()
+            .and_then(|n| n.checked_mul(width as u32))
+            .filter(|&n| n <= u32::MAX - 44)
+            .ok_or_else(overflow)?;
+        let mut wav = Vec::with_capacity(len as usize + 44);
+        wav.extend(b"RIFF");
+        wav.extend((len + 36).to_le_bytes());
+        wav.extend(b"WAVEfmt ");
+        wav.extend(16u32.to_le_bytes());
+        wav.extend(tag.to_le_bytes());
+        wav.extend(self.channels.to_le_bytes());
+        wav.extend(self.sample_rate.to_le_bytes());
+        wav.extend(rate.to_le_bytes());
+        wav.extend(alignment.to_le_bytes());
+        wav.extend((width * 8).to_le_bytes());
+        wav.extend(b"data");
+        wav.extend(len.to_le_bytes());
+        for &s in &self.samples {
+            match format {
+                WavFormat::Pcm16 => wav.extend(((s * 32768.).round() as i16).to_le_bytes()),
+                WavFormat::Float32 => wav.extend(s.to_le_bytes()),
+            }
+        }
+        Ok(wav)
     }
 }
-
-impl Default for AudioProcessor {
-    fn default() -> Self {
-        Self::new(crate::unity_version::UnityVersion::default())
+pub fn decode_audio(data: &[u8], subsound: usize) -> Result<DecodedAudio> {
+    match sniff_audio_container(data) {
+        AudioContainer::Fsb5 => extract_fsb5(data, subsound)?.decode(),
+        AudioContainer::Unknown => Err(Error::unsupported("unknown audio container")),
+        _ if subsound != 0 => Err(Error::invalid_data("non-bank subsound index")),
+        _ => decode_stream(data),
     }
 }
-
-/// Convenience functions for common operations
-/// Create an audio processor with default settings
-pub fn create_processor() -> AudioProcessor {
-    AudioProcessor::default()
-}
-
-/// Quick function to check if a format is supported
-pub fn is_format_supported(format: AudioCompressionFormat) -> bool {
-    let decoder = AudioDecoder::new();
-    decoder.can_decode(format)
-}
-
-/// Get all supported audio formats
-pub fn get_supported_formats() -> Vec<AudioCompressionFormat> {
-    let decoder = AudioDecoder::new();
-    decoder.supported_formats()
-}
-
-/// Quick function to decode audio data
-pub fn decode_audio_data(
-    format: AudioCompressionFormat,
-    data: Vec<u8>,
-) -> crate::error::Result<DecodedAudio> {
-    let audio_clip = AudioClip {
-        name: "decoded_audio".to_string(),
-        meta: types::AudioClipMeta::Modern {
-            compression_format: format,
-            channels: 2,
-            frequency: 44100,
-            bits_per_sample: 16,
-            length: 0.0,
-            load_type: 0,
-            is_tracker_format: false,
-            subsound_index: 0,
-            preload_audio_data: true,
-            load_in_background: false,
-            legacy_3d: false,
-        },
-        data,
-        ..Default::default()
-    };
-
-    let decoder = AudioDecoder::new();
-    decoder.decode(&audio_clip)
-}
-
-/// Quick function to export audio with automatic format detection
-pub fn export_audio<P: AsRef<std::path::Path>>(
-    audio: &DecodedAudio,
-    path: P,
-) -> crate::error::Result<()> {
-    AudioExporter::export_auto(audio, path)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_format_support() {
-        assert!(is_format_supported(AudioCompressionFormat::PCM));
-        assert!(is_format_supported(AudioCompressionFormat::Vorbis));
-        assert!(is_format_supported(AudioCompressionFormat::MP3));
+fn decode_stream(data: &[u8]) -> Result<DecodedAudio> {
+    let stream = MediaSourceStream::new(Box::new(Cursor::new(data.to_vec())), Default::default());
+    let err = |e| Error::with_source("decoding audio stream", e);
+    let mut format = symphonia::default::get_probe()
+        .format(
+            &Hint::new(),
+            stream,
+            &Default::default(),
+            &Default::default(),
+        )
+        .map_err(err)?
+        .format;
+    let track = format
+        .default_track()
+        .ok_or_else(|| Error::invalid_data("no audio track"))?;
+    let id = track.id;
+    let mut decoder = symphonia::default::get_codecs()
+        .make(&track.codec_params, &Default::default())
+        .map_err(|e| Error::unsupported(e.to_string()))?;
+    let mut spec = None;
+    let mut samples = Vec::new();
+    loop {
+        let packet = match format.next_packet() {
+            Ok(packet) => packet,
+            Err(SymphoniaError::IoError(e)) if e.kind() == ErrorKind::UnexpectedEof => break,
+            Err(e) => return Err(err(e)),
+        };
+        if packet.track_id() != id {
+            continue;
+        }
+        let decoded = decoder.decode(&packet).map_err(err)?;
+        if *spec.get_or_insert(*decoded.spec()) != *decoded.spec() {
+            return Err(Error::unsupported("changing audio format"));
+        }
+        let mut buffer = SampleBuffer::<f32>::new(decoded.capacity() as u64, *decoded.spec());
+        buffer.copy_interleaved_ref(decoded);
+        samples.extend_from_slice(buffer.samples());
     }
-
-    #[test]
-    fn test_processor_creation() {
-        let processor = create_processor();
-        // Basic test - processor should be created successfully
-        assert!(
-            !processor.supported_formats().is_empty() || processor.supported_formats().is_empty()
-        );
-    }
-
-    #[test]
-    fn test_supported_formats_list() {
-        let formats = get_supported_formats();
-        assert!(!formats.is_empty());
-    }
-
-    #[test]
-    fn test_audio_format_info() {
-        let format = AudioCompressionFormat::PCM;
-        let info = format.info();
-        assert_eq!(info.name, "PCM");
-        assert_eq!(info.extension, "wav");
-        assert!(!info.compressed);
-        assert!(!info.lossy);
-        assert!(info.supported);
-    }
-
-    #[test]
-    fn test_format_properties() {
-        assert!(AudioCompressionFormat::PCM.is_supported());
-        assert!(!AudioCompressionFormat::PCM.is_compressed());
-        assert!(!AudioCompressionFormat::PCM.is_lossy());
-        assert_eq!(AudioCompressionFormat::PCM.extension(), "wav");
-
-        assert!(AudioCompressionFormat::Vorbis.is_compressed());
-        assert!(AudioCompressionFormat::Vorbis.is_lossy());
-        assert_eq!(AudioCompressionFormat::Vorbis.extension(), "ogg");
-    }
-
-    #[test]
-    fn test_audio_clip_creation() {
-        let clip = AudioClip::new("test".to_string(), AudioCompressionFormat::PCM);
-        assert_eq!(clip.name, "test");
-        assert_eq!(clip.compression_format(), AudioCompressionFormat::PCM);
-    }
+    let spec = spec
+        .filter(|_| !samples.is_empty())
+        .ok_or_else(|| Error::invalid_data("no decoded audio frames"))?;
+    Ok(DecodedAudio {
+        sample_rate: spec.rate,
+        channels: spec.channels.count() as u16,
+        samples,
+    })
 }
