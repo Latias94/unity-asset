@@ -1,90 +1,48 @@
-//! Unity Binary Asset Parser
+//! Synchronous Unity binary containers, schemas and transactional editing.
 //!
-//! This crate provides functionality to parse Unity binary file formats including:
-//! - AssetBundle files (.bundle, .unity3d)
-//! - Serialized Asset files (.assets)
-//! - Resource files
+//! Use [load_unity_file] for owned input. Bundle directory indices are stable,
+//! including streamed resources. A [SerializedFile] exposes borrowed handles
+//! over immutable object and type tables. Embedded and external schemas share
+//! one compiled traversal for inspection and editing.
 //!
-//! # Features
-//!
-//! - **AssetBundle parsing**: Support for UnityFS format
-//! - **Compression support**: LZ4, LZMA, and other compression formats
-//! - **TypeTree parsing**: Dynamic type information for objects
-//! - **Object extraction**: Extract Unity objects from binary data
-//!
-//! ## Feature Flags
-//!
-//! This crate is intentionally **parser-only**.
-//! For decoding/export helpers (Texture/Audio/Sprite/Mesh), use the `unity-asset-decode` crate.
-//!
-//! # Example
-//!
-//! ```rust,no_run
-//! use unity_asset_binary::bundle::load_bundle_from_memory;
-//! use std::fs;
-//!
-//! // Load an AssetBundle file
-//! let data = fs::read("example.bundle")?;
-//! let bundle = load_bundle_from_memory(data)?;
-//!
-//! // Access contained assets
-//! for asset in &bundle.assets {
-//!     println!("Asset with {} objects", asset.object_count());
-//!     // Access objects in the asset
-//!     for object in &asset.objects {
-//!         println!("  Object: {} (type_id: {})", object.path_id, object.type_id);
-//!     }
-//! }
-//! # Ok::<(), Box<dyn std::error::Error>>(())
-//! ```
+//! The default write feature provides streaming writers and isolated edit
+//! sessions. Memory mapping requires the mmap feature and an explicit lifetime
+//! guarantee from the caller.
 
-// Core modules (always available)
-pub mod asset;
 pub mod bundle;
 pub mod compression;
-pub mod data_view;
-pub mod error;
 pub mod file;
-pub mod formats;
-pub mod metadata;
-pub mod object;
-pub mod performance;
-pub mod reader;
-pub mod shared_bytes;
+pub mod io;
+pub mod serialized_file;
+pub mod storage;
 pub mod typetree;
-pub mod unity_objects;
 pub mod unity_version;
 pub mod webfile;
-
-pub use error::{BinaryError, Result};
-
-// Intentionally avoid massive top-level re-exports.
-//
-// Prefer importing from:
-// - `unity_asset_binary::formats::{bundle, serialized, web}`
-// - `unity_asset_binary::{bundle, asset, webfile, object, typetree, ...}`
-// - `unity_asset_binary::file::{load_unity_file, load_unity_file_from_memory}`
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn test_basic_functionality() {
-        // Basic smoke test
-        assert_eq!(2 + 2, 4);
+use UnityAssetError as Error;
+pub use bundle::*;
+pub use compression::CompressionCodec;
+pub use file::*;
+pub use io::*;
+pub use serialized_file::*;
+pub use storage::*;
+pub use unity_asset_core::{ErrorContext, Result, UnityAssetError};
+pub use unity_version::UnityVersion;
+pub use webfile::*;
+fn check_limit(kind: &'static str, n: usize, max: usize) -> Result<usize> {
+    if n > max {
+        Err(Error::limit_exceeded(kind, n as u64, max as u64))
+    } else {
+        Ok(n)
     }
-
-    #[cfg(feature = "async")]
-    #[tokio::test]
-    async fn test_async_functionality() {
-        // Test that async features compile
-        let dummy_data = [0u8; 32];
-
-        // Test basic async functionality - for now just verify the feature compiles
-        // TODO: Implement actual async methods when needed
-        let _result = tokio::task::yield_now().await;
-
-        // Note: AssetBundle::from_bytes_async and SerializedFile::from_bytes_async
-        // are not yet implemented. They would be added when async support is needed.
-        assert!(!dummy_data.is_empty());
-    }
+}
+fn size(n: u64) -> Result<usize> {
+    usize::try_from(n).map_err(|_| Error::invalid_data("offset exceeds address space"))
+}
+fn add(a: usize, b: usize) -> Result<usize> {
+    a.checked_add(b)
+        .ok_or_else(|| Error::invalid_data("offset overflow"))
+}
+#[cfg(feature = "write")]
+fn narrow(n: usize) -> Result<u32> {
+    u32::try_from(n).map_err(|_| Error::invalid_data("size exceeds u32"))
 }

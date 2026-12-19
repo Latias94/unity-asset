@@ -1,318 +1,216 @@
-//! Unity WebFile parsing
-//!
-//! WebFiles are Unity's web-optimized format that can contain other files
-//! and may be compressed with gzip or brotli.
-
-use crate::bundle::{AssetBundle, BundleFileInfo};
-use crate::compression::{decompress_brotli, decompress_gzip};
-use crate::data_view::DataView;
-use crate::error::{BinaryError, Result};
-use crate::reader::{BinaryReader, ByteOrder};
-use crate::shared_bytes::SharedBytes;
-use std::ops::Range;
-use std::sync::Arc;
-
-/// Magic bytes for different compression formats
-const GZIP_MAGIC: &[u8] = &[0x1f, 0x8b];
-// UnityPy uses the ASCII marker at offset 0x20 as a heuristic.
-const BROTLI_MAGIC: &[u8] = b"brotli";
-
-/// Compression type used in WebFile
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WebFileCompression {
-    None,
-    Gzip,
-    Brotli,
-}
-
-/// A Unity WebFile that can contain other files
+use crate::{
+    BinaryReader, CompressionCodec as Codec, DataView, DirectoryNode, Endian, Error, Result, add,
+    check_limit,
+};
 #[derive(Debug)]
 pub struct WebFile {
-    /// Signature (e.g., "UnityWebData1.0")
     pub signature: String,
-    /// Compression type used
-    pub compression: WebFileCompression,
-    /// Files contained in this WebFile
-    pub files: Vec<BundleFileInfo>,
-    /// Raw decompressed data
+    pub compression: Codec,
+    files: Vec<DirectoryNode>,
     data: DataView,
 }
-
+fn valid(s: &[u8]) -> bool {
+    s.starts_with(b"UnityWebData") || s.starts_with(b"TuanjieWebData")
+}
 impl WebFile {
-    /// Parse a WebFile from binary data
     pub fn from_bytes(data: Vec<u8>) -> Result<Self> {
-        let shared = SharedBytes::from_vec(data);
-        let len = shared.len();
-        Self::from_shared_range(shared, 0..len)
+        Self::from_view(data.into())
     }
-
-    pub fn from_shared_range(data: SharedBytes, range: Range<usize>) -> Result<Self> {
-        let view = DataView::from_shared_range(data, range)?;
-        Self::from_view(view)
-    }
-
-    fn from_view(view: DataView) -> Result<Self> {
-        // Detect compression with cheap heuristics first (UnityPy-style).
-        let mut probe = BinaryReader::new(view.as_bytes(), ByteOrder::Little);
-        let probed = Self::detect_compression(&mut probe)?;
-
-        // Decompress if necessary, with a brotli fallback for non-heuristic streams.
-        let (compression, decompressed_data, signature) = match probed {
-            WebFileCompression::Gzip => {
-                let decompressed =
-                    DataView::from_shared(SharedBytes::from_vec(decompress_gzip(view.as_bytes())?));
-                let signature = read_webfile_signature(decompressed.as_bytes())?;
-                (WebFileCompression::Gzip, decompressed, signature)
-            }
-            WebFileCompression::Brotli => {
-                let decompressed = DataView::from_shared(SharedBytes::from_vec(decompress_brotli(
-                    view.as_bytes(),
-                )?));
-                let signature = read_webfile_signature(decompressed.as_bytes())?;
-                (WebFileCompression::Brotli, decompressed, signature)
-            }
-            WebFileCompression::None => {
-                // Attempt uncompressed parse first.
-                if let Ok(signature) = read_webfile_signature(view.as_bytes()) {
-                    (WebFileCompression::None, view, signature)
-                } else {
-                    // Some brotli streams (including UnityPy's own WebFile.save output) do not
-                    // match the 0x20 marker heuristic. Try brotli decompression as a fallback.
-                    let decompressed = DataView::from_shared(SharedBytes::from_vec(
-                        decompress_brotli(view.as_bytes())?,
-                    ));
-                    let signature = read_webfile_signature(decompressed.as_bytes())?;
-                    (WebFileCompression::Brotli, decompressed, signature)
-                }
-            }
+    pub fn from_view(view: DataView) -> Result<Self> {
+        let compression = if valid(&view) {
+            Codec::None
+        } else if view.starts_with(&[31, 139]) {
+            Codec::Gzip
+        } else {
+            Codec::Brotli
         };
-
-        // Create reader for decompressed data
-        let mut reader = BinaryReader::new(decompressed_data.as_bytes(), ByteOrder::Little);
-        // Consume the signature we already validated.
-        let _ = reader.read_cstring()?;
-
-        // Read header length
-        let head_length_i32 = reader.read_i32()?;
-        if head_length_i32 < 0 {
-            return Err(BinaryError::invalid_data(format!(
-                "Negative WebFile head_length: {}",
-                head_length_i32
-            )));
+        let data = if compression == Codec::None {
+            view
+        } else {
+            compression
+                .decode(&view, None, crate::compression::MAX_OUTPUT, false)?
+                .into()
+        };
+        if !valid(&data) {
+            return Err(Error::format("invalid WebFile signature"));
         }
-        let head_length = head_length_i32 as usize;
-        let total_len = decompressed_data.len();
-        if head_length > total_len {
-            return Err(BinaryError::invalid_data(format!(
-                "WebFile head_length {} exceeds data len {}",
-                head_length, total_len
-            )));
-        }
-        if head_length < reader.position() as usize {
-            return Err(BinaryError::invalid_data(format!(
-                "WebFile head_length {} precedes current position {}",
-                head_length,
-                reader.position()
-            )));
-        }
-
-        // Read file entries
-        let mut files = Vec::new();
-        while reader.position() < head_length as u64 {
-            let offset_i32 = reader.read_i32()?;
-            let length_i32 = reader.read_i32()?;
-            let path_len_i32 = reader.read_i32()?;
-
-            if offset_i32 < 0 || length_i32 < 0 || path_len_i32 < 0 {
-                return Err(BinaryError::invalid_data(format!(
-                    "Negative WebFile entry values: offset={} length={} path_len={}",
-                    offset_i32, length_i32, path_len_i32
-                )));
+        let mut r = BinaryReader::new(&data, Endian::Little);
+        let signature = r.cstring()?;
+        let header = r.u32()? as usize;
+        let mut r = BinaryReader::new(
+            data.get(r.position()..header)
+                .ok_or_else(|| Error::format("invalid WebFile header length"))?,
+            Endian::Little,
+        );
+        let mut files = vec![];
+        while r.remaining() != 0 {
+            let offset = r.u32()? as usize;
+            let size = r.u32()? as usize;
+            let len = check_limit("path length", r.u32()? as usize, 16384)?;
+            let name = r.string(len)?;
+            if offset < header || add(offset, size)? > data.len() {
+                return Err(Error::format("invalid WebFile entry range"));
             }
-
-            let offset = offset_i32 as u64;
-            let length = length_i32 as u64;
-            let path_length = path_len_i32 as usize;
-            if path_length > 16 * 1024 {
-                return Err(BinaryError::ResourceLimitExceeded(format!(
-                    "WebFile entry name too large: {}",
-                    path_length
-                )));
-            }
-            let name_bytes = reader.read_bytes(path_length)?;
-            let name = String::from_utf8(name_bytes).map_err(|e| {
-                BinaryError::invalid_data(format!("Invalid UTF-8 in file name: {}", e))
-            })?;
-
-            files.push(BundleFileInfo {
+            files.push(DirectoryNode {
                 name,
                 offset,
-                size: length,
-            });
+                size,
+                flags: 0,
+            })
         }
-
-        Ok(WebFile {
+        Ok(Self {
             signature,
-            compression,
             files,
-            data: decompressed_data,
+            compression,
+            data,
         })
     }
-
-    /// Detect compression type from file header
-    fn detect_compression(reader: &mut BinaryReader) -> Result<WebFileCompression> {
-        // Check for GZIP magic
-        let magic = reader.read_bytes(2)?;
-        reader.set_position(0)?; // Reset position
-
-        if magic == GZIP_MAGIC {
-            return Ok(WebFileCompression::Gzip);
-        }
-
-        // Check for Brotli magic at offset 0x20
-        reader.set_position(0x20)?;
-        let magic = reader.read_bytes(6)?;
-        reader.set_position(0)?; // Reset position
-
-        if magic == BROTLI_MAGIC {
-            return Ok(WebFileCompression::Brotli);
-        }
-
-        Ok(WebFileCompression::None)
-    }
-
-    /// Get the files contained in this WebFile
-    pub fn files(&self) -> &[BundleFileInfo] {
+    pub fn files(&self) -> &[DirectoryNode] {
         &self.files
     }
-
-    pub fn data_shared(&self) -> SharedBytes {
-        self.data.backing_shared()
-    }
-
-    pub fn data_arc(&self) -> Arc<[u8]> {
-        match self.data.backing_shared() {
-            SharedBytes::Arc(v) => v,
-            #[cfg(feature = "mmap")]
-            SharedBytes::Mmap(v) => Arc::<[u8]>::from(v.as_ref().as_ref()),
-        }
-    }
-
-    /// Extract a specific file by name
-    pub fn extract_file(&self, name: &str) -> Result<Vec<u8>> {
-        Ok(self.extract_file_slice(name)?.to_vec())
-    }
-
-    pub fn extract_file_slice(&self, name: &str) -> Result<&[u8]> {
-        let file_info = self
+    pub fn entry(&self, i: usize) -> Result<DataView> {
+        let n = self
             .files
-            .iter()
-            .find(|f| f.name == name)
-            .ok_or_else(|| BinaryError::invalid_data(format!("File not found: {}", name)))?;
-
-        let start = file_info.offset as usize;
-        let end = start + file_info.size as usize;
-
-        let bytes = self.data.as_bytes();
-        if end > bytes.len() {
-            return Err(BinaryError::invalid_data(format!(
-                "File {} extends beyond data bounds: {} > {}",
-                name,
-                end,
-                bytes.len()
-            )));
+            .get(i)
+            .ok_or_else(|| Error::not_found("WebFile entry"))?;
+        self.data.subview(n.offset..add(n.offset, n.size)?)
+    }
+}
+#[cfg(feature = "write")]
+pub use writer::*;
+#[cfg(feature = "write")]
+mod writer {
+    use super::*;
+    use crate::{BinaryWriter, narrow};
+    use std::collections::HashMap;
+    #[derive(Default)]
+    pub struct WebFileEdits {
+        by_index: HashMap<usize, Vec<u8>>,
+        added: Vec<(String, Vec<u8>)>,
+    }
+    impl WebFileEdits {
+        pub fn new() -> Self {
+            Self::default()
         }
-
-        Ok(&bytes[start..end])
-    }
-
-    pub fn extract_file_slice_by_info(&self, info: &BundleFileInfo) -> Result<&[u8]> {
-        let start = info.offset as usize;
-        let end = start + info.size as usize;
-
-        let bytes = self.data.as_bytes();
-        if end > bytes.len() {
-            return Err(BinaryError::invalid_data(format!(
-                "File {} extends beyond data bounds: {} > {}",
-                info.name,
-                end,
-                bytes.len()
-            )));
+        pub fn replace(&mut self, index: usize, data: Vec<u8>) {
+            self.by_index.insert(index, data);
         }
-
-        Ok(&bytes[start..end])
+        pub fn add(&mut self, name: impl Into<String>, data: Vec<u8>) {
+            self.added.push((name.into(), data))
+        }
     }
-
-    pub fn extract_file_view(&self, name: &str) -> Result<DataView> {
-        let file_info = self
-            .files
-            .iter()
-            .find(|f| f.name == name)
-            .ok_or_else(|| BinaryError::invalid_data(format!("File not found: {}", name)))?;
-
-        let start = file_info.offset as usize;
-        let end = start + file_info.size as usize;
-        let base = self.data.base_offset();
-        DataView::from_shared_range(self.data.backing_shared(), (base + start)..(base + end))
+    #[derive(Debug, Clone, Copy)]
+    pub enum WebFilePacker {
+        Original,
+        None,
+        Gzip,
+        Brotli,
     }
-
-    /// Try to parse contained files as AssetBundles
-    pub fn parse_bundles(&self) -> Result<Vec<AssetBundle>> {
-        let mut bundles = Vec::new();
-
-        for file_info in &self.files {
-            if let Ok(view) = self.extract_file_view(&file_info.name)
-                && let Ok(bundle) = crate::bundle::BundleParser::from_shared_range(
-                    view.backing_shared(),
-                    view.absolute_range(),
-                )
-            {
-                bundles.push(bundle);
+    struct Segments<'a>(std::collections::VecDeque<&'a [u8]>);
+    impl std::io::Read for Segments<'_> {
+        fn read(&mut self, dst: &mut [u8]) -> std::io::Result<usize> {
+            while let Some(bytes) = self.0.front_mut() {
+                if !bytes.is_empty() {
+                    return bytes.read(dst);
+                }
+                self.0.pop_front();
+            }
+            Ok(0)
+        }
+    }
+    pub struct WebFileWriter;
+    impl WebFileWriter {
+        pub fn save(
+            web: &WebFile,
+            edits: &WebFileEdits,
+            packer: WebFilePacker,
+            signature: Option<&str>,
+        ) -> Result<Vec<u8>> {
+            let mut out = Vec::new();
+            Self::write_to(web, edits, packer, signature, &mut out)?;
+            Ok(out)
+        }
+        pub fn write_to(
+            web: &WebFile,
+            edits: &WebFileEdits,
+            packer: WebFilePacker,
+            signature: Option<&str>,
+            mut out: impl std::io::Write,
+        ) -> Result<()> {
+            let sig = signature.unwrap_or(&web.signature);
+            if !valid(sig.as_bytes()) {
+                return Err(Error::format("invalid WebFile signature"));
+            }
+            if edits.by_index.keys().any(|&i| i >= web.files.len()) {
+                return Err(Error::not_found("WebFile entry"));
+            }
+            let mut files = vec![];
+            for (i, f) in web.files.iter().enumerate() {
+                files.push((
+                    &f.name,
+                    edits
+                        .by_index
+                        .get(&i)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&web.data[f.offset..f.offset + f.size]),
+                ))
+            }
+            files.extend(edits.added.iter().map(|(s, b)| (s, b.as_slice())));
+            let mut w = BinaryWriter::new(Endian::Little);
+            w.cstring(sig)?;
+            let mut pos = files
+                .iter()
+                .try_fold(sig.len() + 5, |pos, (s, _)| add(pos, s.len() + 12))?;
+            w.u32(narrow(pos)?)?;
+            for (s, b) in &files {
+                check_limit("path length", s.len(), 16384)?;
+                w.u32(narrow(pos)?)?;
+                w.u32(narrow(b.len())?)?;
+                w.u32(narrow(s.len())?)?;
+                w.write(s.as_bytes())?;
+                pos = add(pos, b.len())?
+            }
+            let header = w.into_bytes();
+            let emit = |writer: &mut dyn std::io::Write| -> Result<()> {
+                writer.write_all(&header)?;
+                for (_, b) in &files {
+                    writer.write_all(b)?
+                }
+                Ok(())
+            };
+            let codec = match packer {
+                WebFilePacker::Original => web.compression,
+                WebFilePacker::None => Codec::None,
+                WebFilePacker::Brotli => Codec::Brotli,
+                WebFilePacker::Gzip => Codec::Gzip,
+            };
+            match codec {
+                Codec::None => emit(&mut out),
+                Codec::Gzip => {
+                    let mut encoder =
+                        flate2::write::GzEncoder::new(out, flate2::Compression::best());
+                    emit(&mut encoder)?;
+                    encoder.finish()?;
+                    Ok(())
+                }
+                Codec::Brotli => {
+                    let mut input = Segments(
+                        std::iter::once(header.as_slice())
+                            .chain(files.iter().map(|(_, b)| *b))
+                            .collect(),
+                    );
+                    brotli::BrotliCompress(
+                        &mut input,
+                        &mut out,
+                        &brotli::enc::BrotliEncoderParams {
+                            quality: 6,
+                            ..Default::default()
+                        },
+                    )?;
+                    Ok(())
+                }
+                _ => Err(Error::unsupported("WebFile compression")),
             }
         }
-
-        Ok(bundles)
-    }
-}
-
-fn read_webfile_signature(data: &[u8]) -> Result<String> {
-    let mut reader = BinaryReader::new(data, ByteOrder::Little);
-    let signature = reader.read_cstring()?;
-    if !signature.starts_with("UnityWebData") && !signature.starts_with("TuanjieWebData") {
-        return Err(BinaryError::invalid_signature(
-            "UnityWebData or TuanjieWebData",
-            &signature,
-        ));
-    }
-    Ok(signature)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_compression_detection() {
-        // Test GZIP magic detection
-        let gzip_data = [0x1f, 0x8b, 0x08, 0x00];
-        let mut reader = BinaryReader::new(&gzip_data, ByteOrder::Little);
-        let compression = WebFile::detect_compression(&mut reader).unwrap();
-        assert_eq!(compression, WebFileCompression::Gzip);
-    }
-
-    #[test]
-    fn test_webfile_creation() {
-        // Test basic WebFile structure creation
-        let data = DataView::from_shared(SharedBytes::from_vec(Vec::<u8>::new()));
-        let webfile = WebFile {
-            signature: "UnityWebData1.0".to_string(),
-            compression: WebFileCompression::None,
-            files: Vec::new(),
-            data,
-        };
-
-        assert_eq!(webfile.signature, "UnityWebData1.0");
-        assert_eq!(webfile.compression, WebFileCompression::None);
-        assert!(webfile.files().is_empty());
     }
 }
