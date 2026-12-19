@@ -359,7 +359,7 @@ pub trait ObjectView {
                 }
             }
             if let Some(i) = node {
-                return slice(&b.node_bytes(i)?);
+                return b.node_range(i, offset, size);
             }
         }
         let env = self.environment();

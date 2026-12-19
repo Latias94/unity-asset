@@ -40,8 +40,10 @@ def assemble(downloads, output):
     checksums = []
     for name in sorted(ARCHIVES):
         sidecar = assets[f"{name}.sha256"]
-        match = re.fullmatch(rf"([0-9a-fA-F]{{64}}) [ *]{re.escape(name)}\n{{0,2}}",
-                             sidecar.read_text(encoding="ascii"))
+        match = re.fullmatch(
+            rf"([0-9a-fA-F]{{64}}) [ *]{re.escape(name)}(?:\r?\n){{0,2}}",
+            sidecar.read_text(encoding="ascii"),
+        )
         actual = sha256_file(assets[name])
         if match is None or match.group(1).lower() != actual:
             raise ValueError(f"invalid checksum for {name}")

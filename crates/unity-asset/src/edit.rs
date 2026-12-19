@@ -186,15 +186,22 @@ impl<'a> EditSession<'a> {
         })
     }
     pub fn add_external(&mut self, context: ObjectId, external: FileIdentifier) -> Result<i32> {
-        let key = context.file()?;
-        let view = self.view();
-        let all = view.externals(context)?;
-        let pos = all.iter().position(|e| {
-            (e.guid, e.type_, &e.path) == (external.guid, external.type_, &external.path)
-        });
-        let id = i32::try_from(pos.unwrap_or(all.len()) + 1)
-            .map_err(|_| Error::invalid_data("too many externals"))?;
-        if pos.is_none() {
+        let key @ (source, file_index) = context.file()?;
+        let version = self
+            .env
+            .source(source)?
+            .serialized_file(file_index)?
+            .header()
+            .version;
+        let mut all: Vec<FileIdentifier> = self
+            .view()
+            .externals(context)?
+            .into_iter()
+            .cloned()
+            .collect();
+        let before = all.len();
+        let id = unity_asset_binary::allocate_external_file_id(version, &mut all, &external)?;
+        if all.len() > before {
             self.changes
                 .externals
                 .entry(key)

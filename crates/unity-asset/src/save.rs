@@ -472,7 +472,9 @@ fn encode_source(
                 }
             }
         }
-        return Ok(doc.to_yaml_string().into_bytes());
+        return Ok(doc
+            .try_to_yaml_string(unity_asset_yaml::YamlLimits::default())?
+            .into_bytes());
     }
     let mut files = BTreeMap::<usize, SerializedFileEdits>::new();
     for (id, class) in &mut objects {
