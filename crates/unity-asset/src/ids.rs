@@ -47,6 +47,8 @@ pub enum BinarySource {
     Path(PathBuf),
     WebEntry {
         web_path: PathBuf,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        archive_entry: Option<String>,
         entry_name: String,
     },
     ArchiveEntry {
@@ -71,6 +73,23 @@ impl BinarySource {
                 Some(entry_name)
             }
         }
+    }
+    pub(crate) fn web_parent(&self) -> Option<Self> {
+        let Self::WebEntry {
+            web_path,
+            archive_entry,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        Some(match archive_entry {
+            Some(entry_name) => Self::ArchiveEntry {
+                archive_path: web_path.clone(),
+                entry_name: entry_name.clone(),
+            },
+            None => Self::Path(web_path.clone()),
+        })
     }
     pub(crate) fn name(&self) -> &str {
         self.entry()
@@ -150,6 +169,20 @@ impl fmt::Display for ObjectLocator {
             Some(s) => ("bok3", s.to_owned()),
             None => ("bok4", native(src.path())),
         };
+        if let BinarySource::WebEntry {
+            archive_entry: Some(parent),
+            entry_name,
+            ..
+        } = src
+        {
+            let entry = format!("{}|{parent}{entry_name}", parent.len());
+            return write!(
+                f,
+                "{version}|{kind}|{idx}|{id}|{}|{path}|aw|{}|{entry}",
+                path.len(),
+                entry.len()
+            );
+        }
         let tag = match src {
             BinarySource::Path(_) => "p",
             BinarySource::WebEntry { .. } => "w",
@@ -198,8 +231,18 @@ fn parse(s: &str) -> Option<ObjectLocator> {
             "legacy" | "p" if name.is_empty() => BinarySource::Path(path),
             "legacy" | "w" => BinarySource::WebEntry {
                 web_path: path,
+                archive_entry: None,
                 entry_name,
             },
+            "aw" => {
+                let (length, rest) = name.split_once('|')?;
+                let (outer, inner) = rest.split_at_checked(length.parse().ok()?)?;
+                BinarySource::WebEntry {
+                    web_path: path,
+                    archive_entry: Some(outer.into()),
+                    entry_name: inner.into(),
+                }
+            }
             "a" => BinarySource::ArchiveEntry {
                 archive_path: path,
                 entry_name,

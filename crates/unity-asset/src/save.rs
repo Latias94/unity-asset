@@ -40,8 +40,26 @@ impl SavePlan {
                 "use Environment::commit_in_place to refresh sources",
             ));
         }
-        for (path, (_, data)) in &self.outputs {
-            atomic_write(path, data)?
+        self.publish(|_, _| {})
+    }
+    fn publish(&self, mut committed: impl FnMut(&Path, SourceId)) -> Result<()> {
+        let mut pending = Vec::new();
+        for (path, (id, bytes)) in &self.outputs {
+            pending.push((path, *id, stage(path, bytes)?));
+        }
+        let mut done = Vec::new();
+        for (path, id, tmp) in pending {
+            if let Err(e) = tmp.replace(path) {
+                return Err(Error::Io(std::io::Error::new(
+                    e.kind(),
+                    format!(
+                        "replace failed for {}: {e}; already committed: {done:?}",
+                        path.display()
+                    ),
+                )));
+            }
+            done.push(path);
+            committed(path, id);
         }
         Ok(())
     }
@@ -57,6 +75,12 @@ impl Environment {
             .collect();
         let mut paths = BTreeMap::new();
         let mut keys = BTreeSet::new();
+        let mut inputs = BTreeSet::new();
+        if matches!(target, SaveTarget::ExportDir(_)) {
+            for source in self.sources().iter().filter(|s| !s.memory_only) {
+                inputs.insert(destination_key(source.origin.path())?);
+            }
+        }
         for id in affected {
             let src = self.source(id)?;
             let path = src.origin.path();
@@ -69,6 +93,15 @@ impl Environment {
                         return Err(Error::unsupported(
                             "export memory, archive, WebFile or split entries to a directory",
                         ));
+                    }
+                    if !src
+                        .fingerprint
+                        .is_some_and(|fp| fp.matches(path).unwrap_or(false))
+                    {
+                        return Err(Error::conflict(format!(
+                            "source changed or unavailable since load: {}",
+                            path.display()
+                        )));
                     }
                     path.to_owned()
                 }
@@ -88,19 +121,13 @@ impl Environment {
                     if out.extension().is_some_and(|e| e == "split0") {
                         out.set_extension("");
                     }
-                    if let Ok(real) = out.canonicalize() {
-                        if self.sources().iter().any(|s| s.origin.path() == real) {
-                            return Err(Error::conflict("export would overwrite a loaded input"));
-                        }
-                    }
                     out
                 }
             };
-            let key = if cfg!(windows) {
-                PathBuf::from(destination.to_string_lossy().to_lowercase())
-            } else {
-                destination.clone()
-            };
+            let key = destination_key(&destination)?;
+            if inputs.contains(&key) {
+                return Err(Error::conflict("export would overwrite a loaded input"));
+            }
             if !keys.insert(key) {
                 return Err(Error::conflict(format!(
                     "duplicate output {}",
@@ -108,6 +135,14 @@ impl Environment {
                 )));
             }
             paths.insert(destination, id);
+        }
+        for key in &keys {
+            if key.ancestors().skip(1).any(|p| keys.contains(p)) {
+                return Err(Error::conflict(format!(
+                    "file/directory collision at {}",
+                    key.display()
+                )));
+            }
         }
         let mut outputs = BTreeMap::new();
         for (path, id) in paths {
@@ -120,28 +155,74 @@ impl Environment {
     }
     pub fn commit_in_place(&mut self, changes: &ChangeSet) -> Result<()> {
         let plan = self.plan_save(changes, SaveTarget::InPlace)?;
-        let mut ready = Vec::new();
-        for (path, (id, data)) in plan.outputs {
-            let old = self.source(id)?;
+        let mut ready = BTreeMap::new();
+        for (id, data) in plan.outputs.values() {
+            let old = self.source(*id)?;
             let mut new = Source::parse(old.origin.clone(), data.clone().into())?;
-            new.id = id;
+            new.id = *id;
             new.is_dependency = old.is_dependency;
-            ready.push((path, data, new));
+            ready.insert(*id, new);
         }
-        for (path, data, source) in ready {
-            atomic_write(&path, &data)?;
-            let i = source.id.0 as usize;
-            self.store.entries[i] = source;
+        let mut updated = Vec::new();
+        let result = plan.publish(|path, id| {
+            self.store.entries[id.0 as usize] = ready.remove(&id).unwrap();
             self.store.revision += 1;
+            updated.push((path.to_owned(), id.0 as usize));
+        });
+        let refresh = (|| -> Result<()> {
             if let Some(index) = self.project.as_mut() {
-                if index.get(&path).is_some() {
-                    index.update_path(path)?;
+                for (path, _) in &updated {
+                    if index.get(path).is_some() {
+                        index.update_path(path)?;
+                    }
                 }
             }
-        }
-        Ok(())
+            self.dependencies(updated.iter().map(|(_, i)| *i))
+        })();
+        result?;
+        refresh.map_err(|e| Error::conflict(format!("committed {updated:?}, refresh failed: {e}")))
     }
 }
+
+/// Resolve existing links and normalize missing components for collision checks.
+/// This comparison key must never be used as the actual write destination.
+pub fn destination_key(path: &Path) -> Result<PathBuf> {
+    use std::path::Component;
+    let absolute = std::path::absolute(path)?;
+    let mut ancestor = absolute.as_path();
+    let mut key = loop {
+        match ancestor.canonicalize() {
+            Ok(real) => break real,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                ancestor = ancestor.parent().ok_or(e)?;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    };
+    for part in absolute.strip_prefix(ancestor).unwrap().components() {
+        match part {
+            Component::CurDir => continue,
+            Component::ParentDir => {
+                key.pop();
+            }
+            Component::Normal(name) => {
+                key.push(name);
+                // A lexical '..' can lead back into a directory with links.
+                if key.is_symlink() {
+                    key = key.canonicalize()?;
+                }
+            }
+            _ => return Err(Error::invalid_data("invalid destination component")),
+        }
+    }
+    if cfg!(any(windows, target_os = "macos"))
+        && let Some(s) = key.to_str()
+    {
+        return Ok(PathBuf::from(s.to_lowercase()));
+    }
+    Ok(key)
+}
+
 fn encode_source(env: &Environment, src: &Source, changes: &ChangeSet) -> Result<Vec<u8>> {
     let mut objects = changes
         .objects
@@ -224,7 +305,26 @@ fn encode_source(env: &Environment, src: &Source, changes: &ChangeSet) -> Result
         },
     )
 }
-fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+struct StagedFile(PathBuf);
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        if !self.0.as_os_str().is_empty() {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+}
+impl StagedFile {
+    fn replace(mut self, path: &Path) -> std::io::Result<()> {
+        fs::rename(&self.0, path)?;
+        self.0.clear();
+        Ok(())
+    }
+}
+/// Write and sync a sibling temporary file before replacing the destination.
+pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    Ok(stage(path, bytes)?.replace(path)?)
+}
+fn stage(path: &Path, bytes: &[u8]) -> Result<StagedFile> {
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
     let parent = path
         .parent()
@@ -242,14 +342,9 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
             Err(e) => return Err(e.into()),
         }
     };
-    let result = (|| {
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        drop(f);
-        fs::rename(&tmp, path)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(tmp);
-    }
-    Ok(result?)
+    let tmp = StagedFile(tmp);
+    let result = f.write_all(bytes).and_then(|()| f.sync_all());
+    drop(f);
+    result?;
+    Ok(tmp)
 }

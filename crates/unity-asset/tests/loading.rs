@@ -85,6 +85,9 @@ fn split_disk_and_archives() -> Result<()> {
 fn real_container_and_zero_flag_resource() -> Result<()> {
     let env = Environment::load(sample())?;
     let view = env.snapshot();
+    assert!(!view.find_by_container("*banner_?.png")?.is_empty());
+    assert!(!view.find_by_container("*BANNER_?.PNG")?.is_empty());
+    assert!(view.find_by_container(r"*banner_\?.png")?.is_empty());
     let containers = view.find_by_container("*")?;
     assert!(
         containers
@@ -210,5 +213,89 @@ fn stream_falls_back_to_bounded_sibling_reads() -> Result<()> {
             .read_stream_data(id, "clip.resource", 4, 3)
             .is_err()
     );
+    Ok(())
+}
+
+#[test]
+fn legacy_raw_discovers_only_the_serialized_node() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("legacy.ab");
+    let data = opaque();
+    let mut raw = b"UnityRaw\0\0\0\0\x01".to_vec();
+    raw.extend(b"3.5.0\x003.5.0f5\0");
+    let header = (raw.len() + 24).next_multiple_of(4) as u32;
+    let names = ["x.resS", "mainData"];
+    let start = 4 + names.iter().map(|n| n.len() as u32 + 9).sum::<u32>();
+    let size = start + 2 * data.len() as u32;
+    for n in [header + size, header, 1, 1, size, size] {
+        raw.extend(n.to_be_bytes());
+    }
+    raw.resize(header as usize, 0);
+    raw.extend(2u32.to_be_bytes());
+    for (i, name) in names.iter().enumerate() {
+        raw.extend(name.as_bytes());
+        raw.push(0);
+        raw.extend((start + (i * data.len()) as u32).to_be_bytes());
+        raw.extend((data.len() as u32).to_be_bytes());
+    }
+    raw.extend(&data);
+    raw.extend(&data);
+    fs::write(&path, raw)?;
+    let env = Environment::load(path)?;
+    let ids = env.objects()?;
+    assert!(matches!(
+        ids.as_slice(),
+        [ObjectId::Binary {
+            file_index: 1,
+            path_id: PathId(-42),
+            ..
+        }]
+    ));
+    assert_eq!(
+        env.snapshot()
+            .read_stream_data(ids[0], "x.resS", 0, data.len() as u64)?,
+        data
+    );
+    Ok(())
+}
+
+#[test]
+fn archive_web_children_keep_their_own_parent() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("web.zip");
+    let mut zip = zip::ZipWriter::new(fs::File::create(&path)?);
+    for (name, byte) in [("one.web", 1), ("two.web", 2)] {
+        let entries = [("shared.assets", opaque()), ("data.resS", vec![byte])];
+        let mut web = b"UnityWebData1.0\0".to_vec();
+        let mut pos = web.len() + 4 + entries.iter().map(|(n, _)| 12 + n.len()).sum::<usize>();
+        web.extend((pos as u32).to_le_bytes());
+        for (n, bytes) in &entries {
+            for v in [pos, bytes.len(), n.len()] {
+                web.extend((v as u32).to_le_bytes());
+            }
+            web.extend(n.as_bytes());
+            pos += bytes.len();
+        }
+        for (_, bytes) in entries {
+            web.extend(bytes);
+        }
+        zip.start_file(name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(&web)?;
+    }
+    drop(zip.finish().unwrap());
+    let env = Environment::load(path)?;
+    let ids = env.objects()?;
+    assert_eq!(ids.len(), 2);
+    assert_ne!(env.locator(ids[0])?, env.locator(ids[1])?);
+    for id in ids {
+        let loc = env.locator(id)?.to_string();
+        assert_eq!(env.locate(&loc.parse()?)?, id);
+        let expected = if loc.contains("one.web") { 1 } else { 2 };
+        assert_eq!(
+            env.snapshot().read_stream_data(id, "data.resS", 0, 1)?,
+            [expected]
+        );
+    }
     Ok(())
 }

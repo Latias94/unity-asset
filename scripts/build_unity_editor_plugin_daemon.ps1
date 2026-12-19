@@ -18,10 +18,13 @@ if ($Profile -eq "Release") {
 }
 
 Write-Host "Building unity-asset-search-daemon ($Profile)..."
-cargo build -p unity-asset-search-daemon @cargoProfileArgs
+$metadata = cargo metadata --manifest-path tools/search/Cargo.toml --no-deps --format-version 1 | ConvertFrom-Json
+if ($LASTEXITCODE -ne 0 -or !$metadata.target_directory) { throw "Cannot locate the search build directory" }
+cargo build --manifest-path tools/search/Cargo.toml -p unity-asset-search-daemon @cargoProfileArgs
+if ($LASTEXITCODE -ne 0) { throw "Search daemon build failed" }
 
 $exeName = "unity-asset-search-daemon.exe"
-$builtExe = Join-Path $repoRoot "target/$($Profile.ToLower())/$exeName"
+$builtExe = Join-Path $metadata.target_directory "$($Profile.ToLowerInvariant())/$exeName"
 if (!(Test-Path $builtExe)) {
   throw "Built binary not found: $builtExe"
 }

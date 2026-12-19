@@ -30,7 +30,7 @@ impl Environment {
     pub fn load_file(&mut self, path: impl AsRef<Path>) -> Result<SourceId> {
         let start = self.sources().len();
         let id = self.store.load(path.as_ref(), false)?;
-        self.dependencies(start)?;
+        self.dependencies(start..self.sources().len())?;
         Ok(id)
     }
     pub fn load_bytes(&mut self, name: impl AsRef<Path>, data: Vec<u8>) -> Result<SourceId> {
@@ -54,7 +54,7 @@ impl Environment {
             binary::DataView::from_shared(bytes),
             false,
         )?;
-        self.dependencies(start)?;
+        self.dependencies(start..self.sources().len())?;
         Ok(id)
     }
     /// Index first. YAML documents are opened only when their contents are requested.
@@ -70,8 +70,14 @@ impl Environment {
                 continue;
             }
             if a.kind == FileKind::Yaml {
-                self.store
-                    .insert(Source::new(BinarySource::Path(a.path.clone()), a.kind))?;
+                let source = Source::new(BinarySource::Path(a.path.clone()), a.kind);
+                #[cfg(feature = "write")]
+                let source = {
+                    let mut source = source;
+                    source.fingerprint = Some(store::Fingerprint::Metadata(a.size, a.mtime));
+                    source
+                };
+                self.store.insert(source)?;
             } else if a.kind.loadable() || a.path.extension().is_some_and(|e| e == "split0") {
                 match self.store.load(&a.path, false) {
                     Err(Error::NotFound(_)) if a.kind == FileKind::Archive => continue,
@@ -83,12 +89,12 @@ impl Environment {
         }
         self.project = Some(index);
         self.store.revision += 1;
-        self.dependencies(start)
+        self.dependencies(start..self.sources().len())
     }
-    fn dependencies(&mut self, mut next: usize) -> Result<()> {
-        while next < self.sources().len() {
+    pub(crate) fn dependencies(&mut self, sources: impl IntoIterator<Item = usize>) -> Result<()> {
+        let mut pending: std::collections::VecDeque<_> = sources.into_iter().collect();
+        while let Some(next) = pending.pop_front() {
             let src = &self.sources()[next];
-            next += 1;
             let mut paths = Vec::new();
             for ext in src.files.values().flat_map(|f| f.externals()) {
                 if ext.path.is_empty()
@@ -104,9 +110,11 @@ impl Environment {
                     paths.push(path)
                 }
             }
+            let start = self.sources().len();
             for path in paths {
                 self.store.load(&path, true)?;
             }
+            pending.extend(start..self.sources().len());
         }
         Ok(())
     }

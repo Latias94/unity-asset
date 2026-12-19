@@ -222,7 +222,7 @@ pub struct YamlEdit {
     #[arg(
         short,
         long,
-        required_unless_present = "in_place",
+        required_unless_present_any = ["in_place", "dry_run"],
         conflicts_with = "in_place"
     )]
     pub output: Option<PathBuf>,

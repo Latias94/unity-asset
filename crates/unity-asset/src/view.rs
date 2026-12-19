@@ -189,11 +189,12 @@ pub trait ObjectView {
         let guid = (!ext.guid.is_zero())
             .then(|| guid_source(env, ext.guid))
             .flatten();
-        if let Some(src) = guid {
-            if env.source(src)?.kind == FileKind::Yaml {
-                return self.resolve_yaml_ref(src, YamlRef::local(path_id.0));
-            }
+        if let Some(src) = guid
+            && env.source(src)?.kind == FileKind::Yaml
+        {
+            return self.resolve_yaml_ref(src, YamlRef::local(path_id.0));
         }
+        let web_parent = here.origin.web_parent();
         let mut ranked = BTreeSet::new();
         for s in env.sources() {
             if guid.is_some_and(|g| g != s.id) {
@@ -210,12 +211,14 @@ pub trait ObjectView {
                 }
                 let rank = if s.id == source {
                     0
-                } else if s.origin.path() == here.origin.path() {
+                } else if web_parent.is_some() && s.origin.web_parent() == web_parent {
                     1
-                } else if s.origin.path().parent() == here.origin.path().parent() {
+                } else if s.origin.path() == here.origin.path() {
                     2
-                } else {
+                } else if s.origin.path().parent() == here.origin.path().parent() {
                     3
+                } else {
+                    4
                 };
                 ranked.insert((
                     rank,
@@ -294,30 +297,29 @@ pub trait ObjectView {
             }
             Ok(b[offset as usize..end as usize].to_vec())
         };
-        #[cfg(feature = "write")]
-        if let Some(cab) = self
-            .pending()
-            .and_then(|p| p.cabs.get(&(s.id, name.to_owned())))
-        {
-            return slice(cab.bytes());
-        }
         if let Some(b) = s.bundle() {
-            if let Some(i) = b.nodes().iter().position(|n| basename(&n.name) == name) {
+            let node = b.find_resource_node(path)?;
+            #[cfg(feature = "write")]
+            if let Some(changes) = self.pending() {
+                let key = match node {
+                    Some(i) => b.nodes()[i].name.clone(),
+                    None => changes.resource_name(s.id, path, false)?,
+                };
+                if let Some(cab) = changes.cabs.get(&(s.id, key)) {
+                    return slice(cab.bytes());
+                }
+            }
+            if let Some(i) = node {
                 return slice(&b.node_bytes(i)?);
             }
         }
-        if let BinarySource::WebEntry { web_path, .. } = &s.origin {
-            if let Some(web) = self
-                .environment()
-                .sources()
-                .iter()
-                .find(|p| p.origin.path() == web_path && p.web_file().is_some())
-                .and_then(Source::web_file)
-            {
-                if let Some(i) = web.files().iter().position(|n| basename(&n.name) == name) {
-                    return slice(&web.entry(i)?);
-                }
-            }
+        let env = self.environment();
+        if let Some(parent) = s.origin.web_parent()
+            && let Some(id) = env.store.find(&parent)
+            && let Some(web) = env.source(id)?.web_file()
+            && let Some(i) = web.files().iter().position(|n| basename(&n.name) == name)
+        {
+            return slice(&web.entry(i)?);
         }
         if let BinarySource::ArchiveEntry {
             archive_path,
@@ -353,26 +355,42 @@ fn read_exact_size(r: impl Read, size: u64) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 fn matches_path(pattern: &str, path: &str) -> bool {
-    let p = pattern.to_ascii_lowercase();
-    let path = path.to_ascii_lowercase();
-    if !p.contains('*') {
-        return path.contains(&p);
+    let pattern = pattern.to_lowercase();
+    let path = path.to_lowercase();
+    if !pattern.contains(['*', '?', '\\']) {
+        return path.contains(&pattern);
     }
-    let mut rest = path.as_str();
-    let mut parts = p.split('*');
-    let Some(start) = rest.strip_prefix(parts.next().unwrap()) else {
-        return false;
-    };
-    rest = start;
-    let last = parts.next_back().unwrap();
-    let Some(mut rest) = rest.strip_suffix(last) else {
-        return false;
-    };
-    for part in parts {
-        let Some((_, tail)) = rest.split_once(part) else {
-            return false;
-        };
-        rest = tail
+    let mut chars = pattern.chars();
+    let path: Vec<_> = path.chars().collect();
+    // The previous row records the prefixes matched before this token.
+    let mut matched = vec![false; path.len() + 1];
+    matched[0] = true;
+    while let Some(token) = chars.next() {
+        if token == '*' {
+            for i in 1..matched.len() {
+                matched[i] |= matched[i - 1];
+            }
+        } else {
+            let literal = if token == '\\' {
+                chars.next().unwrap_or('\\')
+            } else {
+                token
+            };
+            for i in (1..matched.len()).rev() {
+                matched[i] = matched[i - 1] && (token == '?' || path[i - 1] == literal);
+            }
+            matched[0] = false;
+        }
     }
-    true
+    matched[path.len()]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::matches_path;
+    #[test]
+    fn glob_escapes_and_unicode_characters() {
+        assert!(matches_path(r"*\?\*\\?.PNG", r"folder/?*\雪.png"));
+        assert!(!matches_path(r"*\?\*\\?.PNG", r"folder/?*\ab.png"));
+    }
 }

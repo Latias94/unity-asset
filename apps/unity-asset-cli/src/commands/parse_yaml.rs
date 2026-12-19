@@ -44,12 +44,15 @@ fn render(path: &Path, format: YamlFormat) -> Result<String> {
 
 pub fn run(input: &Path, format: YamlFormat, jobs: usize) -> Result<()> {
     let files = scan::yaml(input)?;
-    let rows = scan::pool(jobs)?.install(|| {
-        files
-            .par_iter()
-            .map(|path| render(path, format))
-            .collect::<Result<Vec<_>>>()
-    })?;
+    let rows = scan::pool(jobs)?
+        .install(|| {
+            files
+                .par_iter()
+                .map(|path| render(path, format))
+                .collect::<Vec<_>>()
+        })
+        .into_iter()
+        .collect::<Result<Vec<_>>>()?;
     if matches!(format, YamlFormat::Json) && input.is_dir() {
         println!("[{}]", rows.join(","));
     } else {

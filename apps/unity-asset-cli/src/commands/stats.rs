@@ -5,7 +5,7 @@ use serde::Serialize;
 use std::{collections::BTreeMap, fs, path::Path};
 use unity_asset_binary::{
     AssetBundle, SerializedFile, SerializedFileHeader, UnityFileKind, WebFile,
-    sniff_unity_file_kind_prefix,
+    sniff_unity_file_kind_with_len,
 };
 
 #[derive(Default, Serialize)]
@@ -57,8 +57,8 @@ impl Counts {
     fn bundle(&mut self, b: AssetBundle) -> Result<()> {
         self.bundles += 1;
         *self.bundle_versions.entry(b.header.version).or_default() += 1;
-        for (i, n) in b.nodes().iter().enumerate() {
-            if n.is_serialized_file() {
+        for i in 0..b.nodes().len() {
+            if b.node_is_serialized_file(i) {
                 self.serialized(&b.node_bytes(i)?)?
             } else {
                 self.resources += 1
@@ -76,7 +76,8 @@ impl Counts {
             ..Default::default()
         };
         let prefix = scan::prefix(p)?;
-        let k = sniff_unity_file_kind_prefix(&prefix).context("unrecognized Unity file")?;
+        let k = sniff_unity_file_kind_with_len(&prefix, fs::metadata(p)?.len())
+            .context("unrecognized Unity file")?;
         ensure!(args.kind.accepts(k), "file does not match --kind");
         match k {
             UnityFileKind::AssetBundle => c.bundle(AssetBundle::from_bytes(fs::read(p)?)?)?,
@@ -84,29 +85,6 @@ impl Counts {
                 // Modern standalone headers carry the complete size in the first 48 bytes.
                 let version = u32::from_be_bytes(prefix[8..12].try_into()?);
                 if c.path_ids.is_none() && version >= 9 {
-                    let word = |i| -> Result<u32> {
-                        Ok(u32::from_be_bytes(
-                            prefix.get(i..i + 4).context("short header")?.try_into()?,
-                        ))
-                    };
-                    let wide = |i| -> Result<u64> {
-                        Ok(u64::from_be_bytes(
-                            prefix.get(i..i + 8).context("short header")?.try_into()?,
-                        ))
-                    };
-                    let (meta, size, offset) = if version >= 22 {
-                        (48 + u64::from(word(20)?), wide(24)?, wide(32)?)
-                    } else {
-                        (20 + u64::from(word(0)?), word(4)?.into(), word(12)?.into())
-                    };
-                    ensure!(
-                        prefix.len() >= 20
-                            && prefix[16] <= 1
-                            && size == fs::metadata(p)?.len()
-                            && meta <= offset
-                            && offset <= size,
-                        "invalid serialized header"
-                    );
                     c.serialized_files = 1;
                     c.serialized_versions.insert(version, 1);
                 } else {
@@ -122,7 +100,7 @@ impl Counts {
                         c.resources += 1;
                         continue;
                     }
-                    match sniff_unity_file_kind_prefix(&view) {
+                    match sniff_unity_file_kind_with_len(&view, view.len() as u64) {
                         Some(UnityFileKind::SerializedFile) => c.serialized(&view)?,
                         Some(UnityFileKind::AssetBundle) => {
                             c.bundle(AssetBundle::from_view(view)?)?
@@ -166,11 +144,11 @@ pub fn run(args: Stats, ids: bool, jobs: usize) -> Result<()> {
         paths
             .par_iter()
             .map(|p| Counts::read(p, &args, ids).with_context(|| p.display().to_string()))
-            .collect::<Result<Vec<_>>>()
-    })?;
+            .collect::<Vec<_>>()
+    });
     let mut total = Counts::default();
     for c in counts {
-        total.merge(c)
+        total.merge(c?)
     }
     if args.json {
         println!("{}", serde_json::to_string(&total)?)

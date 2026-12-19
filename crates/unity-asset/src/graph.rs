@@ -60,11 +60,11 @@ impl<K: Ord + Clone, E: Clone> ReferenceGraph<K, E> {
         let mut stack = vec![start];
         let mut result = BTreeSet::new();
         while let Some(k) = stack.pop() {
-            if let Some(adj) = edges.get(k) {
-                if seen.insert(k.clone()) {
-                    result.insert(k.clone());
-                    stack.extend(adj.iter().map(|(n, _)| n));
-                }
+            if let Some(adj) = edges.get(k)
+                && seen.insert(k.clone())
+            {
+                result.insert(k.clone());
+                stack.extend(adj.iter().map(|(n, _)| n));
             }
         }
         result
@@ -163,35 +163,48 @@ impl ObjectGraph {
             }
         }
         for id in graph.nodes().copied().collect::<Vec<_>>() {
-            if matches!(id, ObjectId::Binary { .. }) {
-                if let Some(pointers) = view.scanned_pptrs(id)? {
-                    for &p in pointers {
-                        if let Some(target) = view
-                            .resolve_pptr(id, p)?
-                            .filter(|t| !binary_only || matches!(t, ObjectId::Binary { .. }))
-                        {
-                            graph.add_edge(id, target, Reference::Binary(p));
-                        }
+            if let ObjectId::Binary {
+                source,
+                file_index,
+                path_id,
+            } = id
+            {
+                let projected;
+                let pointers = match view.scanned_pptrs(id)? {
+                    Some(pointers) => pointers,
+                    None => {
+                        let env = view.environment();
+                        let file = env.source(source)?.serialized_file(file_index)?;
+                        let handle = file
+                            .object(path_id)
+                            .ok_or_else(|| crate::Error::not_found("object"))?;
+                        let schema = handle.schema(env.options())?;
+                        projected = schema.tree.scan_pptrs_value_with_options(
+                            view.get_object(id)?,
+                            crate::binary::typetree::DecodeOptions {
+                                ref_types: Some(file.ref_lookup()),
+                                ..Default::default()
+                            },
+                        )?;
+                        &projected
                     }
-                    continue;
+                };
+                for &p in pointers {
+                    if let Some(target) = view
+                        .resolve_pptr(id, p)?
+                        .filter(|t| !binary_only || matches!(t, ObjectId::Binary { .. }))
+                    {
+                        graph.add_edge(id, target, Reference::Binary(p));
+                    }
                 }
+                continue;
             }
             let class = view.get_object(id)?;
             let mut values: Vec<_> = class.properties().values().collect();
             while let Some(v) = values.pop() {
-                let edge = match id {
-                    ObjectId::Binary { .. } => PPtr::from_unity_value(v).map(Reference::Binary),
-                    ObjectId::Yaml { .. } => YamlRef::from_unity_value(v).map(Reference::Yaml),
-                };
-                if let Some(edge) = edge {
-                    let target = match edge {
-                        Reference::Binary(p) => view.resolve_pptr(id, p)?,
-                        Reference::Yaml(r) => view.resolve_yaml_ref(id.source(), r)?,
-                    };
-                    if let Some(t) =
-                        target.filter(|t| !binary_only || matches!(t, ObjectId::Binary { .. }))
-                    {
-                        graph.add_edge(id, t, edge)
+                if let Some(r) = YamlRef::from_unity_value(v) {
+                    if let Some(t) = view.resolve_yaml_ref(id.source(), r)? {
+                        graph.add_edge(id, t, Reference::Yaml(r))
                     }
                 } else {
                     match v {

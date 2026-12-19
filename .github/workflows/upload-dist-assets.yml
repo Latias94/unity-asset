@@ -4,11 +4,10 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Git tag to upload assets to (e.g. v0.2.0)"
+        description: "Git tag to upload assets to"
         required: true
-        default: "v0.2.0"
       ref:
-        description: "Git ref to build from (e.g. v0.2.0, main). Use main to backfill old tags."
+        description: "Git ref to build from. Use main to backfill old tags."
         required: true
         default: "main"
 

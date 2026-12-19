@@ -7,13 +7,13 @@ use anyhow::{Context, Result, ensure};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs,
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
 };
-use unity_asset::{ObjectId, class_name};
-use unity_asset_binary::{ReadOptions, sniff_unity_file_kind_prefix};
+use unity_asset::{ObjectId, class_name, save::destination_key};
+use unity_asset_binary::{ReadOptions, sniff_unity_file_kind_with_len};
 #[cfg(feature = "decode")]
 mod media;
 
@@ -82,6 +82,13 @@ struct Record {
     source: PathBuf,
     fingerprint: String,
     decode: bool,
+    // Hash of the decoder version, options and ordered registry file fingerprints.
+    #[serde(default)]
+    settings: String,
+    #[serde(default)]
+    dependencies: BTreeMap<PathBuf, String>,
+    #[serde(default)]
+    streams: BTreeMap<PathBuf, String>,
     key: String,
     path_id: Option<i64>,
     class_id: Option<i32>,
@@ -97,7 +104,9 @@ impl Record {
 }
 // A stable content checksum catches replacements even with unchanged mtime and length.
 fn fingerprint(p: &Path) -> Result<String> {
-    let mut file = BufReader::new(fs::File::open(p)?);
+    checksum(BufReader::new(fs::File::open(p)?))
+}
+fn checksum(mut file: impl BufRead) -> Result<String> {
     let mut hash = 0xcbf29ce484222325u64;
     loop {
         let bytes = file.fill_buf()?;
@@ -112,6 +121,33 @@ fn fingerprint(p: &Path) -> Result<String> {
     }
     Ok(format!("fnv1a64:{hash:016x}"))
 }
+fn registry_fingerprints(paths: &[PathBuf]) -> Result<Vec<(PathBuf, String)>> {
+    let mut fingerprints = Vec::new();
+    // Keep registry priority, but make directory enumeration deterministic.
+    for path in paths {
+        let path = path.canonicalize()?;
+        if path.is_file() {
+            fingerprints.push((path.clone(), fingerprint(&path)?));
+            continue;
+        }
+        let sub = path.join("InfoJson");
+        let mut files = BTreeSet::new();
+        for entry in fs::read_dir(if sub.is_dir() { sub } else { path })? {
+            let p = entry?.path();
+            if p.is_file()
+                && p.extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+            {
+                files.insert(p);
+            }
+        }
+        for p in files {
+            fingerprints.push((p.clone(), fingerprint(&p)?));
+        }
+    }
+    Ok(fingerprints)
+}
+
 type Save<'a> = Box<dyn FnOnce(&Path) -> Result<()> + 'a>;
 struct Artifact<'a> {
     extension: &'static str,
@@ -169,14 +205,31 @@ struct Batch<'a> {
     history: History,
     resolver: Resolver,
     manifest: PathBuf,
+    planning: bool,
+    settings: String,
+    hashes: std::sync::Mutex<HashMap<PathBuf, String>>,
 }
 impl Batch<'_> {
+    fn hash(&self, path: &Path) -> Result<String> {
+        if let Some(hash) = self.hashes.lock().unwrap().get(path) {
+            return Ok(hash.clone());
+        }
+        let hash = fingerprint(path)?;
+        self.hashes
+            .lock()
+            .unwrap()
+            .insert(path.into(), hash.clone());
+        Ok(hash)
+    }
     fn process(&self, path: &Path, dir: &Path) -> Vec<Record> {
         let mut rows = vec![];
         let mut source = Record {
             source: path.into(),
             fingerprint: String::new(),
             decode: self.args.decode,
+            settings: self.settings.clone(),
+            dependencies: BTreeMap::new(),
+            streams: BTreeMap::new(),
             key: String::new(),
             path_id: None,
             class_id: None,
@@ -185,11 +238,15 @@ impl Batch<'_> {
             reason: None,
         };
         let result = (|| -> Result<()> {
-            source.fingerprint = fingerprint(path)?;
-            let kind = sniff_unity_file_kind_prefix(&scan::prefix(path)?)
+            source.fingerprint = self.hash(path)?;
+            let kind = sniff_unity_file_kind_with_len(&scan::prefix(path)?, path.metadata()?.len())
                 .context("unrecognized Unity binary input")?;
             ensure!(self.args.kind.accepts(kind), "file does not match --kind");
             let env = registry::environment(path, self.resolver.clone())?;
+            for dependency in env.sources().iter().filter(|s| s.is_dependency) {
+                let path = dependency.origin.path();
+                source.dependencies.insert(path.into(), self.hash(path)?);
+            }
             let mut names = PathAllocator::default();
             let opts = ReadOptions {
                 resolver: self.resolver.as_deref(),
@@ -224,10 +281,14 @@ impl Batch<'_> {
                             &name,
                             &format!("_{}_{}_{}", src.id.0, file_index, o.path_id),
                         );
-                        self.emit(&mut rows, row, dir, &stem, || {
+                        self.emit(&mut rows, row, dir, &stem, |_row| {
                             #[cfg(feature = "decode")]
                             if self.args.decode {
-                                if let Some(artifact) = media::decode(&env, id, cid)? {
+                                let streams = Default::default();
+                                if let Some(artifact) = media::decode(&env, id, cid, &streams)? {
+                                    for path in streams.into_inner() {
+                                        _row.streams.insert(path.clone(), self.hash(&path)?);
+                                    }
                                     return Ok(artifact);
                                 }
                                 return Ok(Artifact::bytes(
@@ -255,7 +316,7 @@ impl Batch<'_> {
                             ..source.clone()
                         };
                         let data = web.entry(i)?;
-                        self.emit(&mut rows, row, dir, &stem, || {
+                        self.emit(&mut rows, row, dir, &stem, |_| {
                             Ok(Artifact::bytes("bin", Status::Raw, data.as_bytes()))
                         });
                     }
@@ -275,21 +336,32 @@ impl Batch<'_> {
         mut row: Record,
         dir: &Path,
         stem: &str,
-        make: impl FnOnce() -> Result<Artifact<'a>>,
+        make: impl FnOnce(&mut Record) -> Result<Artifact<'a>>,
     ) {
         let records = self.history.get(&row.source);
         let old = records.and_then(|h| h.get(&row.key));
         if self.args.retry_failed_from.is_some()
             && !old.is_some_and(|r| r.status.failed())
-            && !records.is_some_and(|h| h.contains_key(""))
+            && !records
+                .and_then(|h| h.get(""))
+                .is_some_and(|r| r.status.failed())
         {
             return;
         }
         if let Some(r) = old.filter(|r| {
-            self.args.resume.is_some()
+            !self.planning
+                && self.args.resume.is_some()
                 && !r.status.failed()
                 && r.fingerprint == row.fingerprint
                 && r.decode == row.decode
+                && r.settings == row.settings
+                && r.dependencies == row.dependencies
+                && r.streams.iter().all(|(path, hash)| {
+                    row.source
+                        .parent()
+                        .is_some_and(|root| path.canonicalize().is_ok_and(|p| p.starts_with(root)))
+                        && self.hash(path).is_ok_and(|current| current == *hash)
+                })
                 && r.output
                     .as_ref()
                     .and_then(|path| path.file_stem())
@@ -301,13 +373,13 @@ impl Batch<'_> {
             rows.push(r.clone());
             return;
         }
-        match make() {
+        match make(&mut row) {
             Err(e) => row.fail(Status::DecodeError, e),
             Ok(artifact) => {
                 let path = dir.join(format!("{stem}.{}", artifact.extension));
                 row.status = artifact.status;
                 row.reason = artifact.reason;
-                if !self.args.dry_run {
+                if !self.args.dry_run && !self.planning {
                     let replace = self.args.overwrite
                         || old.is_some_and(|r| {
                             r.output.as_ref() == Some(&path)
@@ -329,7 +401,7 @@ impl Batch<'_> {
     }
 }
 
-pub fn run(args: Export, jobs: usize, resolver: Resolver) -> Result<()> {
+pub fn run(args: Export, jobs: usize, resolver: Resolver, registries: &[PathBuf]) -> Result<()> {
     #[cfg(not(feature = "decode"))]
     ensure!(
         !args.decode,
@@ -350,17 +422,18 @@ pub fn run(args: Export, jobs: usize, resolver: Resolver) -> Result<()> {
         .clone()
         .unwrap_or_else(|| args.output.join("manifest.jsonl"));
     let mut dirs = PathAllocator::default();
-    if manifest.parent() == Some(args.output.as_path()) {
-        dirs.0.insert(
-            manifest
-                .file_name()
-                .context("missing manifest filename")?
-                .to_string_lossy()
-                .to_lowercase(),
-        );
-    }
+    let manifest_key = destination_key(&manifest)?;
     let mut inputs = vec![];
-    for path in scan::binary(args.input.path(), args.kind)? {
+    let paths = if args.retry_failed_from.is_some() {
+        if args.input.path().exists() {
+            scan::binary_candidates(args.input.path(), args.kind)?
+        } else {
+            vec![]
+        }
+    } else {
+        scan::binary(args.input.path(), args.kind)?
+    };
+    for path in paths {
         let dir = dirs.allocate(
             &path
                 .file_name()
@@ -370,7 +443,7 @@ pub fn run(args: Export, jobs: usize, resolver: Resolver) -> Result<()> {
         );
         let path = path.canonicalize()?;
         ensure!(
-            manifest.canonicalize().ok().as_ref() != Some(&path),
+            manifest_key != destination_key(&path)?,
             "manifest would overwrite input"
         );
         if args.retry_failed_from.is_some()
@@ -382,21 +455,101 @@ pub fn run(args: Export, jobs: usize, resolver: Resolver) -> Result<()> {
         }
         inputs.push((path, args.output.join(dir)));
     }
-    let batch = Batch {
+    let registry = registry_fingerprints(registries)?;
+    let settings = serde_json::to_vec(&(env!("CARGO_PKG_VERSION"), args.decode, &registry))?;
+    let settings = checksum(&settings[..])?;
+    let mut batch = Batch {
         args: &args,
         history,
         resolver,
         manifest,
+        settings,
+        hashes: Default::default(),
+        planning: true,
     };
+    // Only directories that could contain the manifest need an extra pass
+    // to determine decoded file extensions. Never publish during this pass.
+    for (path, dir) in &inputs {
+        let key = destination_key(dir)?;
+        ensure!(
+            !key.starts_with(&manifest_key),
+            "manifest conflicts with export directory"
+        );
+        // A pre-existing file symlink can point outside its source directory.
+        let mut alias = false;
+        if dir.is_dir() {
+            for entry in fs::read_dir(dir)? {
+                let entry = entry?;
+                if entry.file_type()?.is_symlink()
+                    && destination_key(&entry.path())? == manifest_key
+                {
+                    alias = true;
+                    break;
+                }
+            }
+        }
+        if !alias && !manifest_key.starts_with(&key) {
+            continue;
+        }
+        for row in batch.process(path, dir) {
+            if let Some(output) = row.output {
+                ensure!(
+                    !manifest_key.starts_with(destination_key(&output)?),
+                    "output collides with manifest: {}",
+                    output.display()
+                );
+            }
+        }
+        if args.resume.is_some()
+            && let Some(records) = batch.history.get(path)
+        {
+            for output in records
+                .values()
+                .filter_map(|r| r.output.as_ref())
+                .filter(|p| p.parent() == Some(dir))
+            {
+                ensure!(
+                    destination_key(output)? != manifest_key,
+                    "resume output collides with manifest"
+                );
+            }
+        }
+    }
+    batch.planning = false;
     let reports = scan::pool(jobs)?.install(|| {
         inputs
             .par_iter()
             .map(|(path, dir)| batch.process(path, dir))
             .collect::<Vec<_>>()
     });
+    let mut rows: Vec<_> = reports.into_iter().flatten().collect();
+    let mut missing = BTreeMap::new();
+    if args.retry_failed_from.is_some() {
+        for row in batch
+            .history
+            .values()
+            .flat_map(|h| h.values())
+            .filter(|r| r.status.failed())
+        {
+            missing.insert((row.source.clone(), row.key.clone()), row);
+        }
+        for row in &rows {
+            missing.remove(&(row.source.clone(), row.key.clone()));
+            missing.remove(&(row.source.clone(), String::new()));
+        }
+        for old in missing.values() {
+            let mut row = (*old).clone();
+            row.output = None;
+            row.fail(
+                Status::SourceError,
+                anyhow::anyhow!("retry target not found in current input: {}", row.key),
+            );
+            rows.push(row);
+        }
+    }
     let mut failed = 0;
     let mut records = Vec::new();
-    for row in reports.into_iter().flatten() {
+    for row in rows {
         if row.status.failed() {
             failed += 1;
             eprintln!(
@@ -419,7 +572,7 @@ pub fn run(args: Export, jobs: usize, resolver: Resolver) -> Result<()> {
         )?;
     }
     ensure!(
-        failed == 0 || args.continue_on_error,
+        missing.is_empty() && (failed == 0 || args.continue_on_error),
         "{failed} export failures"
     );
     Ok(())

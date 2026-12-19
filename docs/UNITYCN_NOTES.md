@@ -12,8 +12,17 @@ UnityCN/Tuanjie projects may use version strings like:
 
 Rust-side notes:
 
-- `UnityVersion::parse_version(...)` is expected to accept `t*` channels and `f*c*` suffixes.
-- Revision suffixes in parentheses should be ignored for comparisons/heuristics.
+- `UnityVersion::parse(...)` is expected to accept `t*` channels and `f*c*` suffixes.
+- The parser keeps revision text in `postfix`. Compare numeric fields when the revision is irrelevant.
+
+```rust
+use unity_asset::binary::UnityVersion;
+
+let version = UnityVersion::parse("2022.3.48f1c1")?;
+assert_eq!(version.channel, Some('f'));
+assert_eq!(version.type_number, 1);
+assert_eq!(version.postfix, "c1");
+```
 
 ## Bundle Header Flags
 
@@ -37,20 +46,14 @@ Implications:
 - Parsing/edit/save must preserve these values exactly.
 - Any downstream feature that assumes `path_id >= 0` (e.g. converting to `u64`) may drop coverage and should be treated as best-effort.
 
-How to scan (no hardcoded paths):
+## Scanning bundles
 
+Run these commands on a single bundle or a directory of bundles. Duplicate checks apply within each SerializedFile.
+
+```sh
+cargo run -p unity-asset-cli -- stats ./path/to/bundles --kind bundle --json
+cargo run -p unity-asset-cli -- stats-pathid ./path/to/sample.bundle --kind bundle --json
+cargo run -p unity-asset-cli -- stats-pathid ./path/to/bundles --kind bundle --check-duplicates --json
 ```
-cargo run -p unity-asset-cli --bin unity-asset -- stats-pathid --input <path-or-dir> --kind bundle --limit 50
-# include duplicate checks (slower):
-cargo run -p unity-asset-cli --bin unity-asset -- stats-pathid --input <path-or-dir> --kind bundle --limit 50 --check-duplicates
-```
 
-Observed (external UnityCN project corpus, sample):
-
-- `stats --kind bundle --summary --limit 30` reported `UnityFS flags=0x00000243` for all 30 scanned bundle assets.
-- `stats-pathid --kind bundle --limit 30`:
-  - `files_scanned=30`, `objects_total=4552`
-  - `negative=2253`, `zero=0`, `positive=2299`
-  - `min=-9213568037368421799`, `max=9222975297749798082`
-- `stats-pathid --kind bundle --limit 10 --check-duplicates`:
-  - `files_with_duplicates=0`, `duplicate_path_ids=0`
+A previous scan of 30 external UnityCN bundles counted 4,552 objects, including 2,253 negative IDs and 2,299 positive IDs. The observed range was `-9213568037368421799` through `9222975297749798082`. These files are external to the repository.

@@ -7,10 +7,11 @@ base_url="http://127.0.0.1:${port}"
 token="${TOKEN:-testtoken}"
 
 echo "Building release binaries..."
-cargo build -q -p unity-asset-search-daemon -p unity-asset-search-cli --release
+target_dir="$(cargo metadata --manifest-path tools/search/Cargo.toml --no-deps --format-version 1 | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')"
+cargo build --manifest-path tools/search/Cargo.toml -q -p unity-asset-search-daemon -p unity-asset-search-cli --release
 
 echo "Starting daemon..."
-target/release/unity-asset-search-daemon \
+"$target_dir/release/unity-asset-search-daemon" \
   --project-root "${project_root}" \
   --listen "127.0.0.1:${port}" \
   --token "${token}" \
@@ -21,17 +22,17 @@ trap "kill ${pid} 2>/dev/null || true" EXIT
 
 echo "Waiting for daemon to become ready..."
 for i in {1..100}; do
-  if target/release/unity-asset-search-cli --base-url "${base_url}" health >/dev/null 2>&1; then
+  if "$target_dir/release/unity-asset-search-cli" --base-url "${base_url}" health >/dev/null 2>&1; then
     break
   fi
   sleep 0.05
 done
 
 echo "Full reindex..."
-target/release/unity-asset-search-cli --base-url "${base_url}" --token "${token}" reindex --full
-target/release/unity-asset-search-cli --base-url "${base_url}" status
+"$target_dir/release/unity-asset-search-cli" --base-url "${base_url}" --token "${token}" reindex --full
+"$target_dir/release/unity-asset-search-cli" --base-url "${base_url}" status
 
 echo "Bench..."
-target/release/unity-asset-search-cli --base-url "${base_url}" bench --repeat 3 --warmup 1 --limit 20
+"$target_dir/release/unity-asset-search-cli" --base-url "${base_url}" bench --repeat 3 --warmup 1 --limit 20
 
 echo "Done."
