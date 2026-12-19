@@ -186,3 +186,37 @@ fn legacy_json_wildcards_cover_editor_and_release() -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(feature = "builtin-tpk")]
+#[test]
+fn builtin_versions() -> Result<()> {
+    let db = TpkTypeTreeRegistry::builtin()?;
+    assert!(std::ptr::eq(db, TpkTypeTreeRegistry::builtin()?));
+    let ids = db.class_ids();
+    assert!(ids.is_sorted());
+    let count = ids
+        .iter()
+        .filter(|&&id| db.resolve_latest(id).is_some())
+        .count();
+    assert_eq!((ids.len(), count), (415, 389));
+    for (id, name) in [
+        (1, "GameObject"),
+        (4, "Transform"),
+        (28, "Texture2D"),
+        (114, "MonoBehaviour"),
+        (83, "AudioClip"),
+        (213, "Sprite"),
+        (43, "Mesh"),
+        (48, "Shader"),
+        (21, "Material"),
+    ] {
+        for v in ["5.6.7f1", "2019.4.40f1", "2022.3.48f1", "6000.0.1f1"] {
+            let mut k = key(SchemaMode::Release);
+            k.class_id = unity_asset_core::ClassId(id);
+            k.unity_version = v.into();
+            let schema = db.resolve(&k)?.unwrap_or_else(|| panic!("{name} {v}"));
+            assert_eq!(schema.tree.nodes()[0].type_name, name);
+        }
+    }
+    Ok(())
+}

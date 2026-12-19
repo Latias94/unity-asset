@@ -25,6 +25,8 @@ pub use file::*;
 pub use io::*;
 pub use serialized_file::*;
 pub use storage::*;
+#[cfg(feature = "typetree-gen")]
+pub use typetree::AssemblyTypeTreeGenerator;
 pub use unity_asset_core::{ErrorContext, Result, UnityAssetError};
 pub use unity_version::UnityVersion;
 pub use webfile::*;

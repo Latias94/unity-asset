@@ -97,9 +97,12 @@ pub fn load_unity_file_from_memory(data: Vec<u8>) -> Result<UnityFile> {
     load_view(data.into())
 }
 pub fn load_view(data: DataView) -> Result<UnityFile> {
+    load_view_with_options(data, Default::default())
+}
+pub fn load_view_with_options(data: DataView, limits: crate::BundleLimits) -> Result<UnityFile> {
     match sniff_unity_file_kind_with_len(&data, data.len() as u64) {
         Some(UnityFileKind::AssetBundle) => Ok(UnityFile::AssetBundle(Box::new(
-            AssetBundle::from_view(data)?,
+            AssetBundle::parse(data, limits)?,
         ))),
         Some(UnityFileKind::SerializedFile) => Ok(UnityFile::SerializedFile(Box::new(
             SerializedFile::from_view(data)?,

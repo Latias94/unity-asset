@@ -6,11 +6,30 @@ pub struct ObjectHandle<'a> {
     pub(super) file: &'a SerializedFile,
     index: usize,
 }
-#[derive(Default, Clone, Copy)]
+#[derive(Clone, Copy)]
+#[cfg_attr(not(feature = "builtin-tpk"), derive(Default))]
 pub struct ReadOptions<'a> {
+    pub use_builtin_tpk: bool,
     pub resolver: Option<&'a dyn SchemaResolver>,
     pub mode: Option<SchemaMode>,
     pub decode: DecodeOptions<'a>,
+}
+#[cfg(feature = "builtin-tpk")]
+impl Default for ReadOptions<'_> {
+    fn default() -> Self {
+        Self {
+            resolver: None,
+            mode: None,
+            decode: Default::default(),
+            use_builtin_tpk: true,
+        }
+    }
+}
+impl ReadOptions<'_> {
+    pub fn with_builtin_tpk(mut self, enabled: bool) -> Self {
+        self.use_builtin_tpk = enabled;
+        self
+    }
 }
 #[derive(Debug)]
 pub struct DecodedObject {
@@ -64,8 +83,44 @@ impl<'a> ObjectHandle<'a> {
                 SchemaMode::Release
             }),
         };
-        if let Some(resolver) = options.resolver
-            && let Some(s) = resolver.resolve(&key)?
+        if let Some(resolver) = options.resolver {
+            let resolved = resolver.resolve(&key)?;
+            if key.class_id.0 == 114
+                && resolved
+                    .as_ref()
+                    .is_none_or(|s| s.coverage != SchemaCoverage::Complete)
+                && let Ok(index) = usize::try_from(info.script_type_index)
+                && let Some(&(0, path)) = f.script_types.get(index)
+                && let Some(script) = f.object(path).filter(|h| h.info().class_id.0 == 115)
+                && let Ok(decoded) = script.read_with_options(options)
+                && let Some(s) = resolver.resolve_script(
+                    &key,
+                    decoded
+                        .class
+                        .get("m_AssemblyName")
+                        .and_then(UnityValue::as_str)
+                        .unwrap_or_default(),
+                    decoded
+                        .class
+                        .get("m_Namespace")
+                        .and_then(UnityValue::as_str)
+                        .unwrap_or_default(),
+                    decoded
+                        .class
+                        .get("m_ClassName")
+                        .and_then(UnityValue::as_str)
+                        .unwrap_or_default(),
+                )?
+            {
+                return Ok(s);
+            }
+            if let Some(s) = resolved {
+                return Ok(s);
+            }
+        }
+        #[cfg(feature = "builtin-tpk")]
+        if options.use_builtin_tpk
+            && let Some(s) = TpkTypeTreeRegistry::builtin()?.resolve(&key)?
         {
             return Ok(s);
         }

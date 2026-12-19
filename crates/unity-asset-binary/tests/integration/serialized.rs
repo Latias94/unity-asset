@@ -69,6 +69,9 @@ fn tree_data(b: &mut Vec<u8>, v: u32, shared: bool) {
     b.extend(payload)
 }
 pub(super) fn fixture(v: u32, trees: bool) -> Vec<u8> {
+    fixture_data(v, trees, None)
+}
+fn fixture_data(v: u32, trees: bool, payload: Option<&[u8]>) -> Vec<u8> {
     let mut m = vec![];
     if v >= 7 {
         nul(&mut m, "2022.3.48f1")
@@ -113,7 +116,7 @@ pub(super) fn fixture(v: u32, trees: bool) -> Vec<u8> {
         if v >= 22 {
             le(&mut m, 0)
         }
-        le(&mut m, 5);
+        le(&mut m, payload.map_or(5, |p| p.len() as u32));
         le(&mut m, if v < 16 { 49 } else { 0 });
         if v < 16 {
             m.extend([49, 0])
@@ -123,6 +126,10 @@ pub(super) fn fixture(v: u32, trees: bool) -> Vec<u8> {
         }
         if matches!(v, 15 | 16) {
             m.push(1)
+        }
+        if let Some(p) = payload {
+            data.extend(p);
+            continue;
         }
         data.extend(id.to_le_bytes());
         data.extend([12, 0, 0, 0])
@@ -373,5 +380,32 @@ fn fixed_registry_edits_preserve_staged_payload() -> Result<()> {
         );
         assert_eq!(session.edits().get(8).unwrap(), [8, 0, 0, 0, 99]);
     }
+    Ok(())
+}
+
+#[cfg(feature = "builtin-tpk")]
+#[test]
+fn builtin_stripped_text_asset() -> Result<()> {
+    let bytes = [
+        3, 0, 0, 0, b'f', b'o', b'o', 0, 4, 0, 0, 0, b't', b'e', b'x', b't',
+    ];
+    let file = SerializedFile::from_bytes(fixture_data(22, false, Some(&bytes)))?;
+    assert!(!file.enable_type_tree());
+    let h = file.object(8).unwrap();
+    assert_eq!(h.read()?.class.name(), Some("foo"));
+    assert_eq!(h.read()?.bytes_read, bytes.len());
+    let empty = JsonTypeTreeRegistry::default();
+    let opts = ReadOptions {
+        resolver: Some(&empty),
+        ..Default::default()
+    };
+    assert_eq!(
+        h.read_with_options(opts)?.coverage,
+        SchemaCoverage::Complete
+    );
+    assert!(matches!(
+        h.read_with_options(opts.with_builtin_tpk(false)),
+        Err(UnityAssetError::NotFound(_))
+    ));
     Ok(())
 }

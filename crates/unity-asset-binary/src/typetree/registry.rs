@@ -47,6 +47,17 @@ impl ResolvedSchema {
 }
 pub trait SchemaResolver: Send + Sync {
     fn resolve(&self, key: &SchemaKey) -> Result<Option<ResolvedSchema>>;
+
+    /// Resolve the identity stored in a MonoScript when it is available.
+    fn resolve_script(
+        &self,
+        _key: &SchemaKey,
+        _assembly: &str,
+        _namespace: &str,
+        _class_name: &str,
+    ) -> Result<Option<ResolvedSchema>> {
+        Ok(None)
+    }
 }
 pub trait ScriptTypeTreeGenerator: Send + Sync {
     fn generate(&self, key: &SchemaKey) -> Result<Option<TypeTree>>;
@@ -83,6 +94,20 @@ impl SchemaResolver for ScriptTypeTreeGeneratorRegistry {
 #[derive(Default)]
 pub struct CompositeTypeTreeRegistry(pub Vec<Arc<dyn SchemaResolver>>);
 impl SchemaResolver for CompositeTypeTreeRegistry {
+    fn resolve_script(
+        &self,
+        key: &SchemaKey,
+        assembly: &str,
+        namespace: &str,
+        class_name: &str,
+    ) -> Result<Option<ResolvedSchema>> {
+        for resolver in &self.0 {
+            if let Some(schema) = resolver.resolve_script(key, assembly, namespace, class_name)? {
+                return Ok(Some(schema));
+            }
+        }
+        Ok(None)
+    }
     fn resolve(&self, key: &SchemaKey) -> Result<Option<ResolvedSchema>> {
         let mut partial = None;
         for r in &self.0 {
@@ -147,6 +172,8 @@ struct JsonKey {
 #[derive(Default)]
 pub struct JsonTypeTreeRegistry {
     entries: Vec<(JsonKey, Arc<TypeTree>)>,
+    #[cfg(feature = "typetree-gen")]
+    pub(super) scripts: super::generator::ScriptTrees,
 }
 impl JsonTypeTreeRegistry {
     pub fn from_path(path: impl AsRef<Path>) -> Result<Self> {
@@ -171,11 +198,30 @@ impl JsonTypeTreeRegistry {
             };
             entries.push((key, Arc::new(e.type_tree.compile()?)))
         }
-        Ok(Self { entries })
+        Ok(Self {
+            entries,
+            #[cfg(feature = "typetree-gen")]
+            scripts: Default::default(),
+        })
     }
 }
 impl SchemaResolver for JsonTypeTreeRegistry {
+    #[cfg(feature = "typetree-gen")]
+    fn resolve_script(
+        &self,
+        key: &SchemaKey,
+        assembly: &str,
+        namespace: &str,
+        class_name: &str,
+    ) -> Result<Option<ResolvedSchema>> {
+        self.scripts
+            .resolve_script(key, assembly, namespace, class_name)
+    }
     fn resolve(&self, k: &SchemaKey) -> Result<Option<ResolvedSchema>> {
+        #[cfg(feature = "typetree-gen")]
+        if let Some(s) = self.scripts.resolve(k)? {
+            return Ok(Some(s));
+        }
         Ok(self
             .entries
             .iter()
