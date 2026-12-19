@@ -1,384 +1,190 @@
-//! Texture format definitions
-//!
-//! This module defines Unity texture formats and their capabilities.
-//! Inspired by UnityPy/enums/TextureFormat.py
+pub(super) type Encode = fn([u8; 4], &mut Vec<u8>);
+#[cfg(feature = "texture-advanced")]
+type BlockDecode = fn(&[u8], usize, usize, &mut [u32]) -> std::result::Result<(), &'static str>;
 
-use serde::{Deserialize, Serialize};
-
-/// Unity texture formats
-///
-/// This enum represents all texture formats supported by Unity.
-/// Values match Unity's internal TextureFormat enum.
-#[allow(non_camel_case_types)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
-#[repr(i32)]
-pub enum TextureFormat {
-    // Basic formats
-    Alpha8 = 1,
-    ARGB4444 = 2,
-    RGB24 = 3,
-    RGBA32 = 4,
-    ARGB32 = 5,
-    RGB565 = 7,
-    R16 = 9,
-
-    // Compressed formats
-    DXT1 = 10,
-    DXT5 = 12,
-    RGBA4444 = 13,
-    BGRA32 = 14,
-
-    // HDR formats
-    RHalf = 15,
-    RGHalf = 16,
-    RGBAHalf = 17,
-    RFloat = 18,
-    RGFloat = 19,
-    RGBAFloat = 20,
-
-    // Special formats
-    YUY2 = 21,
-    RGB9e5Float = 22,
-
-    // BC formats
-    BC6H = 24,
-    BC7 = 25,
-    BC4 = 26,
-    BC5 = 27,
-
-    // Crunched formats
-    DXT1Crunched = 28,
-    DXT5Crunched = 29,
-
-    // Mobile formats
-    PVRTC_RGB2 = 30,
-    PVRTC_RGBA2 = 31,
-    PVRTC_RGB4 = 32,
-    PVRTC_RGBA4 = 33,
-    ETC_RGB4 = 34,
-
-    // ETC2/EAC formats
-    EAC_R = 41,
-    EAC_R_SIGNED = 42,
-    EAC_RG = 43,
-    EAC_RG_SIGNED = 44,
-    ETC2_RGB = 45,
-    ETC2_RGBA1 = 46,
-    ETC2_RGBA8 = 47,
-
-    // ASTC formats
-    ASTC_RGB_4x4 = 48,
-    ASTC_RGB_5x5 = 49,
-    ASTC_RGB_6x6 = 50,
-    ASTC_RGB_8x8 = 51,
-    ASTC_RGB_10x10 = 52,
-    ASTC_RGB_12x12 = 53,
-    ASTC_RGBA_4x4 = 54,
-    ASTC_RGBA_5x5 = 55,
-    ASTC_RGBA_6x6 = 56,
-    ASTC_RGBA_8x8 = 57,
-    ASTC_RGBA_10x10 = 58,
-    ASTC_RGBA_12x12 = 59,
-
-    // More Crunched formats (Unity 2017.3+)
-    ETC_RGB4Crunched = 64,
-    ETC2_RGBA8Crunched = 65,
-
-    // Unknown format
-    #[default]
-    Unknown = -1,
+#[cfg(feature = "texture-advanced")]
+pub(super) enum Layout {
+    Square(usize, usize), // side, encoded bytes
+    Pvrtc { block_width: usize, opaque: bool },
+    Crunch,
 }
 
-impl From<i32> for TextureFormat {
-    fn from(value: i32) -> Self {
-        match value {
-            1 => TextureFormat::Alpha8,
-            2 => TextureFormat::ARGB4444,
-            3 => TextureFormat::RGB24,
-            4 => TextureFormat::RGBA32,
-            5 => TextureFormat::ARGB32,
-            7 => TextureFormat::RGB565,
-            9 => TextureFormat::R16,
-            10 => TextureFormat::DXT1,
-            12 => TextureFormat::DXT5,
-            13 => TextureFormat::RGBA4444,
-            14 => TextureFormat::BGRA32,
-            15 => TextureFormat::RHalf,
-            16 => TextureFormat::RGHalf,
-            17 => TextureFormat::RGBAHalf,
-            18 => TextureFormat::RFloat,
-            19 => TextureFormat::RGFloat,
-            20 => TextureFormat::RGBAFloat,
-            21 => TextureFormat::YUY2,
-            22 => TextureFormat::RGB9e5Float,
-            24 => TextureFormat::BC6H,
-            25 => TextureFormat::BC7,
-            26 => TextureFormat::BC4,
-            27 => TextureFormat::BC5,
-            28 => TextureFormat::DXT1Crunched,
-            29 => TextureFormat::DXT5Crunched,
-            30 => TextureFormat::PVRTC_RGB2,
-            31 => TextureFormat::PVRTC_RGBA2,
-            32 => TextureFormat::PVRTC_RGB4,
-            33 => TextureFormat::PVRTC_RGBA4,
-            34 => TextureFormat::ETC_RGB4,
-            41 => TextureFormat::EAC_R,
-            42 => TextureFormat::EAC_R_SIGNED,
-            43 => TextureFormat::EAC_RG,
-            44 => TextureFormat::EAC_RG_SIGNED,
-            45 => TextureFormat::ETC2_RGB,
-            46 => TextureFormat::ETC2_RGBA1,
-            47 => TextureFormat::ETC2_RGBA8,
-            48 => TextureFormat::ASTC_RGB_4x4,
-            49 => TextureFormat::ASTC_RGB_5x5,
-            50 => TextureFormat::ASTC_RGB_6x6,
-            51 => TextureFormat::ASTC_RGB_8x8,
-            52 => TextureFormat::ASTC_RGB_10x10,
-            53 => TextureFormat::ASTC_RGB_12x12,
-            54 => TextureFormat::ASTC_RGBA_4x4,
-            55 => TextureFormat::ASTC_RGBA_5x5,
-            56 => TextureFormat::ASTC_RGBA_6x6,
-            57 => TextureFormat::ASTC_RGBA_8x8,
-            58 => TextureFormat::ASTC_RGBA_10x10,
-            59 => TextureFormat::ASTC_RGBA_12x12,
-            64 => TextureFormat::ETC_RGB4Crunched,
-            65 => TextureFormat::ETC2_RGBA8Crunched,
-            _ => TextureFormat::Unknown,
-        }
-    }
+pub(super) enum Codec {
+    Raw {
+        stride: usize,
+        read: fn(&[u8]) -> [u8; 4],
+        write: Option<Encode>,
+    },
+    #[cfg(feature = "texture-advanced")]
+    Blocks(BlockDecode, Layout),
+    Unsupported,
 }
 
-/// Texture format capabilities and metadata
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TextureFormatInfo {
-    pub name: String,
-    pub bits_per_pixel: u32,
-    pub block_size: (u32, u32), // (width, height) in pixels
-    pub compressed: bool,
-    pub has_alpha: bool,
-    pub supported: bool,
+// Each entry binds the wire ID to its reader and optional writer. Compressed
+// IDs remain recognizable in builds without the backend.
+macro_rules! formats {
+    ($version:ident; $($name:ident = $id:literal => $codec:expr),+ $(,)?) => {
+        #[allow(non_camel_case_types)]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+        #[repr(i32)]
+        pub enum TextureFormat { $($name = $id),+ }
+
+        impl From<i32> for TextureFormat {
+            fn from(id: i32) -> Self {
+                match id {
+                    $($id => Self::$name,)+
+                    _ => Self::Unknown,
+                }
+            }
+        }
+
+        impl TextureFormat {
+            pub const ALL: &'static [Self] = &[$(Self::$name),+];
+
+            pub(super) fn codec(self, $version: bool) -> Codec {
+                match self { $(Self::$name => $codec),+ }
+            }
+
+            pub fn can_decode(self) -> bool {
+                !matches!(self.codec(true), Codec::Unsupported)
+            }
+
+            pub fn can_encode(self) -> bool {
+                matches!(self.codec(true), Codec::Raw { write: Some(_), .. })
+            }
+        }
+    };
 }
-
-impl Default for TextureFormatInfo {
-    fn default() -> Self {
-        Self {
-            name: "Unknown".to_string(),
-            bits_per_pixel: 0,
-            block_size: (1, 1),
-            compressed: false,
-            has_alpha: false,
-            supported: false,
+macro_rules! block {
+    ($decoder:ident, $layout:expr) => {{
+        #[cfg(feature = "texture-advanced")]
+        {
+            Codec::Blocks(texture2ddecoder::$decoder, $layout)
         }
+        #[cfg(not(feature = "texture-advanced"))]
+        {
+            Codec::Unsupported
+        }
+    }};
+}
+fn raw(stride: usize, read: fn(&[u8]) -> [u8; 4], write: Option<Encode>) -> Codec {
+    Codec::Raw {
+        stride,
+        read,
+        write,
     }
 }
-
-impl TextureFormat {
-    /// Get format information
-    pub fn info(&self) -> TextureFormatInfo {
-        match self {
-            TextureFormat::Alpha8 => TextureFormatInfo {
-                name: "Alpha8".to_string(),
-                bits_per_pixel: 8,
-                block_size: (1, 1),
-                compressed: false,
-                has_alpha: true,
-                supported: true,
-            },
-            TextureFormat::RGB24 => TextureFormatInfo {
-                name: "RGB24".to_string(),
-                bits_per_pixel: 24,
-                block_size: (1, 1),
-                compressed: false,
-                has_alpha: false,
-                supported: true,
-            },
-            TextureFormat::RGBA32 => TextureFormatInfo {
-                name: "RGBA32".to_string(),
-                bits_per_pixel: 32,
-                block_size: (1, 1),
-                compressed: false,
-                has_alpha: true,
-                supported: true,
-            },
-            TextureFormat::ARGB32 => TextureFormatInfo {
-                name: "ARGB32".to_string(),
-                bits_per_pixel: 32,
-                block_size: (1, 1),
-                compressed: false,
-                has_alpha: true,
-                supported: true,
-            },
-            TextureFormat::BGRA32 => TextureFormatInfo {
-                name: "BGRA32".to_string(),
-                bits_per_pixel: 32,
-                block_size: (1, 1),
-                compressed: false,
-                has_alpha: true,
-                supported: true,
-            },
-            TextureFormat::RGBA4444 => TextureFormatInfo {
-                name: "RGBA4444".to_string(),
-                bits_per_pixel: 16,
-                block_size: (1, 1),
-                compressed: false,
-                has_alpha: true,
-                supported: true,
-            },
-            TextureFormat::ARGB4444 => TextureFormatInfo {
-                name: "ARGB4444".to_string(),
-                bits_per_pixel: 16,
-                block_size: (1, 1),
-                compressed: false,
-                has_alpha: true,
-                supported: true,
-            },
-            TextureFormat::RGB565 => TextureFormatInfo {
-                name: "RGB565".to_string(),
-                bits_per_pixel: 16,
-                block_size: (1, 1),
-                compressed: false,
-                has_alpha: false,
-                supported: true,
-            },
-            TextureFormat::DXT1 => TextureFormatInfo {
-                name: "DXT1".to_string(),
-                bits_per_pixel: 4,
-                block_size: (4, 4),
-                compressed: true,
-                has_alpha: false,
-                supported: true,
-            },
-            TextureFormat::DXT5 => TextureFormatInfo {
-                name: "DXT5".to_string(),
-                bits_per_pixel: 8,
-                block_size: (4, 4),
-                compressed: true,
-                has_alpha: true,
-                supported: true,
-            },
-            TextureFormat::ETC2_RGB => TextureFormatInfo {
-                name: "ETC2_RGB".to_string(),
-                bits_per_pixel: 4,
-                block_size: (4, 4),
-                compressed: true,
-                has_alpha: false,
-                supported: true,
-            },
-            TextureFormat::ETC2_RGBA8 => TextureFormatInfo {
-                name: "ETC2_RGBA8".to_string(),
-                bits_per_pixel: 8,
-                block_size: (4, 4),
-                compressed: true,
-                has_alpha: true,
-                supported: true,
-            },
-            TextureFormat::ASTC_RGBA_4x4 => TextureFormatInfo {
-                name: "ASTC_RGBA_4x4".to_string(),
-                bits_per_pixel: 8,
-                block_size: (4, 4),
-                compressed: true,
-                has_alpha: true,
-                supported: true,
-            },
-            _ => TextureFormatInfo::default(),
-        }
-    }
-
-    /// Check if format is supported for decoding
-    pub fn is_supported(&self) -> bool {
-        self.info().supported
-    }
-
-    /// Get expected data size for given dimensions
-    pub fn calculate_data_size(&self, width: u32, height: u32) -> u32 {
-        let info = self.info();
-        if info.compressed {
-            let blocks_x = width.div_ceil(info.block_size.0);
-            let blocks_y = height.div_ceil(info.block_size.1);
-            // For compressed formats, calculate bytes per block
-            let bytes_per_block = match self {
-                TextureFormat::DXT1 => 8,
-                TextureFormat::DXT5 => 16,
-                TextureFormat::BC7 => 16,
-                TextureFormat::ETC2_RGB => 8,
-                TextureFormat::ETC2_RGBA8 => 16,
-                TextureFormat::ASTC_RGBA_4x4 => 16,
-                _ => info.bits_per_pixel / 8,
-            };
-            blocks_x * blocks_y * bytes_per_block
-        } else {
-            width * height * (info.bits_per_pixel / 8)
-        }
-    }
-
-    /// Check if format uses Crunch compression
-    pub fn is_crunch_compressed(&self) -> bool {
-        matches!(
-            self,
-            TextureFormat::DXT1Crunched
-                | TextureFormat::DXT5Crunched
-                | TextureFormat::ETC_RGB4Crunched
-                | TextureFormat::ETC2_RGBA8Crunched
-        )
-    }
-
-    /// Check if format is a basic uncompressed format
-    pub fn is_basic_format(&self) -> bool {
-        matches!(
-            self,
-            TextureFormat::Alpha8
-                | TextureFormat::RGB24
-                | TextureFormat::RGBA32
-                | TextureFormat::ARGB32
-                | TextureFormat::BGRA32
-                | TextureFormat::RGBA4444
-                | TextureFormat::ARGB4444
-                | TextureFormat::RGB565
-                | TextureFormat::R16
-        )
-    }
-
-    /// Check if format is a compressed format
-    pub fn is_compressed_format(&self) -> bool {
-        matches!(
-            self,
-            TextureFormat::DXT1
-                | TextureFormat::DXT5
-                | TextureFormat::BC4
-                | TextureFormat::BC5
-                | TextureFormat::BC6H
-                | TextureFormat::BC7
-        )
-    }
-
-    /// Check if format is a mobile-specific format
-    pub fn is_mobile_format(&self) -> bool {
-        matches!(
-            self,
-            TextureFormat::PVRTC_RGB2
-                | TextureFormat::PVRTC_RGBA2
-                | TextureFormat::PVRTC_RGB4
-                | TextureFormat::PVRTC_RGBA4
-                | TextureFormat::ETC_RGB4
-                | TextureFormat::ETC2_RGB
-                | TextureFormat::ETC2_RGBA1
-                | TextureFormat::ETC2_RGBA8
-                | TextureFormat::EAC_R
-                | TextureFormat::EAC_R_SIGNED
-                | TextureFormat::EAC_RG
-                | TextureFormat::EAC_RG_SIGNED
-                | TextureFormat::ASTC_RGB_4x4
-                | TextureFormat::ASTC_RGB_5x5
-                | TextureFormat::ASTC_RGB_6x6
-                | TextureFormat::ASTC_RGB_8x8
-                | TextureFormat::ASTC_RGB_10x10
-                | TextureFormat::ASTC_RGB_12x12
-                | TextureFormat::ASTC_RGBA_4x4
-                | TextureFormat::ASTC_RGBA_5x5
-                | TextureFormat::ASTC_RGBA_6x6
-                | TextureFormat::ASTC_RGBA_8x8
-                | TextureFormat::ASTC_RGBA_10x10
-                | TextureFormat::ASTC_RGBA_12x12
-        )
+fn word(p: &[u8]) -> u16 {
+    u16::from_le_bytes([p[0], p[1]])
+}
+fn unit(n: f32) -> u8 {
+    (n.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+fn high(p: &[u8]) -> u8 {
+    ((word(p) as u32 + 128) / 257) as u8
+}
+fn h(p: &[u8]) -> u8 {
+    unit(crate::half(word(p)))
+}
+fn f(p: &[u8]) -> u8 {
+    unit(f32::from_le_bytes(p[..4].try_into().unwrap()))
+}
+fn shared(p: &[u8]) -> [u8; 4] {
+    let n = u32::from_le_bytes(p.try_into().unwrap());
+    let scale = 2f32.powi((n >> 27) as i32 - 24);
+    let channel = |shift: u32| unit(((n >> shift) & 511) as f32 * scale);
+    [channel(0), channel(9), channel(18), 255]
+}
+fn nibbles(p: &[u8]) -> [u8; 4] {
+    [p[1] >> 4, p[1] & 15, p[0] >> 4, p[0] & 15].map(|n| n * 17)
+}
+fn rgb565(p: &[u8]) -> [u8; 4] {
+    let v = word(p) as u32;
+    let expand = |n: u32, max: u32| ((n * 255 + max / 2) / max) as u8;
+    [
+        expand(v >> 11, 31),
+        expand((v >> 5) & 63, 63),
+        expand(v & 31, 31),
+        255,
+    ]
+}
+fn pack565([r, g, b, _]: [u8; 4], out: &mut Vec<u8>) {
+    let pack = |v: u8, max: u16| (u16::from(v) * max + 127) / 255;
+    out.extend((pack(r, 31) << 11 | pack(g, 63) << 5 | pack(b, 31)).to_le_bytes());
+}
+fn pack4444(p: [u8; 4], out: &mut Vec<u8>) {
+    let [r, g, b, a] = p.map(|n| ((n as u16 + 8) / 17) as u8);
+    out.extend([b << 4 | a, r << 4 | g]);
+}
+formats! { unity_crunch;
+    Unknown = -1 => Codec::Unsupported,
+    Alpha8 = 1 => raw(1,|p|[255,255,255,p[0]],Some(|p,o|o.push(p[3]))),
+    ARGB4444 = 2 => raw(2,|p|{let [a,r,g,b]=nibbles(p);[r,g,b,a]},None),
+    RGB24 = 3 => raw(3,|p|[p[0],p[1],p[2],255],Some(|p,o|o.extend(&p[..3]))),
+    RGBA32 = 4 => raw(4,|p|p.try_into().unwrap(),Some(|p,o|o.extend(p))),
+    ARGB32 = 5 => raw(4,|p|[p[1],p[2],p[3],p[0]],Some(|[r,g,b,a],o|o.extend([a,r,g,b]))),
+    RGB565 = 7 => raw(2,rgb565,Some(pack565)),
+    R16 = 9 => raw(2,|p|[high(p),0,0,255],Some(|p,o|o.extend([p[0];2]))),
+    DXT1 = 10 => block!(decode_bc1, Layout::Square(4, 8)),
+    DXT5 = 12 => block!(decode_bc3, Layout::Square(4, 16)),
+    RGBA4444 = 13 => raw(2,nibbles,Some(pack4444)),
+    BGRA32 = 14 => raw(4,|p|[p[2],p[1],p[0],p[3]],Some(|[r,g,b,a],o|o.extend([b,g,r,a]))),
+    RHalf = 15 => raw(2,|p|[h(p),0,0,255],None),
+    RGHalf = 16 => raw(4,|p|[h(p),h(&p[2..]),0,255],None),
+    RGBAHalf = 17 => raw(8,|p|std::array::from_fn(|i|h(&p[i*2..])),None),
+    RFloat = 18 => raw(4,|p|[f(p),0,0,255],None),
+    RGFloat = 19 => raw(8,|p|[f(p),f(&p[4..]),0,255],None),
+    RGBAFloat = 20 => raw(16,|p|std::array::from_fn(|i|f(&p[i*4..])),None),
+    YUY2 = 21 => Codec::Unsupported,
+    RGB9e5Float = 22 => raw(4,shared,None),
+    BC6H = 24 => block!(decode_bc6_unsigned, Layout::Square(4, 16)),
+    BC7 = 25 => block!(decode_bc7, Layout::Square(4, 16)),
+    BC4 = 26 => block!(decode_bc4, Layout::Square(4, 8)),
+    BC5 = 27 => block!(decode_bc5, Layout::Square(4, 16)),
+    DXT1Crunched = 28 => crunch(unity_crunch),
+    DXT5Crunched = 29 => crunch(unity_crunch),
+    PVRTC_RGB2 = 30 => block!(decode_pvrtc_2bpp, Layout::Pvrtc { block_width: 8, opaque: true }),
+    PVRTC_RGBA2 = 31 => block!(decode_pvrtc_2bpp, Layout::Pvrtc { block_width: 8, opaque: false }),
+    PVRTC_RGB4 = 32 => block!(decode_pvrtc_4bpp, Layout::Pvrtc { block_width: 4, opaque: true }),
+    PVRTC_RGBA4 = 33 => block!(decode_pvrtc_4bpp, Layout::Pvrtc { block_width: 4, opaque: false }),
+    ETC_RGB4 = 34 => block!(decode_etc1, Layout::Square(4, 8)),
+    EAC_R = 41 => block!(decode_eacr, Layout::Square(4, 8)),
+    EAC_R_SIGNED = 42 => block!(decode_eacr_signed, Layout::Square(4, 8)),
+    EAC_RG = 43 => block!(decode_eacrg, Layout::Square(4, 16)),
+    EAC_RG_SIGNED = 44 => block!(decode_eacrg_signed, Layout::Square(4, 16)),
+    ETC2_RGB = 45 => block!(decode_etc2_rgb, Layout::Square(4, 8)),
+    ETC2_RGBA1 = 46 => block!(decode_etc2_rgba1, Layout::Square(4, 8)),
+    ETC2_RGBA8 = 47 => block!(decode_etc2_rgba8, Layout::Square(4, 16)),
+    ASTC_RGB_4x4 = 48 => block!(decode_astc_4_4, Layout::Square(4, 16)),
+    ASTC_RGB_5x5 = 49 => block!(decode_astc_5_5, Layout::Square(5, 16)),
+    ASTC_RGB_6x6 = 50 => block!(decode_astc_6_6, Layout::Square(6, 16)),
+    ASTC_RGB_8x8 = 51 => block!(decode_astc_8_8, Layout::Square(8, 16)),
+    ASTC_RGB_10x10 = 52 => block!(decode_astc_10_10, Layout::Square(10, 16)),
+    ASTC_RGB_12x12 = 53 => block!(decode_astc_12_12, Layout::Square(12, 16)),
+    ASTC_RGBA_4x4 = 54 => block!(decode_astc_4_4, Layout::Square(4, 16)),
+    ASTC_RGBA_5x5 = 55 => block!(decode_astc_5_5, Layout::Square(5, 16)),
+    ASTC_RGBA_6x6 = 56 => block!(decode_astc_6_6, Layout::Square(6, 16)),
+    ASTC_RGBA_8x8 = 57 => block!(decode_astc_8_8, Layout::Square(8, 16)),
+    ASTC_RGBA_10x10 = 58 => block!(decode_astc_10_10, Layout::Square(10, 16)),
+    ASTC_RGBA_12x12 = 59 => block!(decode_astc_12_12, Layout::Square(12, 16)),
+    ASTC_HDR_4x4 = 66 => block!(decode_astc_4_4, Layout::Square(4, 16)),
+    ASTC_HDR_5x5 = 67 => block!(decode_astc_5_5, Layout::Square(5, 16)),
+    ASTC_HDR_6x6 = 68 => block!(decode_astc_6_6, Layout::Square(6, 16)),
+    ASTC_HDR_8x8 = 69 => block!(decode_astc_8_8, Layout::Square(8, 16)),
+    ASTC_HDR_10x10 = 70 => block!(decode_astc_10_10, Layout::Square(10, 16)),
+    ASTC_HDR_12x12 = 71 => block!(decode_astc_12_12, Layout::Square(12, 16)),
+    RG16 = 62 => raw(2,|p|[p[0],p[1],0,255],Some(|p,o|o.extend(&p[..2]))),
+    R8 = 63 => raw(1,|p|[p[0],0,0,255],Some(|p,o|o.push(p[0]))),
+    ETC_RGB4Crunched = 64 => block!(decode_unity_crunch, Layout::Crunch),
+    ETC2_RGBA8Crunched = 65 => block!(decode_unity_crunch, Layout::Crunch),
+    RG32 = 72 => raw(4,|p|[high(p),high(&p[2..]),0,255],None),
+    RGB48 = 73 => raw(6,|p|[high(p),high(&p[2..]),high(&p[4..]),255],None),
+    RGBA64 = 74 => raw(8,|p|std::array::from_fn(|i|high(&p[i*2..])),None),
+}
+fn crunch(unity: bool) -> Codec {
+    if unity {
+        block!(decode_unity_crunch, Layout::Crunch)
+    } else {
+        block!(decode_crunch, Layout::Crunch)
     }
 }

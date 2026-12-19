@@ -1,392 +1,209 @@
-//! Unity Mesh processing module
-//!
-//! This module provides comprehensive Mesh processing capabilities,
-//! organized following UnityPy and unity-rs best practices.
-//!
-//! # Architecture
-//!
-//! The module is organized into several sub-modules:
-//! - `types` - Core data structures (Mesh, VertexData, SubMesh, etc.)
-//! - `parser` - Mesh parsing from Unity objects
-//! - `processor` - High-level mesh processing and export
-//!
-//! # Examples
-//!
-//! ```rust,no_run
-//! use unity_asset_decode::mesh::{MeshProcessor, MeshConfig};
-//! use unity_asset_decode::unity_version::UnityVersion;
-//!
-//! // Create processor with custom configuration
-//! let version = UnityVersion::parse_version("2020.3.12f1")?;
-//! let config = MeshConfig {
-//!     extract_vertices: true,
-//!     extract_indices: true,
-//!     process_blend_shapes: true,
-//!     decompress_meshes: true,
-//!     max_vertex_count: Some(100000),
-//! };
-//! let processor = MeshProcessor::with_config(version, config);
-//!
-//! // Note: In real usage, you would create a UnityObject from parsed data
-//! // For demonstration, we'll just show the processor creation
-//! println!("Mesh processed successfully");
-//! # Ok::<(), unity_asset_decode::error::BinaryError>(())
-//! ```
+//! Unity vertex streams and submesh index ranges. Coordinates stay in Unity
+//! space until OBJ export, which mirrors X and reverses winding.
+mod vertex;
+use crate::{ResourceResolver, Result, StreamingInfo, UnityAssetError as Error, bytes, uint};
+use std::fmt::Write;
+use unity_asset_binary::UnityVersion;
+use unity_asset_core::{UnityClass, UnityValue as Value};
+pub use vertex::{Channel, VertexFormat};
 
-pub mod parser;
-pub mod processor;
-pub mod types;
-
-// Re-export main types for easy access
-pub use parser::MeshParser;
-pub use processor::{MeshProcessor, MeshStats};
-pub use types::{
-    AABB,
-    BlendShape,
-    BlendShapeChannel,
-    // Blend shape types
-    BlendShapeData,
-    BlendShapeVertex,
-    ChannelInfo,
-    // Compression types
-    CompressedMesh,
-    // Core mesh types
-    Mesh,
-    // Configuration and results
-    MeshConfig,
-    MeshInfo,
-    MeshResult,
-    PackedFloatVector,
-    PackedIntVector,
-    // Streaming and info
-    StreamingInfo,
-    SubMesh,
-    VertexData,
-};
-
-/// Main mesh processing facade
-///
-/// This struct provides a high-level interface for mesh processing,
-/// combining parsing and processing functionality.
-pub struct MeshManager {
-    processor: MeshProcessor,
-}
-
-impl MeshManager {
-    /// Create a new mesh manager
-    pub fn new(version: crate::unity_version::UnityVersion) -> Self {
-        Self {
-            processor: MeshProcessor::new(version),
-        }
-    }
-
-    /// Create a mesh manager with custom configuration
-    pub fn with_config(version: crate::unity_version::UnityVersion, config: MeshConfig) -> Self {
-        Self {
-            processor: MeshProcessor::with_config(version, config),
-        }
-    }
-
-    /// Process mesh from Unity object
-    pub fn process_mesh(
-        &self,
-        object: &crate::object::UnityObject,
-    ) -> crate::error::Result<MeshResult> {
-        self.processor.parse_mesh(object)
-    }
-
-    /// Export mesh to OBJ format
-    pub fn export_to_obj(&self, mesh: &Mesh) -> crate::error::Result<String> {
-        self.processor.export_to_obj(mesh)
-    }
-
-    /// Get mesh statistics
-    pub fn get_statistics(&self, meshes: &[&Mesh]) -> MeshStats {
-        self.processor.get_mesh_stats(meshes)
-    }
-
-    /// Validate mesh data
-    pub fn validate_mesh(&self, mesh: &Mesh) -> crate::error::Result<()> {
-        self.processor.validate_mesh(mesh)
-    }
-
-    /// Get supported features
-    pub fn get_supported_features(&self) -> Vec<&'static str> {
-        self.processor.get_supported_features()
-    }
-
-    /// Check if a feature is supported
-    pub fn is_feature_supported(&self, feature: &str) -> bool {
-        self.processor.is_feature_supported(feature)
-    }
-
-    /// Get the current configuration
-    pub fn config(&self) -> &MeshConfig {
-        self.processor.config()
-    }
-
-    /// Set the configuration
-    pub fn set_config(&mut self, config: MeshConfig) {
-        self.processor.set_config(config);
-    }
-
-    /// Get the Unity version
-    pub fn version(&self) -> &crate::unity_version::UnityVersion {
-        self.processor.version()
-    }
-
-    /// Set the Unity version
-    pub fn set_version(&mut self, version: crate::unity_version::UnityVersion) {
-        self.processor.set_version(version);
-    }
-
-    /// Extract vertex data
-    pub fn extract_vertices(&self, mesh: &Mesh) -> crate::error::Result<Vec<[f32; 3]>> {
-        self.processor.extract_vertex_positions(mesh)
-    }
-
-    /// Extract normals
-    pub fn extract_normals(&self, mesh: &Mesh) -> crate::error::Result<Vec<[f32; 3]>> {
-        self.processor.extract_vertex_normals(mesh)
-    }
-
-    /// Extract UV coordinates
-    pub fn extract_uvs(&self, mesh: &Mesh) -> crate::error::Result<Vec<[f32; 2]>> {
-        self.processor.extract_uv_coordinates(mesh)
-    }
-
-    /// Extract triangle indices
-    pub fn extract_indices(&self, mesh: &Mesh) -> crate::error::Result<Vec<u32>> {
-        self.processor.extract_triangle_indices(mesh)
-    }
-}
-
-impl Default for MeshManager {
-    fn default() -> Self {
-        Self::new(crate::unity_version::UnityVersion::default())
-    }
-}
-
-/// Convenience functions for common operations
-/// Create a mesh manager with default settings
-pub fn create_manager(version: crate::unity_version::UnityVersion) -> MeshManager {
-    MeshManager::new(version)
-}
-
-/// Create a mesh manager optimized for performance
-pub fn create_performance_manager(version: crate::unity_version::UnityVersion) -> MeshManager {
-    let config = MeshConfig {
-        extract_vertices: false,
-        extract_indices: false,
-        process_blend_shapes: false,
-        decompress_meshes: false,
-        max_vertex_count: Some(10000),
-    };
-    MeshManager::with_config(version, config)
-}
-
-/// Create a mesh manager with full features
-pub fn create_full_manager(version: crate::unity_version::UnityVersion) -> MeshManager {
-    let config = MeshConfig {
-        extract_vertices: true,
-        extract_indices: true,
-        process_blend_shapes: true,
-        decompress_meshes: true,
-        max_vertex_count: None,
-    };
-    MeshManager::with_config(version, config)
-}
-
-/// Parse mesh from Unity object (convenience function)
-pub fn parse_mesh(
-    object: &crate::object::UnityObject,
-    version: &crate::unity_version::UnityVersion,
-) -> crate::error::Result<Mesh> {
-    let parser = MeshParser::new(version.clone());
-    let result = parser.parse_from_unity_object(object)?;
-    Ok(result.mesh)
-}
-
-/// Export mesh to OBJ format (convenience function)
-pub fn export_mesh_to_obj(
-    mesh: &Mesh,
-    version: &crate::unity_version::UnityVersion,
-) -> crate::error::Result<String> {
-    let processor = MeshProcessor::new(version.clone());
-    processor.export_to_obj(mesh)
-}
-
-/// Validate mesh data (convenience function)
-pub fn validate_mesh(mesh: &Mesh) -> crate::error::Result<()> {
-    let processor = MeshProcessor::default();
-    processor.validate_mesh(mesh)
-}
-
-/// Get mesh vertex count
-pub fn get_vertex_count(mesh: &Mesh) -> u32 {
-    mesh.vertex_count()
-}
-
-/// Get mesh triangle count
-pub fn get_triangle_count(mesh: &Mesh) -> u32 {
-    mesh.triangle_count()
-}
-
-/// Check if mesh has blend shapes
-pub fn has_blend_shapes(mesh: &Mesh) -> bool {
-    mesh.has_blend_shapes()
-}
-
-/// Check if mesh is compressed
-pub fn is_compressed_mesh(mesh: &Mesh) -> bool {
-    mesh.is_compressed()
-}
-
-/// Check if mesh has streaming data
-pub fn has_streaming_data(mesh: &Mesh) -> bool {
-    mesh.has_streaming_data()
-}
-
-/// Get mesh bounds
-pub fn get_mesh_bounds(mesh: &Mesh) -> &AABB {
-    mesh.bounds()
-}
-
-/// Check if Unity version supports mesh feature
-pub fn is_mesh_feature_supported(
-    version: &crate::unity_version::UnityVersion,
-    feature: &str,
-) -> bool {
-    match feature {
-        "basic_mesh" | "sub_meshes" | "vertex_data" => true,
-        "blend_shapes" | "compressed_mesh" => version.major >= 5,
-        "mesh_optimization" | "streaming_info" => version.major >= 2017,
-        "mesh_usage_flags" => version.major >= 2018,
-        "mesh_topology" | "vertex_attributes" => version.major >= 2019,
-        _ => false,
-    }
-}
-
-/// Get recommended mesh configuration for Unity version
-pub fn get_recommended_config(version: &crate::unity_version::UnityVersion) -> MeshConfig {
-    if version.major >= 2019 {
-        // Modern Unity - full features
-        MeshConfig {
-            extract_vertices: true,
-            extract_indices: true,
-            process_blend_shapes: true,
-            decompress_meshes: true,
-            max_vertex_count: None,
-        }
-    } else if version.major >= 2017 {
-        // Unity 2017+ - streaming support
-        MeshConfig {
-            extract_vertices: true,
-            extract_indices: true,
-            process_blend_shapes: true,
-            decompress_meshes: true,
-            max_vertex_count: Some(100000),
-        }
-    } else if version.major >= 5 {
-        // Unity 5+ - basic features
-        MeshConfig {
-            extract_vertices: true,
-            extract_indices: true,
-            process_blend_shapes: false,
-            decompress_meshes: false,
-            max_vertex_count: Some(50000),
-        }
-    } else {
-        // Legacy Unity - minimal features
-        MeshConfig {
-            extract_vertices: false,
-            extract_indices: false,
-            process_blend_shapes: false,
-            decompress_meshes: false,
-            max_vertex_count: Some(10000),
-        }
-    }
-}
-
-/// Mesh processing options
 #[derive(Debug, Clone)]
-pub struct ProcessingOptions {
-    pub parallel_processing: bool,
-    pub cache_results: bool,
-    pub validate_meshes: bool,
-    pub generate_lods: bool,
+pub struct Aabb {
+    pub center: [f32; 3],
+    pub extent: [f32; 3],
 }
-
-impl Default for ProcessingOptions {
-    fn default() -> Self {
-        Self {
-            parallel_processing: false,
-            cache_results: true,
-            validate_meshes: true,
-            generate_lods: false,
+impl Aabb {
+    fn parse(v: &Value) -> Result<Self> {
+        let vec3 = |k: &str| {
+            let coord = |axis| {
+                v.get(k)
+                    .and_then(|v| v.get(axis))
+                    .and_then(Value::as_f64)
+                    .map(|n| n as f32)
+                    .ok_or_else(|| Error::invalid_data("invalid localAABB"))
+            };
+            Ok::<_, Error>([coord("x")?, coord("y")?, coord("z")?])
+        };
+        Ok(Self {
+            center: vec3("m_Center")?,
+            extent: vec3("m_Extent")?,
+        })
+    }
+}
+#[derive(Debug, Clone)]
+pub struct SubMesh {
+    pub first_byte: u32,
+    pub index_count: u32,
+    pub topology: u32,
+    pub base_vertex: u32,
+    pub first_vertex: u32,
+    pub vertex_count: u32,
+    pub local_aabb: Option<Aabb>,
+    pub triangles: Vec<[u32; 3]>,
+}
+impl SubMesh {
+    fn parse(v: &Value, buffer: &[u8], width: usize, vertices: usize) -> Result<Self> {
+        let field = |k| v.get(k).map_or(Ok(0), |x| uint(Some(x), k));
+        let mut sub = Self {
+            first_byte: field("firstByte")?,
+            index_count: uint(v.get("indexCount"), "indexCount")?,
+            topology: field("topology")?,
+            base_vertex: field("baseVertex")?,
+            first_vertex: field("firstVertex")?,
+            vertex_count: field("vertexCount")?,
+            local_aabb: v.get("localAABB").map(Aabb::parse).transpose()?,
+            triangles: Vec::new(),
+        };
+        if sub.index_count == 0 {
+            return Ok(sub);
         }
+        if sub.topology != 0 {
+            return Err(Error::unsupported(format!(
+                "mesh topology {}",
+                sub.topology
+            )));
+        }
+        if sub.index_count % 3 != 0 || sub.first_byte as usize % width != 0 {
+            return Err(Error::invalid_data("misaligned triangle list"));
+        }
+        let data = buffer
+            .get(sub.first_byte as usize..)
+            .filter(|b| b.len() / width >= sub.index_count as usize)
+            .ok_or_else(|| Error::invalid_data("truncated index buffer"))?;
+        let index = |b: &[u8]| {
+            let raw = if width == 2 {
+                u16::from_le_bytes(b[..2].try_into().unwrap()) as u32
+            } else {
+                u32::from_le_bytes(b[..4].try_into().unwrap())
+            };
+            raw.checked_add(sub.base_vertex)
+                .filter(|&i| (i as usize) < vertices)
+                .ok_or_else(|| Error::invalid_data("mesh index outside vertex range"))
+        };
+        for tri in data
+            .chunks_exact(width * 3)
+            .take(sub.index_count as usize / 3)
+        {
+            sub.triangles.push([
+                index(tri)?,
+                index(&tri[width..])?,
+                index(&tri[width * 2..])?,
+            ]);
+        }
+        Ok(sub)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_manager_creation() {
-        let version = crate::unity_version::UnityVersion::default();
-        let manager = create_manager(version);
-        assert!(manager.get_supported_features().contains(&"basic_mesh"));
+#[derive(Debug, Clone, Default)]
+pub struct Mesh {
+    pub name: String,
+    pub vertices: Vec<[f32; 3]>,
+    pub normals: Vec<[f32; 3]>,
+    pub tangents: Vec<[f32; 4]>,
+    pub colors: Vec<[f32; 4]>,
+    /// Preserve up to four components in each Unity UV set.
+    pub uv: [Vec<[f32; 4]>; 8],
+    pub sub_meshes: Vec<SubMesh>,
+    pub channels: Vec<Channel>,
+    pub index_format: u32,
+    pub stream_data: StreamingInfo,
+}
+impl Mesh {
+    pub fn from_class(
+        c: &UnityClass,
+        unity_version: &str,
+        resolver: Option<&dyn ResourceResolver>,
+    ) -> Result<Self> {
+        let year = UnityVersion::parse(unity_version)?.major;
+        let stream_data = StreamingInfo::parse(c.get("m_StreamData"))?;
+        let raw = bytes(c.get_path("m_VertexData.m_DataSize"))?;
+        let data = stream_data.data(&raw, resolver)?;
+        let compressed = |key| c.get_path(key).and_then(Value::as_u64).unwrap_or_default() > 0;
+        if (data.is_empty() && compressed("m_CompressedMesh.m_Vertices.m_NumItems"))
+            || compressed("m_CompressedMesh.m_Triangles.m_NumItems")
+                && c.get("m_IndexBuffer")
+                    .and_then(Value::as_raw_bytes)
+                    .is_none_or(<[u8]>::is_empty)
+        {
+            return Err(Error::unsupported(
+                "CompressedMesh unpacking not implemented",
+            ));
+        }
+        let count = uint(c.get_path("m_VertexData.m_VertexCount"), "m_VertexCount")? as usize;
+        let channels = c
+            .get_path("m_VertexData.m_Channels")
+            .and_then(Value::as_array)
+            .unwrap_or_default();
+        let index_format = c
+            .get("m_IndexFormat")
+            .map_or(Ok(0), |v| uint(Some(v), "m_IndexFormat"))?;
+        let width = match index_format {
+            0 => 2,
+            1 => 4,
+            _ => return Err(Error::unsupported("mesh index format")),
+        };
+        let mut mesh = Self {
+            name: c.name().unwrap_or_default().into(),
+            index_format,
+            stream_data: stream_data.clone(),
+            ..Default::default()
+        };
+        mesh.unpack(channels, &data, year, count)?;
+        let indices = bytes(c.get("m_IndexBuffer"))?;
+        let subs = c
+            .get("m_SubMeshes")
+            .and_then(Value::as_array)
+            .unwrap_or_default();
+        if !indices.is_empty() && subs.is_empty() {
+            return Err(Error::invalid_data("missing mesh index ranges"));
+        }
+        for v in subs {
+            mesh.sub_meshes
+                .push(SubMesh::parse(v, &indices, width, count)?)
+        }
+        Ok(mesh)
     }
-
-    #[test]
-    fn test_performance_manager() {
-        let version = crate::unity_version::UnityVersion::default();
-        let manager = create_performance_manager(version);
-        assert!(!manager.config().extract_vertices);
-        assert!(!manager.config().process_blend_shapes);
+    pub fn triangles(&self) -> impl Iterator<Item = &[u32; 3]> {
+        self.sub_meshes.iter().flat_map(|s| &s.triangles)
     }
-
-    #[test]
-    fn test_full_manager() {
-        let version = crate::unity_version::UnityVersion::default();
-        let manager = create_full_manager(version);
-        assert!(manager.config().extract_vertices);
-        assert!(manager.config().process_blend_shapes);
-    }
-
-    #[test]
-    fn test_feature_support() {
-        let version_2020 =
-            crate::unity_version::UnityVersion::parse_version("2020.3.12f1").unwrap();
-        assert!(is_mesh_feature_supported(&version_2020, "basic_mesh"));
-        assert!(is_mesh_feature_supported(&version_2020, "blend_shapes"));
-        assert!(is_mesh_feature_supported(
-            &version_2020,
-            "vertex_attributes"
-        ));
-
-        let version_2017 =
-            crate::unity_version::UnityVersion::parse_version("2017.4.40f1").unwrap();
-        assert!(is_mesh_feature_supported(&version_2017, "streaming_info"));
-        assert!(!is_mesh_feature_supported(
-            &version_2017,
-            "vertex_attributes"
-        ));
-    }
-
-    #[test]
-    fn test_recommended_config() {
-        let version_2020 =
-            crate::unity_version::UnityVersion::parse_version("2020.3.12f1").unwrap();
-        let config = get_recommended_config(&version_2020);
-        assert!(config.extract_vertices);
-        assert!(config.process_blend_shapes);
-        assert!(config.decompress_meshes);
-
-        let version_5 = crate::unity_version::UnityVersion::parse_version("5.6.7f1").unwrap();
-        let config = get_recommended_config(&version_5);
-        assert!(config.extract_vertices);
-        assert!(!config.process_blend_shapes);
+    pub fn to_obj(&self) -> Result<String> {
+        let uv = !self.uv[0].is_empty();
+        let normals = !self.normals.is_empty();
+        if (uv && self.uv[0].len() != self.vertices.len())
+            || (normals && self.normals.len() != self.vertices.len())
+        {
+            return Err(Error::invalid_data("inconsistent OBJ attribute counts"));
+        }
+        let name = self.name.replace(char::is_whitespace, "_");
+        let mut out = format!("g {name}\n");
+        for [x, y, z] in &self.vertices {
+            writeln!(out, "v {} {y} {z}", -x).unwrap()
+        }
+        for [u, v, ..] in &self.uv[0] {
+            writeln!(out, "vt {u} {v}").unwrap()
+        }
+        for [x, y, z] in &self.normals {
+            writeln!(out, "vn {} {y} {z}", -x).unwrap()
+        }
+        for (i, sub) in self.sub_meshes.iter().enumerate() {
+            writeln!(out, "g {name}_{i}").unwrap();
+            for tri in &sub.triangles {
+                out.push('f');
+                for &idx in tri.iter().rev() {
+                    if idx as usize >= self.vertices.len() {
+                        return Err(Error::invalid_data("OBJ vertex index out of range"));
+                    }
+                    let n = u64::from(idx) + 1;
+                    match (uv, normals) {
+                        (true, true) => write!(out, " {n}/{n}/{n}"),
+                        (true, false) => write!(out, " {n}/{n}"),
+                        (false, true) => write!(out, " {n}//{n}"),
+                        _ => write!(out, " {n}"),
+                    }
+                    .unwrap();
+                }
+                out.push('\n');
+            }
+        }
+        Ok(out)
     }
 }
