@@ -150,6 +150,41 @@ fn script_specific_beats_partial() -> Result<()> {
 }
 
 #[test]
+fn script_resolution_prefers_complete_and_refuses_ambiguous_entries() -> Result<()> {
+    let mut script_key = key(SchemaMode::Release);
+    script_key.class_id = 114.into();
+    let ambiguous = JsonTypeTreeRegistry::from_reader(
+        br#"{"schema":2,"entries":[
+        {"class_id":114,"type_tree":{"nodes":[{"type_name":"First","name":"Base"}]}},
+        {"class_id":114,"type_tree":{"nodes":[{"type_name":"Second","name":"Base"}]}}
+    ]}"#
+        .as_slice(),
+    )?;
+    assert!(ambiguous.resolve(&script_key)?.is_none());
+    assert!(
+        ambiguous
+            .resolve_script(&script_key, "Game", "Demo", "Player")?
+            .is_none()
+    );
+    let partial = JsonTypeTreeRegistry::from_reader(
+        br#"{"schema":2,"entries":[
+        {"class_id":114,"type_tree":{"nodes":[{"type_name":"Header","name":"Base"}]}}
+    ]}"#
+        .as_slice(),
+    )?;
+    let complete = JsonTypeTreeRegistry::from_reader(br#"{"schema":2,"entries":[
+        {"class_id":114,"assembly":"Game.dll","full_name":"Demo.Player","type_tree":{"nodes":[{"type_name":"Player","name":"Base"}]}}
+    ]}"#.as_slice())?;
+    let registry = CompositeTypeTreeRegistry(vec![Arc::new(partial), Arc::new(complete)]);
+    let resolved = registry
+        .resolve_script(&script_key, "Game", "Demo", "Player")?
+        .unwrap();
+    assert_eq!(resolved.coverage, SchemaCoverage::Complete);
+    assert_eq!(resolved.tree.nodes()[0].type_name, "Player");
+    Ok(())
+}
+
+#[test]
 fn nested_json_registry() -> Result<()> {
     let registry=JsonTypeTreeRegistry::from_reader(br#"{"schema":1,"entries":[{"class_id":28,"type_tree":{"nodes":[{"type_name":"Texture2D","name":"Base","children":[{"type_name":"int","name":"m_Width"}]}]}}]}"#.as_slice())?;
     let t = registry.resolve(&key(SchemaMode::Release))?.unwrap().tree;

@@ -84,7 +84,7 @@ impl<'a> ObjectHandle<'a> {
             }),
         };
         if let Some(resolver) = options.resolver {
-            let resolved = resolver.resolve(&key)?;
+            let resolved = resolver.resolve_with_options(&key, None, options.use_builtin_tpk)?;
             if key.class_id.0 == 114
                 && resolved
                     .as_ref()
@@ -93,23 +93,26 @@ impl<'a> ObjectHandle<'a> {
                 && let Some(&(0, path)) = f.script_types.get(index)
                 && let Some(script) = f.object(path).filter(|h| h.info().class_id.0 == 115)
                 && let Ok(decoded) = script.read_with_options(options)
-                && let Some(s) = resolver.resolve_script(
+                && let Some(s) = resolver.resolve_with_options(
                     &key,
-                    decoded
-                        .class
-                        .get("m_AssemblyName")
-                        .and_then(UnityValue::as_str)
-                        .unwrap_or_default(),
-                    decoded
-                        .class
-                        .get("m_Namespace")
-                        .and_then(UnityValue::as_str)
-                        .unwrap_or_default(),
-                    decoded
-                        .class
-                        .get("m_ClassName")
-                        .and_then(UnityValue::as_str)
-                        .unwrap_or_default(),
+                    Some((
+                        decoded
+                            .class
+                            .get("m_AssemblyName")
+                            .and_then(UnityValue::as_str)
+                            .unwrap_or_default(),
+                        decoded
+                            .class
+                            .get("m_Namespace")
+                            .and_then(UnityValue::as_str)
+                            .unwrap_or_default(),
+                        decoded
+                            .class
+                            .get("m_ClassName")
+                            .and_then(UnityValue::as_str)
+                            .unwrap_or_default(),
+                    )),
+                    options.use_builtin_tpk,
                 )?
             {
                 return Ok(s);

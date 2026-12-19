@@ -8,9 +8,15 @@ pub(super) struct Native<'a> {
     width: usize,
     version: u32,
     pointers: &'a [u8],
+    parameters: &'a [u8],
 }
 impl<'a> Native<'a> {
-    pub(super) fn read(data: &'a [u8], types: usize, version: u32) -> Result<Option<Self>> {
+    pub(super) fn read(
+        data: &'a [u8],
+        types: usize,
+        version: u32,
+        parameters: &'a [u8],
+    ) -> Result<Option<Self>> {
         let file =
             object::File::parse(data).map_err(|e| Error::format(format!("GameAssembly: {e}")))?;
         if !file.is_little_endian() {
@@ -37,6 +43,7 @@ impl<'a> Native<'a> {
             width,
             version,
             pointers: &[],
+            parameters,
         };
         // Il2CppMetadataRegistration contains adjacent count/pointer pairs for
         // types, method specs, field offsets and type definition sizes.
@@ -90,9 +97,21 @@ impl<'a> Native<'a> {
         data.get(usize::try_from(address - start).ok()?..)
     }
     pub(super) fn resolve(&self, index: u32, names: &[Name]) -> Option<(Sig, u16)> {
-        self.signature(self.ptr(self.pointers, index as usize)?, names, 0)
+        self.signature(
+            self.ptr(self.pointers, index as usize)?,
+            names,
+            0,
+            &mut 4096,
+        )
     }
-    fn signature(&self, address: u64, names: &[Name], depth: usize) -> Option<(Sig, u16)> {
+    fn signature(
+        &self,
+        address: u64,
+        names: &[Name],
+        depth: usize,
+        remaining: &mut usize,
+    ) -> Option<(Sig, u16)> {
+        *remaining = remaining.checked_sub(1)?;
         if depth >= 16 {
             return None;
         }
@@ -102,11 +121,18 @@ impl<'a> Native<'a> {
         let tag = (bits >> 16) as u8;
         let sig = match tag {
             0x11 | 0x12 => Sig::Named(names.get(data as u32 as usize)?.clone()),
-            0x1d => Sig::Array(Box::new(self.signature(data, names, depth + 1)?.0)),
+            0x13 => {
+                let offset = (data as u32 as usize).checked_mul(16)?;
+                let parameter = self.parameters.get(offset..)?.get(..16)?;
+                Sig::Var(super::count(parameter, 12) as u32)
+            }
+            0x1d => Sig::Array(self.signature(data, names, depth + 1, remaining)?.0.into()),
             0x15 => {
                 let class = self.at(data)?;
                 let name = if self.version >= 27 {
-                    let Sig::Named(name) = self.signature(self.ptr(class, 0)?, names, depth + 1)?.0
+                    let Sig::Named(name) = self
+                        .signature(self.ptr(class, 0)?, names, depth + 1, remaining)?
+                        .0
                     else {
                         return None;
                     };
@@ -114,20 +140,20 @@ impl<'a> Native<'a> {
                 } else {
                     names.get(word(class, 0).ok()? as usize)?.clone()
                 };
-                if name.full == "System.Collections.Generic.List`1" {
-                    let inst = self.at(self.ptr(class, 1)?)?;
-                    if word(inst, 0).ok()? != 1 {
-                        return None;
-                    }
-                    let args = self.at(self.ptr(inst, 1)?)?;
-                    Sig::Array(Box::new(
-                        self.signature(self.ptr(args, 0)?, names, depth + 1)?.0,
-                    ))
-                } else {
-                    Sig::Skip
+                let inst = self.at(self.ptr(class, 1)?)?;
+                let count = word(inst, 0).ok()? as usize;
+                if count > *remaining {
+                    return None;
                 }
+                let pointers = self.at(self.ptr(inst, 1)?)?;
+                let mut args = Vec::with_capacity(count);
+                for index in 0..count {
+                    let address = self.ptr(pointers, index)?;
+                    args.push(self.signature(address, names, depth + 1, remaining)?.0);
+                }
+                Sig::generic(name, args)
             }
-            0x0f | 0x10 | 0x13 | 0x14 | 0x16 | 0x18 | 0x19 | 0x1b | 0x1c | 0x1e => Sig::Skip,
+            0x0f | 0x10 | 0x14 | 0x16 | 0x18 | 0x19 | 0x1b | 0x1c | 0x1e => Sig::Skip,
             _ => Sig::primitive(tag)?,
         };
         Some((sig, bits as u16))

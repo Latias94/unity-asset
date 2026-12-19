@@ -4,7 +4,7 @@ use clrmeta::{
     CodedIndex, CodedIndexKind, Metadata, MetadataRoot, TableId, TablesHeader, reader::Reader,
 };
 use object::read::pe::{ImageNtHeaders, PeFile, PeFile32, PeFile64};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 fn bad(e: impl std::fmt::Display) -> Error {
     Error::format(format!("CLR metadata: {e}"))
@@ -171,23 +171,44 @@ impl Names<'_> {
         };
         match tag {
             0x11 | 0x12 => Ok(Sig::Named(token(r)?)),
-            0x1d => Ok(Sig::Array(Box::new(self.signature(r, depth + 1)?))),
+            0x13 => Ok(Sig::Var(r.read_compressed_uint().map_err(bad)?)),
+            0x1d => Ok(Sig::Array(self.signature(r, depth + 1)?.into())),
             0x15 => {
                 if !matches!(r.read_u8().map_err(bad)?, 0x11 | 0x12) {
                     return Err(bad("invalid generic type"));
                 }
                 let name = token(r)?;
                 let count = r.read_compressed_uint().map_err(bad)?;
-                if name.full == "System.Collections.Generic.List`1" && count == 1 {
-                    return Ok(Sig::Array(Box::new(self.signature(r, depth + 1)?)));
-                }
-                Ok(Sig::Skip)
+                check_limit("CLR generic arguments", count as usize, r.remaining())?;
+                let args = (0..count)
+                    .map(|_| self.signature(r, depth + 1))
+                    .collect::<Result<_>>()?;
+                Ok(Sig::generic(name, args))
             }
             0x1f | 0x20 => {
                 r.read_compressed_uint().map_err(bad)?;
                 self.signature(r, depth + 1)
             }
-            0x0f | 0x10 | 0x13 | 0x14 | 0x16 | 0x18 | 0x19 | 0x1b | 0x1c | 0x1e => Ok(Sig::Skip),
+            0x1e => {
+                r.read_compressed_uint().map_err(bad)?;
+                Ok(Sig::Skip)
+            }
+            0x0f | 0x10 => {
+                self.signature(r, depth + 1)?;
+                Ok(Sig::Skip)
+            }
+            0x14 => {
+                self.signature(r, depth + 1)?;
+                r.read_compressed_uint().map_err(bad)?;
+                for _ in 0..2 {
+                    let count = r.read_compressed_uint().map_err(bad)?;
+                    for _ in 0..count {
+                        r.read_compressed_uint().map_err(bad)?;
+                    }
+                }
+                Ok(Sig::Skip)
+            }
+            0x01 | 0x16 | 0x18 | 0x19 | 0x1b | 0x1c => Ok(Sig::Skip),
             _ => Err(bad(format!("invalid element type {tag:#x}"))),
         }
     }
@@ -219,12 +240,12 @@ pub(super) fn definitions(data: &[u8]) -> Result<Types> {
                 .add(&name.full);
         }
     }
-    let generic: HashSet<_> = md
-        .generic_params
-        .iter()
-        .filter(|p| p.owner.table == Some(TableId::TypeDef))
-        .map(|p| p.owner.row)
-        .collect();
+    let mut arities = HashMap::new();
+    for param in &md.generic_params {
+        if param.owner.table == Some(TableId::TypeDef) {
+            *arities.entry(param.owner.row).or_default() += 1;
+        }
+    }
     let mut types = Types::new();
     for (i, t) in md.type_defs.iter().enumerate() {
         let row = i as u32 + 1;
@@ -263,10 +284,17 @@ pub(super) fn definitions(data: &[u8]) -> Result<Types> {
                 attrs: attrs.remove(&(TableId::Field, index)).unwrap_or_default(),
             });
         }
-        let base = if t.extends.is_null() || t.extends.table == Some(TableId::TypeSpec) {
+        let base = if t.extends.is_null() {
             None
+        } else if t.extends.table == Some(TableId::TypeSpec) {
+            let spec = md
+                .type_specs
+                .get(t.extends.row.wrapping_sub(1) as usize)
+                .ok_or_else(|| bad("invalid base TypeSpec"))?;
+            let mut reader = Reader::new(md.blobs.get(spec.signature).map_err(bad)?);
+            Some(names.signature(&mut reader, 0)?)
         } else {
-            Some(names.get(t.extends, 0)?)
+            Some(Sig::Named(names.get(t.extends, 0)?))
         };
         let serializable = t.flags & 0x2000 != 0
             || attrs
@@ -278,7 +306,7 @@ pub(super) fn definitions(data: &[u8]) -> Result<Types> {
                 base,
                 fields,
                 serializable,
-                generic: generic.contains(&row),
+                arity: arities.get(&row).copied().unwrap_or_default(),
                 approximate: false,
             },
         );

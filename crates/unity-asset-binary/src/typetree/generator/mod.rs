@@ -23,11 +23,7 @@ struct Name {
 }
 impl Name {
     fn new(assembly: &str, full: &str) -> Self {
-        let assembly = assembly.split(',').next().unwrap_or_default().trim();
-        let assembly = assembly
-            .rsplit_once('.')
-            .filter(|(_, ext)| ext.eq_ignore_ascii_case("dll"))
-            .map_or(assembly, |(stem, _)| stem);
+        let assembly = super::registry::assembly_name(assembly);
         Self {
             assembly: assembly.into(),
             full: full.replace('/', "+"),
@@ -48,11 +44,30 @@ impl Name {
 #[derive(Clone, Debug)]
 enum Sig {
     Named(Name),
-    Array(Box<Sig>),
+    Generic(Name, Arc<[Sig]>),
+    Var(u32),
+    Array(Arc<Sig>),
     Skip,
-    Unknown(u32),
+    Unknown,
 }
 impl Sig {
+    fn generic(name: Name, mut args: Vec<Sig>) -> Self {
+        if name.full == "System.Collections.Generic.List`1" && args.len() == 1 {
+            return Self::Array(Arc::new(args.remove(0)));
+        }
+        Self::Generic(name, args.into())
+    }
+    fn substitute(&self, args: &[Sig]) -> Self {
+        match self {
+            Self::Var(index) => args.get(*index as usize).cloned().unwrap_or(Self::Unknown),
+            Self::Array(item) => Self::Array(Arc::new(item.substitute(args))),
+            Self::Generic(name, params) => Self::Generic(
+                name.clone(),
+                params.iter().map(|param| param.substitute(args)).collect(),
+            ),
+            _ => self.clone(),
+        }
+    }
     fn primitive(tag: u8) -> Option<Self> {
         let name = [
             "Boolean", "Char", "SByte", "Byte", "Int16", "UInt16", "Int32", "UInt32", "Int64",
@@ -97,16 +112,17 @@ impl Field {
 }
 #[derive(Default)]
 struct Definition {
-    base: Option<Name>,
+    base: Option<Sig>,
     fields: Vec<Field>,
     serializable: bool,
-    generic: bool,
+    arity: usize,
     approximate: bool,
 }
 type Types = BTreeMap<Name, Definition>;
 
 /// A collection of assembly-qualified type definitions. Loading replaces whole assemblies.
 pub struct AssemblyTypeTreeGenerator {
+    use_builtin_tpk: bool,
     version: String,
     types: Types,
     bindings: HashMap<ScriptId, Name>,
@@ -114,10 +130,18 @@ pub struct AssemblyTypeTreeGenerator {
 impl AssemblyTypeTreeGenerator {
     pub fn new(unity_version: impl Into<String>) -> Self {
         Self {
+            use_builtin_tpk: cfg!(feature = "builtin-tpk"),
             version: unity_version.into(),
             types: Types::new(),
             bindings: HashMap::new(),
         }
+    }
+    pub fn with_builtin_tpk(mut self, enabled: bool) -> Self {
+        self.set_use_builtin_tpk(enabled);
+        self
+    }
+    pub fn set_use_builtin_tpk(&mut self, enabled: bool) {
+        self.use_builtin_tpk = enabled;
     }
     fn install(&mut self, types: Types) {
         let names: std::collections::HashSet<_> = types.keys().map(|k| &k.assembly).collect();
@@ -218,100 +242,96 @@ impl AssemblyTypeTreeGenerator {
             &Name::new(assembly, full_name),
             &self.version,
             SchemaMode::Release,
-        )
-        .map(|(t, _)| t)
+            true,
+        )?
+        .map(|(tree, _)| tree)
+        .ok_or_else(|| Error::not_found(format!("concrete script {full_name} in {assembly}")))
     }
     pub fn generate_all(&self) -> Vec<(String, String, TypeTree)> {
         self.types
             .keys()
             .filter_map(|name| {
-                let (tree, _) = self.build(name, &self.version, SchemaMode::Release).ok()?;
+                let (tree, _) = self
+                    .build(name, &self.version, SchemaMode::Release, true)
+                    .ok()??;
                 Some((name.assembly.clone(), name.full.clone(), tree))
             })
             .collect()
     }
     pub fn to_json_registry(&self) -> JsonTypeTreeRegistry {
         let mut registry = JsonTypeTreeRegistry::default();
-        let scripts = &mut registry.scripts;
-        scripts.version = self.version.clone();
-        scripts.bindings = self.bindings.clone();
+        let mut bindings = BTreeMap::<_, Vec<_>>::new();
+        for (id, name) in &self.bindings {
+            bindings.entry(name).or_default().push(*id);
+        }
         for name in self.types.keys() {
-            if let Ok((tree, coverage)) = self.build(name, &self.version, SchemaMode::Release) {
-                scripts.trees.insert(
-                    name.clone(),
-                    ResolvedSchema {
-                        tree: Arc::new(tree),
-                        coverage,
-                    },
-                );
+            let Ok(Some((tree, coverage))) =
+                self.build(name, &self.version, SchemaMode::Release, true)
+            else {
+                continue;
+            };
+            let schema = ResolvedSchema {
+                tree: Arc::new(tree),
+                coverage,
+            };
+            if let Some(ids) = bindings.get_mut(name) {
+                ids.sort_unstable();
+                for &id in ids.iter() {
+                    registry.insert_script(
+                        &self.version,
+                        &name.assembly,
+                        &name.full,
+                        Some(id),
+                        schema.clone(),
+                    );
+                }
+            } else {
+                registry.insert_script(&self.version, &name.assembly, &name.full, None, schema);
             }
         }
         registry
     }
-    fn lookup(&self, key: &SchemaKey, name: &Name) -> Result<Option<ResolvedSchema>> {
-        if key.class_id.0 != 114 || !self.types.contains_key(name) {
+}
+impl SchemaResolver for AssemblyTypeTreeGenerator {
+    fn resolve(&self, key: &SchemaKey) -> Result<Option<ResolvedSchema>> {
+        self.resolve_with_options(key, None, true)
+    }
+    fn resolve_script(
+        &self,
+        key: &SchemaKey,
+        assembly: &str,
+        namespace: &str,
+        class_name: &str,
+    ) -> Result<Option<ResolvedSchema>> {
+        self.resolve_with_options(key, Some((assembly, namespace, class_name)), true)
+    }
+    fn resolve_with_options(
+        &self,
+        key: &SchemaKey,
+        script: Option<(&str, &str, &str)>,
+        use_builtin_tpk: bool,
+    ) -> Result<Option<ResolvedSchema>> {
+        if key.class_id.0 != 114 {
             return Ok(None);
         }
+        let identity =
+            script.map(|(assembly, namespace, class)| Name::script(assembly, namespace, class));
+        let Some(name) = identity
+            .as_ref()
+            .or_else(|| key.script_id.and_then(|id| self.bindings.get(&id)))
+        else {
+            return Ok(None);
+        };
         let version = if key.unity_version.is_empty() {
             &self.version
         } else {
             &key.unity_version
         };
-        let (tree, coverage) = self.build(name, version, key.mode)?;
-        Ok(Some(ResolvedSchema {
-            tree: Arc::new(tree),
-            coverage,
-        }))
-    }
-}
-impl SchemaResolver for AssemblyTypeTreeGenerator {
-    fn resolve(&self, key: &SchemaKey) -> Result<Option<ResolvedSchema>> {
-        match key.script_id.and_then(|id| self.bindings.get(&id)) {
-            Some(name) => self.lookup(key, name),
-            None => Ok(None),
-        }
-    }
-    fn resolve_script(
-        &self,
-        key: &SchemaKey,
-        assembly: &str,
-        namespace: &str,
-        class_name: &str,
-    ) -> Result<Option<ResolvedSchema>> {
-        self.lookup(key, &Name::script(assembly, namespace, class_name))
-    }
-}
-#[derive(Default)]
-pub(super) struct ScriptTrees {
-    version: String,
-    bindings: HashMap<ScriptId, Name>,
-    trees: BTreeMap<Name, ResolvedSchema>,
-}
-impl ScriptTrees {
-    fn lookup(&self, key: &SchemaKey, name: &Name) -> Option<ResolvedSchema> {
-        if key.class_id.0 != 114
-            || key.mode != SchemaMode::Release
-            || key.unity_version != self.version
-        {
-            return None;
-        }
-        self.trees.get(name).cloned()
-    }
-}
-impl SchemaResolver for ScriptTrees {
-    fn resolve(&self, key: &SchemaKey) -> Result<Option<ResolvedSchema>> {
-        Ok(key
-            .script_id
-            .and_then(|id| self.bindings.get(&id))
-            .and_then(|name| self.lookup(key, name)))
-    }
-    fn resolve_script(
-        &self,
-        key: &SchemaKey,
-        assembly: &str,
-        namespace: &str,
-        class_name: &str,
-    ) -> Result<Option<ResolvedSchema>> {
-        Ok(self.lookup(key, &Name::script(assembly, namespace, class_name)))
+        Ok(self
+            .build(name, version, key.mode, use_builtin_tpk)?
+            .map(|(tree, coverage)| ResolvedSchema {
+                tree: Arc::new(tree),
+                coverage,
+            }))
     }
 }

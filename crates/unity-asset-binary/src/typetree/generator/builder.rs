@@ -9,59 +9,80 @@ const ALIGN: u32 = 0x4000;
 const MAX_DEPTH: usize = 10;
 const MONO: &str = "UnityEngine.MonoBehaviour";
 
+const SCRIPTABLE: &str = "UnityEngine.ScriptableObject";
+
+struct Instance<'a> {
+    def: &'a Definition,
+    args: std::sync::Arc<[Sig]>,
+}
 impl AssemblyTypeTreeGenerator {
-    fn chain<'a>(&'a self, name: &Name) -> Result<(Vec<&'a Definition>, String)> {
+    fn chain(&self, mut current: Sig) -> Result<(Vec<Instance<'_>>, String)> {
         let mut chain = Vec::new();
-        let mut current = name;
-        while !matches!(
-            current.full.as_str(),
-            MONO | "UnityEngine.Object"
-                | "UnityEngine.ScriptableObject"
-                | "System.Object"
-                | "System.ValueType"
-                | "System.Enum"
-        ) {
-            let Some(def) = self.types.get(current) else {
-                break;
+        loop {
+            let (name, args) = match current {
+                Sig::Named(name) => (name, Default::default()),
+                Sig::Generic(name, args) => (name, args),
+                _ => return Err(Error::unsupported("unresolved base type")),
+            };
+            if matches!(
+                name.full.as_str(),
+                MONO | SCRIPTABLE
+                    | "UnityEngine.Object"
+                    | "System.Object"
+                    | "System.ValueType"
+                    | "System.Enum"
+            ) {
+                return Ok((chain, name.full));
+            }
+            let Some(def) = self.types.get(&name) else {
+                return Ok((chain, name.full));
             };
             check_limit("inheritance depth", chain.len() + 1, 128)?;
-            chain.push(def);
-            let Some(parent) = &def.base else {
+            if def.arity != args.len() {
+                return Err(Error::unsupported(format!(
+                    "unbound parameters for {}",
+                    name.full
+                )));
+            }
+            let parent = def.base.as_ref().map(|base| base.substitute(&args));
+            chain.push(Instance { def, args });
+            let Some(parent) = parent else {
                 return Ok((chain, String::new()));
             };
             current = parent;
         }
-        Ok((chain, current.full.clone()))
     }
     pub(super) fn build(
         &self,
         name: &Name,
         version: &str,
         mode: SchemaMode,
-    ) -> Result<(TypeTree, SchemaCoverage)> {
-        let (chain, base) = self.chain(name)?;
-        if base != MONO || chain.is_empty() || chain[0].generic {
-            return Err(Error::not_found(format!(
-                "concrete MonoBehaviour {} in {}",
-                name.full, name.assembly
-            )));
+        use_builtin_tpk: bool,
+    ) -> Result<Option<(TypeTree, SchemaCoverage)>> {
+        if self.types.get(name).is_none_or(|def| def.arity != 0) {
+            return Ok(None);
+        }
+        let (chain, base) = self.chain(Sig::Named(name.clone()))?;
+        if !matches!(base.as_str(), MONO | SCRIPTABLE) || chain.is_empty() {
+            return Ok(None);
         }
         let mut builder = Builder {
             generator: self,
             nodes: Vec::new(),
             version: UnityVersion::parse(version)?,
             references: false,
+            truncated: false,
             coverage: SchemaCoverage::Complete,
         };
-        builder.header(version, mode)?;
+        builder.header(version, mode, use_builtin_tpk && self.use_builtin_tpk)?;
         builder.fields(&chain, 1, 0)?;
-        if builder.references {
+        if builder.references && !builder.truncated {
             builder.registry()?;
         }
         for (index, node) in builder.nodes.iter_mut().enumerate() {
             node.index = index as i32;
         }
-        Ok((TypeTree::new(builder.nodes)?, builder.coverage))
+        Ok(Some((TypeTree::new(builder.nodes)?, builder.coverage)))
     }
 }
 struct Builder<'a> {
@@ -69,6 +90,7 @@ struct Builder<'a> {
     nodes: Vec<TypeNode>,
     version: UnityVersion,
     references: bool,
+    truncated: bool,
     coverage: SchemaCoverage,
 }
 impl Builder<'_> {
@@ -81,14 +103,16 @@ impl Builder<'_> {
         });
         Ok(i)
     }
-    fn header(&mut self, _version: &str, mode: SchemaMode) -> Result<()> {
+    fn header(&mut self, _version: &str, mode: SchemaMode, _enabled: bool) -> Result<()> {
         #[cfg(feature = "builtin-tpk")]
-        if let Some(schema) = TpkTypeTreeRegistry::builtin()?.resolve(&SchemaKey {
-            unity_version: _version.into(),
-            class_id: 114.into(),
-            script_id: None,
-            mode,
-        })? {
+        if _enabled
+            && let Some(schema) = TpkTypeTreeRegistry::builtin()?.resolve(&SchemaKey {
+                unity_version: _version.into(),
+                class_id: 114.into(),
+                script_id: None,
+                mode,
+            })?
+        {
             self.nodes.extend_from_slice(schema.tree.nodes());
             return Ok(());
         }
@@ -128,20 +152,25 @@ impl Builder<'_> {
         self.push(l + 2, "char", "data", 1)?;
         Ok(())
     }
-    fn fields(&mut self, chain: &[&Definition], level: u8, depth: usize) -> Result<()> {
-        for def in chain.iter().rev() {
+    fn fields(&mut self, chain: &[Instance<'_>], level: u8, depth: usize) -> Result<()> {
+        for Instance { def, args } in chain.iter().rev() {
             if def.approximate {
                 self.coverage = SchemaCoverage::Partial;
             }
             for field in def.fields.iter().filter(|f| f.serialized()) {
+                let start = self.nodes.len();
                 self.field(
-                    &field.sig,
+                    &field.sig.substitute(args),
                     &field.name,
                     level,
                     depth,
                     false,
                     field.attrs.reference,
                 )?;
+                if self.truncated {
+                    self.nodes.truncate(start);
+                    return Ok(());
+                }
             }
         }
         Ok(())
@@ -176,10 +205,16 @@ impl Builder<'_> {
         }
         let ty = match sig {
             Sig::Named(ty) => ty,
-            Sig::Unknown(index) => {
-                return Err(Error::unsupported(format!(
-                    "unresolved IL2CPP type index {index} for {name}"
-                )));
+            Sig::Generic(ty, _) => {
+                if (self.version.major, self.version.minor) < (2020, 1) {
+                    return Ok(());
+                }
+                ty
+            }
+            Sig::Unknown | Sig::Var(_) => {
+                self.coverage = SchemaCoverage::Partial;
+                self.truncated = true;
+                return Ok(());
             }
             _ => return Ok(()),
         };
@@ -196,7 +231,7 @@ impl Builder<'_> {
         if ty.full.starts_with("UnityEngine.") && self.builtin(ty.short(), l, name)? {
             return Ok(());
         }
-        let (chain, base) = self.generator.chain(ty)?;
+        let (chain, base) = self.generator.chain(sig.clone())?;
         if matches!(
             base.as_str(),
             MONO | "UnityEngine.Object" | "UnityEngine.ScriptableObject"
@@ -215,6 +250,7 @@ impl Builder<'_> {
         };
         if base == "System.Enum" {
             let value = def
+                .def
                 .fields
                 .iter()
                 .find(|f| f.name == "value__")
@@ -227,8 +263,13 @@ impl Builder<'_> {
             }
             return self.field(&value.sig, name, l, depth, element, false);
         }
-        if !def.serializable || def.generic || depth >= MAX_DEPTH {
+        if !def.def.serializable || depth >= MAX_DEPTH {
             return Ok(());
+        }
+        if !matches!(base.as_str(), "" | "System.Object" | "System.ValueType") {
+            return Err(Error::not_found(format!(
+                "unresolved base {base} for {name}"
+            )));
         }
         let start = self.push(l, ty.short(), name, -1)?;
         self.fields(&chain, l + 1, depth + 1)?;
@@ -310,7 +351,7 @@ impl Builder<'_> {
             }
             "Matrix4x4" => {
                 for i in 0..16 {
-                    self.push(child, "float", &format!("e{i:02}"), 4)?;
+                    self.push(child, "float", &format!("e{}{}", i / 4, i % 4), 4)?;
                 }
             }
             "Color32" => {
