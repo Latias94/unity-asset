@@ -37,8 +37,8 @@ pub struct BundleLimits {
 impl Default for BundleLimits {
     fn default() -> Self {
         Self {
-            max_block_size: 256 << 20,
-            max_node_size: 512 << 20,
+            max_block_size: 1 << 30,
+            max_node_size: 2 << 30,
             max_blocks: 1 << 20,
             max_nodes: 1 << 20,
             cache_bytes: 32 << 20,
