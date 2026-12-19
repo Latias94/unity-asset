@@ -11,7 +11,7 @@ use unity_asset_core::{Result, UnityAssetError as Error, UnityValue};
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StreamingInfo {
     pub offset: u64,
-    pub size: u32,
+    pub size: u64,
     pub path: String,
 }
 impl StreamingInfo {
@@ -27,9 +27,7 @@ impl StreamingInfo {
         };
         Ok(Self {
             offset: number("offset", "m_Offset")?,
-            size: number("size", "m_Size")?
-                .try_into()
-                .map_err(|_| Error::invalid_data("resource size exceeds u32"))?,
+            size: number("size", "m_Size")?,
             path: v
                 .get("path")
                 .or_else(|| v.get("m_Source"))
@@ -52,14 +50,14 @@ impl StreamingInfo {
         let data = resolver
             .ok_or_else(|| Error::not_found(format!("missing resolver for {}", self.path)))?
             .resolve(self)?;
-        if data.len() != self.size as usize {
+        if data.len() as u64 != self.size {
             return Err(Error::invalid_data("incorrect resource length"));
         }
         Ok(Cow::Owned(data))
     }
     fn check(&self, len: u64) -> Result<()> {
-        if self.offset > len || self.size as u64 > len - self.offset {
-            return Err(Error::out_of_bounds(self.offset, self.size as u64, len));
+        if self.offset > len || self.size > len - self.offset {
+            return Err(Error::out_of_bounds(self.offset, self.size, len));
         }
         Ok(())
     }
@@ -90,6 +88,7 @@ impl ResourceResolver for BundleResourceResolver<'_> {
             .ok_or_else(|| Error::not_found(&info.path))?;
         info.check(self.bundle.nodes()[i].size as u64)?;
         let bytes = self.bundle.node_bytes(i)?;
+        info.check(bytes.len() as u64)?;
         let start = info.offset as usize;
         Ok(bytes[start..start + info.size as usize].to_vec())
     }
@@ -129,7 +128,12 @@ impl ResourceResolver for DirResourceResolver {
         let mut f = File::open(file)?;
         info.check(f.metadata()?.len())?;
         f.seek(SeekFrom::Start(info.offset))?;
-        let mut data = vec![0; info.size as usize];
+        let size = usize::try_from(info.size)
+            .map_err(|_| Error::invalid_data("resource size exceeds address space"))?;
+        let mut data = Vec::new();
+        data.try_reserve_exact(size)
+            .map_err(|_| Error::invalid_data("cannot allocate resource buffer"))?;
+        data.resize(size, 0);
         f.read_exact(&mut data)?;
         Ok(data)
     }

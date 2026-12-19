@@ -16,10 +16,9 @@ pub fn block_size(format: TextureFormat) -> Result<(u32, u32)> {
     use TextureFormat::*;
     match format {
         DXT1 | BC4 | ETC_RGB4 | ETC2_RGB | ETC2_RGBA1 | ATC_RGB4 | EAC_R | EAC_R_SIGNED
-        | ETC_RGB4_3DS | ETC_RGBA8_3DS => Ok((8, 4)),
-        DXT3 | DXT5 | BC5 | BC6H | BC7 | ETC2_RGBA8 | ATC_RGBA8 | EAC_RG | EAC_RG_SIGNED => {
-            Ok((4, 4))
-        }
+        | ETC_RGB4_3DS => Ok((8, 4)),
+        DXT3 | DXT5 | BC5 | BC6H | BC7 | ETC2_RGBA8 | ETC_RGBA8_3DS | ATC_RGBA8 | EAC_RG
+        | EAC_RG_SIGNED => Ok((4, 4)),
         _ => match format.codec(true) {
             Codec::Raw { stride, .. } if 16 % stride == 0 => Ok((16 / stride as u32, 1)),
             _ => astc_side(format)

@@ -174,6 +174,16 @@ impl Mesh {
                 return Err(invalid());
             }
             self.colors = colors.as_chunks::<4>().0.to_vec();
+        } else if let Some(vector) = field("m_Colors") {
+            let packed = PackedIntVector::parse(vector)?;
+            if packed.num_items as usize != n || packed.bit_size != 32 {
+                return Err(invalid());
+            }
+            self.colors = packed
+                .unpack_ints()?
+                .into_iter()
+                .map(|color| color.to_le_bytes().map(|channel| f32::from(channel) / 255.))
+                .collect();
         }
         let weights = ints("m_Weights")?;
         if !weights.is_empty() {

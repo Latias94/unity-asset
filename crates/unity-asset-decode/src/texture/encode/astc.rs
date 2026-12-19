@@ -10,12 +10,7 @@ fn farthest(block: &[Color], from: Color) -> Color {
     *block.iter().max_by_key(|&&p| distance(p, from)).unwrap()
 }
 
-pub(super) fn encode(block: &mut [Color], side: usize, alpha: bool) -> [u8; 16] {
-    if !alpha {
-        for p in block.iter_mut() {
-            p[3] = 255
-        }
-    }
+pub(super) fn encode(block: &[Color], side: usize, alpha: bool) -> [u8; 16] {
     let mut a = farthest(block, block[0]);
     let mut b = farthest(block, a);
     if a == b {

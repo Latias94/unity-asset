@@ -333,9 +333,7 @@ fn wire_formats_and_explicit_alpha() {
         ),
         [0, 0, 255, 51]
     );
-    for f in [ETC_RGBA8_3DS, ETC_RGB4_3DS] {
-        assert_eq!(pixel(f, &[0; 8]), [2, 2, 2, 255]);
-    }
+    assert_eq!(pixel(ETC_RGB4_3DS, &[0; 8]), [2, 2, 2, 255]);
     for i in 0..8 {
         let bytes = if i < 4 {
             vec![128, 0, 127, 192]
@@ -471,6 +469,80 @@ fn platform_layout_roundtrip() {
 
 #[cfg(feature = "sprite")]
 #[test]
+fn legacy_sprite_requires_and_masks_tight_geometry() {
+    use unity_asset_core::{PPtr, TypedArray};
+    use unity_asset_decode::{UnityAssetError, sprite::Sprite};
+    fn obj<const N: usize>(entries: [(&str, V); N]) -> V {
+        V::object(
+            entries
+                .into_iter()
+                .map(|(key, value)| (key.into(), value))
+                .collect(),
+        )
+    }
+    let rect = obj([
+        ("x", 0.into()),
+        ("y", 0.into()),
+        ("width", 4.into()),
+        ("height", 4.into()),
+    ]);
+    let vertex = |horizontal: i32, vertical: i32| {
+        obj([
+            (
+                "pos",
+                obj([
+                    ("x", (horizontal * 4 - 2).into()),
+                    ("y", (vertical * 4 - 2).into()),
+                    ("z", 0.into()),
+                ]),
+            ),
+            (
+                "uv",
+                obj([("x", horizontal.into()), ("y", vertical.into())]),
+            ),
+        ])
+    };
+    let texture = RgbaImage::from_pixel(4, 4, image::Rgba([10, 20, 30, 255]));
+    let mut class = UnityClass::new(213, "Sprite");
+    class.set("m_Rect", rect.clone());
+    class.set("m_PixelsToUnits", 1);
+    for indices in [
+        V::Array(vec![0.into(), 1.into(), 2.into()]),
+        V::typed_array(TypedArray::U16(vec![0, 1, 2])),
+    ] {
+        class.set(
+            "m_RD",
+            obj([
+                ("texture", PPtr::new(0, 1).to_unity_value()),
+                ("textureRect", rect.clone()),
+                ("settingsRaw", 1.into()),
+                (
+                    "vertices",
+                    V::Array(vec![vertex(0, 0), vertex(1, 0), vertex(0, 1)]),
+                ),
+                ("indices", indices),
+            ]),
+        );
+        let sprite = Sprite::from_class(&class).unwrap();
+        let output = sprite.decode_to_image(None, |_| Ok(&texture)).unwrap();
+        assert_eq!(output.get_pixel(0, 3).0, [10, 20, 30, 255]);
+        assert_eq!(output.get_pixel(3, 0)[3], 0);
+    }
+    class.set(
+        "m_RD",
+        obj([
+            ("texture", PPtr::new(0, 1).to_unity_value()),
+            ("textureRect", rect),
+            ("settingsRaw", 1.into()),
+        ]),
+    );
+    let sprite = Sprite::from_class(&class).unwrap();
+    assert!(matches!(sprite.decode_to_image(None, |_| Ok(&texture)),
+        Err(UnityAssetError::Unsupported(message)) if message == "tight-packed sprite is missing render mesh geometry"));
+}
+
+#[cfg(feature = "sprite")]
+#[test]
 fn tight_triangle_masks_and_interpolates_atlas_uvs() {
     use unity_asset_core::PPtr;
     use unity_asset_decode::sprite::Sprite;
@@ -575,6 +647,57 @@ fn tegra_gob_order_and_padding() {
     assert!(deswizzle(&tiled[..130], w, h, 4, 1, 2).is_err());
     assert!(get_switch_gobs_per_block(&[255; 12]).is_err());
 }
+#[cfg(all(feature = "texture-encode", feature = "texture-advanced"))]
+#[test]
+fn modern_astc_rgb_ids_preserve_transparency() {
+    for (format, side) in [(ASTC_RGB_4x4, 4), (ASTC_RGB_6x6, 6)] {
+        let image = RgbaImage::from_fn(side, side, |column, _| {
+            image::Rgba([10, 80, 120, if column < side / 2 { 0 } else { 255 }])
+        });
+        let encoded = encode_texture2d(&image, format, false).unwrap();
+        let decoded = decode_texture2d(&encoded, side, side, format, false).unwrap();
+        for row in 0..side {
+            assert!(decoded.get_pixel(0, row)[3] < 30);
+            assert!(decoded.get_pixel(side - 1, row)[3] > 225);
+        }
+    }
+}
+
+#[cfg(feature = "texture-advanced")]
+#[test]
+fn etc1a4_column_major_alpha() {
+    let block = [
+        0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe, 0x11, 0x44, 0x99, 0, 0, 0, 0, 0,
+    ];
+    let decoded = decode_texture2d(&block, 4, 4, ETC_RGBA8_3DS, false).unwrap();
+    for (column, row, pixel) in decoded.enumerate_pixels() {
+        assert_eq!(pixel.0, [19, 70, 155, (column * 4 + row) as u8 * 17]);
+    }
+    assert!(decode_texture2d(&block[..8], 4, 4, ETC_RGBA8_3DS, false).is_err());
+}
+
+#[cfg(feature = "texture-advanced")]
+#[test]
+fn atc_palettes_and_alpha_modes() {
+    use unity_asset_decode::texture::{AtcAlpha, decode_atc_rgba8_block};
+    let color = [0, 0xfc, 0, 0, 1, 0, 0, 0];
+    assert_eq!(pixel(ATC_RGB4, &color), [255, 0, 0, 255]);
+    let mut block = [0; 16];
+    block[8..].copy_from_slice(&color);
+    block[..3].copy_from_slice(&[210, 0, 2]);
+    assert_eq!(pixel(ATC_RGBA8, &block), [255, 0, 0, 180]);
+    block[..3].copy_from_slice(&[0, 200, 2]);
+    assert_eq!(pixel(ATC_RGBA8, &block), [255, 0, 0, 40]);
+    block[0] = 0xa3;
+    let explicit = decode_atc_rgba8_block(&block, AtcAlpha::Explicit);
+    assert_eq!(explicit[0], [255, 0, 0, 51]);
+    assert_eq!(explicit[1], [0, 0, 0, 170]);
+    let mode_zero = [0, 0x7c, 31, 0, 0xe4, 0, 0, 0];
+    let decoded = decode_texture2d(&mode_zero, 4, 1, ATC_RGB4, false).unwrap();
+    assert_eq!(decoded.get_pixel(1, 0).0, [159, 0, 95, 255]);
+    assert_eq!(decoded.get_pixel(2, 0).0, [95, 0, 159, 255]);
+}
+
 #[cfg(all(feature = "texture-encode", feature = "texture-advanced"))]
 #[test]
 fn astc_uniform_and_translucent_blocks() {

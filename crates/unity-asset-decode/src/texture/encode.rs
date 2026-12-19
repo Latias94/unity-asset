@@ -112,6 +112,8 @@ pub(super) fn compressed(image: &RgbaImage, target: TextureFormat, flip: bool) -
     }
     let (w, h) = image.dimensions();
     let astc = swizzle::astc_side(target);
+    let astc_alpha =
+        astc.is_some() && (target as i32 >= 54 || image.pixels().any(|pixel| pixel[3] != 255));
     let side = astc.unwrap_or(4);
     let mut output = Vec::new();
     let mut pixels = [[0u8; 4]; 144];
@@ -127,7 +129,7 @@ pub(super) fn compressed(image: &RgbaImage, target: TextureFormat, flip: bool) -
                     .0;
             }
             if astc.is_some() {
-                output.extend(astc::encode(block, side as usize, target as i32 >= 54))
+                output.extend(astc::encode(block, side as usize, astc_alpha))
             } else {
                 etc::encode(block, target, &mut output)
             }

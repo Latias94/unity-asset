@@ -180,6 +180,36 @@ fn unity_four_uses_explicit_padded_streams_and_tangent_slot() {
 }
 
 #[test]
+fn legacy_compressed_rgba_colors() {
+    let mut class = UnityClass::new(43, "Mesh");
+    class.set(
+        "m_CompressedMesh",
+        object([
+            (
+                "m_Vertices",
+                object([
+                    ("m_NumItems", 3.into()),
+                    ("m_BitSize", 0.into()),
+                    ("m_Start", 0.into()),
+                    ("m_Range", 0.into()),
+                ]),
+            ),
+            ("m_FloatColors", object([("m_NumItems", 0.into())])),
+            (
+                "m_Colors",
+                object([
+                    ("m_NumItems", 1.into()),
+                    ("m_BitSize", 32.into()),
+                    ("m_Data", V::Bytes(vec![255, 64, 0, 128])),
+                ]),
+            ),
+        ]),
+    );
+    let mesh = Mesh::from_class(&class, "4.7.0", None).unwrap();
+    assert_eq!(mesh.colors, [[1., 64. / 255., 0., 128. / 255.]]);
+}
+
+#[test]
 fn compressed_attributes_indices_and_obj() {
     fn packed(values: &[u32], bits: usize) -> V {
         let mut data = vec![0; (values.len() * bits).div_ceil(8)];

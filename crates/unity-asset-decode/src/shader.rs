@@ -121,9 +121,8 @@ impl Shader {
             .unwrap_or_default()
             .to_owned();
         let mut legacy = String::new();
-        let mut programs = vec![];
-        if form.is_some() {
-            programs = program::read(c)?;
+        let programs = if form.is_some() {
+            program::read(c)?
         } else {
             let script = c.get("m_Script");
             legacy = match script.and_then(V::as_str) {
@@ -132,7 +131,8 @@ impl Shader {
                     .map_err(|e| Error::with_source("invalid ShaderLab UTF-8", e))?,
             };
             legacy.truncate(legacy.trim_end_matches('\0').len());
-        }
+            program::read_legacy(c)?
+        };
         Ok(Self {
             name,
             form,
@@ -145,7 +145,12 @@ impl Shader {
             if self.legacy.trim().is_empty() {
                 return Err(Error::unsupported("missing shader source"));
             }
-            return Ok(self.legacy.clone());
+            let mut out = self.legacy.clone();
+            for program in &self.programs {
+                out.push('\n');
+                program.annotate_legacy(&mut out);
+            }
+            return Ok(out);
         };
         if self.name.is_empty() {
             return Err(Error::invalid_data("missing shader name"));
@@ -241,6 +246,50 @@ mod tests {
             "Shader \"Simple\" {}"
         );
     }
+    #[test]
+    fn legacy_subprogram_blob() {
+        let mut class = UnityClass::new(48, "Shader");
+        class.set("m_Script", "Shader \"Legacy\" {}");
+        let mut data: Vec<_> = [1u32, 12, 32, 201509030, 1, 0, 0, 0, 0, 4]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        data.extend(b"GLSL");
+        class.set("decompressedSize", data.len() as u32);
+        class.set("m_SubProgramBlob", lz4_flex::block::compress(&data));
+        let output = Shader::from_class(&class)
+            .unwrap()
+            .export_shaderlab()
+            .unwrap();
+        assert!(output.starts_with("Shader \"Legacy\" {}"));
+        assert!(output.contains("ShaderSubProgram 0: version 201509030"));
+        assert!(output.contains("// GLSL"));
+        class.set("decompressedSize", 1);
+        assert!(Shader::from_class(&class).is_err());
+    }
+
+    #[test]
+    fn dynamic_culling_property() {
+        for name in [V::from("_Cull"), obj([("name", "_Cull".into())])] {
+            let mut class = UnityClass::new(48, "Shader");
+            let culling = obj([("name", name), ("val", 2.into())]);
+            let pass = obj([("m_State", obj([("culling", culling)]))]);
+            let sub = obj([("m_Passes", V::Array(vec![pass]))]);
+            class.set(
+                "m_ParsedForm",
+                obj([
+                    ("m_Name", "Dynamic".into()),
+                    ("m_SubShaders", V::Array(vec![sub])),
+                ]),
+            );
+            let output = Shader::from_class(&class)
+                .unwrap()
+                .export_shaderlab()
+                .unwrap();
+            assert!(output.contains("Cull [_Cull]"));
+        }
+    }
+
     #[test]
     fn serialized_pass_and_program() {
         let mut c = UnityClass::new(48, "Shader");

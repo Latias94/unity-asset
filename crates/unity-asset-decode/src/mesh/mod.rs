@@ -207,11 +207,11 @@ impl Mesh {
     #[cfg(feature = "sprite")]
     pub(crate) fn sprite(rd: &Value) -> Result<Option<Self>> {
         let Some(vertex) = rd.get("m_VertexData") else {
-            return Ok(None);
+            return Self::legacy_sprite(rd);
         };
         let indices = bytes(rd.get("m_IndexBuffer"))?;
-        if indices.is_empty() {
-            return Ok(None);
+        if indices.is_empty() || vertex.get("m_VertexCount").and_then(Value::as_u64) == Some(0) {
+            return Self::legacy_sprite(rd);
         }
         let count = uint(vertex.get("m_VertexCount"), "m_VertexCount")? as usize;
         let data = bytes(vertex.get("m_DataSize"))?;
@@ -241,20 +241,76 @@ impl Mesh {
             .and_then(Value::as_array)
             .unwrap_or_default();
         if ranges.is_empty() {
-            if !indices.len().is_multiple_of(6) {
-                return Err(Error::invalid_data("invalid sprite indices"));
-            }
-            let range = Value::object(
-                [("indexCount".into(), Value::UInt((indices.len() / 2) as u64))].into(),
-            );
-            mesh.sub_meshes
-                .push(SubMesh::parse(&range, &indices, 2, count)?);
+            mesh.sprite_triangles(&indices)?;
         } else {
             for range in ranges {
                 mesh.sub_meshes
                     .push(SubMesh::parse(range, &indices, 2, count)?);
             }
         }
+        Ok(Some(mesh))
+    }
+    #[cfg(feature = "sprite")]
+    fn sprite_triangles(&mut self, indices: &[u8]) -> Result<()> {
+        if !indices.len().is_multiple_of(6) {
+            return Err(Error::invalid_data("invalid sprite indices"));
+        }
+        let range =
+            Value::object([("indexCount".into(), Value::UInt((indices.len() / 2) as u64))].into());
+        self.sub_meshes
+            .push(SubMesh::parse(&range, indices, 2, self.vertices.len())?);
+        Ok(())
+    }
+    #[cfg(feature = "sprite")]
+    fn legacy_sprite(rd: &Value) -> Result<Option<Self>> {
+        let vertices = rd
+            .get("vertices")
+            .and_then(Value::as_array)
+            .unwrap_or_default();
+        if vertices.is_empty() {
+            return Ok(None);
+        }
+        let indices = match rd.get("indices").and_then(Value::as_array) {
+            Some(values) => {
+                let mut buffer = Vec::new();
+                for value in values {
+                    let index = u16::try_from(uint(Some(value), "indices")?)
+                        .map_err(|_| Error::invalid_data("invalid legacy sprite index"))?;
+                    buffer.extend(index.to_le_bytes());
+                }
+                buffer
+            }
+            None => bytes(rd.get("indices"))?,
+        };
+        if indices.is_empty() {
+            return Ok(None);
+        }
+        let mut mesh = Self::default();
+        let component = |point: &Value, axis: &str| {
+            point
+                .get(axis)
+                .and_then(Value::as_f64)
+                .map(|value| value as f32)
+                .ok_or_else(|| Error::invalid_data("invalid legacy sprite vertex"))
+        };
+        for vertex in vertices {
+            let position = vertex.get("pos").unwrap_or(vertex);
+            mesh.vertices.push([
+                component(position, "x")?,
+                component(position, "y")?,
+                position
+                    .get("z")
+                    .and_then(Value::as_f64)
+                    .unwrap_or_default() as f32,
+            ]);
+            if let Some(uv) = vertex.get("uv") {
+                mesh.uv[0].push([component(uv, "x")?, component(uv, "y")?, 0., 1.]);
+            }
+        }
+        if !mesh.uv[0].is_empty() && mesh.uv[0].len() != vertices.len() {
+            return Err(Error::invalid_data("incomplete legacy sprite UVs"));
+        }
+        mesh.sprite_triangles(&indices)?;
         Ok(Some(mesh))
     }
     pub fn triangles(&self) -> impl Iterator<Item = &[u32; 3]> {

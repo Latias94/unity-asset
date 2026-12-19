@@ -69,6 +69,42 @@ fn rows(c: &UnityClass, key: &str) -> Result<Vec<Vec<usize>>> {
         })
         .collect()
 }
+const PROGRAM_LIMIT: usize = 256 << 20;
+
+fn decompress(data: &[u8], size: usize, budget: &mut usize) -> Result<Vec<u8>> {
+    *budget = budget.checked_sub(size).ok_or_else(|| {
+        Error::limit_exceeded("shader programs", size as u64, PROGRAM_LIMIT as u64)
+    })?;
+    if size == 0 && data.is_empty() {
+        return Ok(vec![]);
+    }
+    let segment = lz4_flex::block::decompress(data, size)
+        .map_err(|error| Error::with_source("decompressing shader program", error))?;
+    if segment.len() != size {
+        return Err(invalid());
+    }
+    Ok(segment)
+}
+
+pub(super) fn read_legacy(class: &UnityClass) -> Result<Vec<ShaderProgram>> {
+    let blob = bytes(class.get("m_SubProgramBlob"))?;
+    if blob.is_empty() {
+        return Ok(vec![]);
+    }
+    let size = uint(
+        class
+            .get("decompressedSize")
+            .or_else(|| class.get("m_DecompressedSize")),
+        "decompressedSize",
+    )?;
+    let mut budget = PROGRAM_LIMIT;
+    let segment = decompress(&blob, size as usize, &mut budget)?;
+    Ok(vec![ShaderProgram {
+        platform: "legacy".into(),
+        entries: directory(&[segment], 8)?,
+    }])
+}
+
 pub(super) fn read(c: &UnityClass) -> Result<Vec<ShaderProgram>> {
     let blob = bytes(
         c.get("compressedBlob")
@@ -85,7 +121,7 @@ pub(super) fn read(c: &UnityClass) -> Result<Vec<ShaderProgram>> {
         return Err(invalid());
     }
     let mut programs = vec![];
-    let mut budget = 256usize << 20;
+    let mut budget = PROGRAM_LIMIT;
     for (i, starts) in offsets.iter().enumerate() {
         if starts.is_empty() || starts.len() != lengths[i].len() || starts.len() != sizes[i].len() {
             return Err(invalid());
@@ -94,23 +130,11 @@ pub(super) fn read(c: &UnityClass) -> Result<Vec<ShaderProgram>> {
         for (j, &start) in starts.iter().enumerate() {
             let size = sizes[i][j];
             let length = lengths[i][j];
-            budget = budget
-                .checked_sub(size)
-                .ok_or_else(|| Error::limit_exceeded("shader programs", size as u64, 256 << 20))?;
             let data = blob
                 .get(start..)
                 .and_then(|s| s.get(..length))
                 .ok_or_else(invalid)?;
-            let segment = if size == 0 && length == 0 {
-                vec![]
-            } else {
-                lz4_flex::block::decompress(data, size)
-                    .map_err(|e| Error::with_source("decompressing shader program", e))?
-            };
-            if segment.len() != size {
-                return Err(invalid());
-            }
-            segments.push(segment);
+            segments.push(decompress(data, size, &mut budget)?);
         }
         if segments[0].is_empty() {
             continue;
@@ -132,7 +156,7 @@ fn directory(segments: &[Vec<u8>], stride: usize) -> Result<Vec<ShaderSubProgram
         return Err(invalid());
     }
     // Bound materialized entries even when many directory records alias a segment.
-    let mut remaining = 256usize << 20;
+    let mut remaining = PROGRAM_LIMIT;
     let mut entries = vec![];
     for i in 0..count {
         let pos = 4 + i * stride;
@@ -158,6 +182,24 @@ fn directory(segments: &[Vec<u8>], stride: usize) -> Result<Vec<ShaderSubProgram
     }
     Ok(entries)
 }
+fn metal_source(mut code: &[u8]) -> Option<&str> {
+    if code.starts_with(&0xf00dcafeu32.to_le_bytes()) {
+        let offset = word(code, 4).ok()? as usize;
+        let entry = if (8..code.len()).contains(&offset) {
+            &code[offset..]
+        } else {
+            &code[4..]
+        };
+        let end = entry.iter().position(|&byte| byte == 0)?;
+        code = &entry[end + 1..];
+    }
+    if code.starts_with(b"MTLB") {
+        return None;
+    }
+    let source = std::str::from_utf8(code).ok()?.trim_end_matches('\0');
+    (!source.is_empty() && !source.contains('\0')).then_some(source)
+}
+
 impl ShaderSubProgram {
     fn parse(data: &[u8]) -> Result<Self> {
         let version = word(data, 0)?;
@@ -183,7 +225,9 @@ impl ShaderSubProgram {
         let code_size = word(data, cursor)? as usize;
         cursor += 4;
         let code = data.get(cursor..cursor + code_size).ok_or_else(invalid)?;
-        let source = if matches!(kind, 1..=8 | 23 | 24 | 26..=30) {
+        let source = if matches!(kind, 23 | 24) {
+            metal_source(code).map(str::to_owned)
+        } else if matches!(kind, 1..=8 | 26..=30) {
             std::str::from_utf8(code)
                 .ok()
                 .map(|s| s.trim_end_matches('\0').to_owned())
@@ -199,7 +243,42 @@ impl ShaderSubProgram {
         })
     }
 }
+#[test]
+fn metal_header_and_binary_library() {
+    for payload in [b"vertex float4 main0() {}".as_slice(), b"MTLB\0\xff"] {
+        let mut code = 0xf00dcafeu32.to_le_bytes().to_vec();
+        code.extend(12u32.to_le_bytes());
+        code.extend([0xff; 4]);
+        code.extend(b"main0\0");
+        code.extend(payload);
+        let mut data: Vec<_> = [201509030u32, 23, 0, 0, 0, 0, code.len() as u32]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        data.extend(code);
+        let entry = ShaderSubProgram::parse(&data).unwrap();
+        if payload.starts_with(b"MTLB") {
+            assert!(entry.source.is_none());
+            let program = ShaderProgram {
+                platform: "metal".into(),
+                entries: vec![entry],
+            };
+            let mut summary = String::new();
+            program.summary(&mut summary);
+            assert!(summary.contains("metallib"));
+        } else {
+            assert_eq!(entry.source.as_deref(), Some("vertex float4 main0() {}"));
+        }
+    }
+}
+
 impl ShaderProgram {
+    pub(super) fn annotate_legacy(&self, out: &mut String) {
+        self.summary(out);
+        for index in 0..self.entries.len() {
+            self.describe(out, index, 0);
+        }
+    }
     pub(super) fn summary(&self, out: &mut String) {
         writeln!(
             out,
@@ -215,6 +294,9 @@ impl ShaderProgram {
                 e.version, e.kind, e.code_size, e.keywords
             )
             .unwrap();
+            if matches!(e.kind, 23 | 24) && e.source.is_none() {
+                out.push_str("  // Binary Metal program (metallib or unavailable source)\n");
+            }
         }
     }
     pub(super) fn describe(&self, out: &mut String, index: usize, kind: i64) {

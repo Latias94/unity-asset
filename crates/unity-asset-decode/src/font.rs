@@ -14,12 +14,16 @@ impl Font {
         })
     }
     pub fn extension(&self) -> &'static str {
-        match self.data.get(..4) {
-            Some(b"OTTO") => "otf",
-            Some(b"ttcf") => "ttc",
-            Some(b"wOFF") => "woff",
-            Some(b"wOF2") => "woff2",
-            _ => "ttf",
+        self.detected_extension().unwrap_or("bin")
+    }
+    pub fn detected_extension(&self) -> Option<&'static str> {
+        match self.data.get(..4)? {
+            b"\0\x01\0\0" | b"true" => Some("ttf"),
+            b"OTTO" => Some("otf"),
+            b"ttcf" => Some("ttc"),
+            b"wOFF" => Some("woff"),
+            b"wOF2" => Some("woff2"),
+            _ => None,
         }
     }
 }
@@ -34,12 +38,18 @@ fn font_containers() {
         (b"ttcf", "ttc"),
         (b"wOFF", "woff"),
         (b"wOF2", "woff2"),
-        (b"misc", "ttf"),
     ] {
         c.set("m_FontData", magic.to_vec());
         let f = Font::from_class(&c).unwrap();
         assert_eq!(f.extension(), ext);
+        assert_eq!(f.detected_extension(), Some(ext));
         assert_eq!(f.name, "Interface");
         assert_eq!(f.data, magic);
+    }
+    for data in [b"".as_slice(), b"misc"] {
+        c.set("m_FontData", data.to_vec());
+        let font = Font::from_class(&c).unwrap();
+        assert_eq!(font.extension(), "bin");
+        assert_eq!(font.detected_extension(), None);
     }
 }
