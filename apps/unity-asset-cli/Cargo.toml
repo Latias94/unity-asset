@@ -23,6 +23,7 @@ exclude = [
 [[bin]]
 name = "unity-asset"
 path = "src/main.rs"
+doc = false
 
 [dependencies]
 unity-asset = { path = "../../crates/unity-asset", version = "0.3.0", default-features = false, features = ["write", "builtin-tpk", "unitycn", "typetree-gen"] }
