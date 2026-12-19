@@ -148,7 +148,11 @@ impl Source {
             .scan_pptrs_with_options(opts)?;
         Ok(cell.get_or_init(|| pointers))
     }
-    pub(crate) fn parse(origin: BinarySource, data: DataView) -> Result<Self> {
+    pub(crate) fn parse(
+        origin: BinarySource,
+        data: DataView,
+        limits: binary::BundleLimits,
+    ) -> Result<Self> {
         let kind = FileKind::sniff(Path::new(origin.name()), &data, data.len() as u64);
         let mut s = Self::new(origin, kind);
         #[cfg(feature = "write")]
@@ -161,7 +165,7 @@ impl Source {
                 s.yaml.document = OnceLock::from(Box::new(YamlDocument::from_bytes(&data)?))
             }
             FileKind::Bundle => {
-                let b = AssetBundle::from_view(data)?;
+                let b = AssetBundle::parse(data, limits)?;
                 for i in 0..b.nodes().len() {
                     if b.node_is_serialized_file(i) {
                         s.files.insert(i, b.serialized_file(i)?);
@@ -185,6 +189,7 @@ impl Source {
 }
 #[derive(Default)]
 pub struct SourceStore {
+    pub(crate) limits: binary::BundleLimits,
     pub(crate) entries: Vec<Source>,
     lookup: HashMap<BinarySource, SourceId>,
     pub(crate) revision: u64,
@@ -241,7 +246,7 @@ impl SourceStore {
         data: DataView,
         dep: bool,
     ) -> Result<SourceId> {
-        let mut src = Source::parse(origin, data)?;
+        let mut src = Source::parse(origin, data, self.limits)?;
         src.is_dependency = dep;
         let mut children = vec![];
         if let Some(web) = src.web_file() {
@@ -258,6 +263,7 @@ impl SourceStore {
                             entry_name: n.name.clone(),
                         },
                         view,
+                        self.limits,
                     )?;
                     child.is_dependency = dep;
                     children.push(child)

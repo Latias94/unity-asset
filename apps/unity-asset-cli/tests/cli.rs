@@ -332,10 +332,11 @@ fn decoded_media_matches_real_samples() {
             83 => {
                 banks += 1;
                 assert!(name(p).contains("char_118_yuki.ab"));
-                assert_eq!(ext, "fsb");
-                assert!(bytes.starts_with(b"FSB5"));
-                assert_eq!(r["status"], "extracted_container");
-                assert!(r["reason"].as_str().unwrap().contains("Vorbis"))
+                assert_eq!(ext, "wav");
+                assert_eq!(r["status"], "decoded");
+                assert_eq!(&bytes[..4], b"RIFF");
+                assert_eq!(&bytes[8..12], b"WAVE");
+                assert!(bytes[44..].iter().any(|&sample| sample != 0));
             }
             _ => assert_eq!(r["status"], "not_applicable"),
         }
@@ -759,5 +760,118 @@ fn parallel_errors_follow_sorted_input_paths() {
             assert!(!result.status.success());
             assert!(String::from_utf8_lossy(&result.stderr).contains(first));
         }
+    }
+}
+#[cfg(feature = "decode")]
+#[test]
+fn vorbis_and_texture_commands() {
+    let dir = tempdir().unwrap();
+    let out = dir.path();
+    run(
+        "export",
+        &samples().join("char_118_yuki.ab"),
+        &[
+            "--class-id",
+            "83",
+            "--decode",
+            "--audio-format",
+            "ogg",
+            "-o",
+            name(out),
+        ],
+    );
+    let rows = report(out);
+    assert_eq!(rows.len(), 35);
+    for row in rows {
+        assert_eq!(row["status"], "decoded");
+        assert!(fs::read(output(&row)).unwrap().starts_with(b"OggS"));
+    }
+    let banner = samples().join("banner_1");
+    let folder = out.join("texture");
+    run(
+        "export",
+        &banner,
+        &["--class-id", "28", "--decode", "-o", name(&folder)],
+    );
+    let row = &report(&folder)[0];
+    let result = out.join("edited.ab");
+    run(
+        "edit-texture",
+        &banner,
+        &[
+            "--path-id",
+            &row["path_id"].to_string(),
+            "--image",
+            name(output(row)),
+            "--format",
+            "RGBA32",
+            "--packer",
+            "lz4",
+            "--verify",
+            "-o",
+            name(&result),
+        ],
+    );
+    let env = unity_asset::Environment::load(result).unwrap();
+    let texture = env
+        .objects()
+        .unwrap()
+        .into_iter()
+        .find_map(|id| env.get_typed::<unity_asset::typed::Texture2DRef>(id).ok())
+        .unwrap();
+    assert!(
+        texture
+            .image_data()
+            .unwrap()
+            .as_raw_bytes()
+            .is_some_and(|data| !data.is_empty())
+    );
+}
+#[cfg(feature = "decode")]
+#[test]
+fn shader_font_and_mono_export() {
+    for (id, class, field, extension) in [
+        (48i32, "Shader", "m_Script", "shader"),
+        (128, "Font", "m_FontData", "ttf"),
+        (114, "MonoBehaviour", "m_Name", "json"),
+    ] {
+        let dir = tempdir().unwrap();
+        let (path, registry) = text_fixture(dir.path());
+        let mut file = fs::read(&path).unwrap();
+        let position = file
+            .windows(4)
+            .position(|bytes| bytes == 49i32.to_le_bytes())
+            .unwrap();
+        file[position..position + 4].copy_from_slice(&id.to_le_bytes());
+        if id == 114 {
+            file.splice(position + 7..position + 7, [1; 16]);
+            for start in [0, 4, 12] {
+                let size = u32::from_be_bytes(file[start..start + 4].try_into().unwrap());
+                file[start..start + 4].copy_from_slice(&(size + 16).to_be_bytes());
+            }
+        }
+        fs::write(&path, file).unwrap();
+        let field_type = if id == 128 { "TypelessData" } else { "string" };
+        let schema = serde_json::json!({"schema":2,"entries":[{"class_id":id,"type_tree":{"nodes":[
+            {"type_name":class,"name":"Base"},
+            {"type_name":field_type,"name":field,"level":1,"meta_flags":16384}
+        ]}}]});
+        fs::write(&registry, schema.to_string()).unwrap();
+        run(
+            "export",
+            &path,
+            &[
+                "--decode",
+                "--no-builtin-tpk",
+                "--typetree-registry",
+                name(&registry),
+                "-o",
+                name(&dir.path().join("out")),
+            ],
+        );
+        let row = &report(&dir.path().join("out"))[0];
+        assert_eq!(row["status"], "decoded");
+        assert_eq!(output(row).extension().unwrap(), extension);
+        assert!(fs::read_to_string(output(row)).unwrap().contains("old"));
     }
 }

@@ -11,12 +11,65 @@ pub struct Environment {
     pub(crate) project: Option<ProjectIndex>,
     resolver: Option<Arc<dyn SchemaResolver>>,
     schema_revision: u64,
+    #[cfg(feature = "builtin-tpk")]
+    disable_builtin_tpk: bool,
     #[cfg(feature = "write")]
     pub(crate) identity: Arc<()>,
 }
 impl Environment {
     pub fn new() -> Self {
         Self::default()
+    }
+    pub fn get_typed<'a, T: typed::FromClass<'a>>(&'a self, id: ObjectId) -> Result<T> {
+        T::from_class(self.get_object(id)?)
+    }
+    #[cfg(feature = "unitycn")]
+    pub fn set_unitycn_key(&mut self, key: Option<[u8; 16]>) {
+        let limits = binary::BundleLimits::default();
+        self.store.limits = key.map_or(limits, |key| limits.with_unitycn_key(key));
+    }
+    #[cfg(feature = "builtin-tpk")]
+    pub fn set_use_builtin_tpk(&mut self, enabled: bool) {
+        if self.disable_builtin_tpk == enabled {
+            self.disable_builtin_tpk = !enabled;
+            self.schema_revision += 1;
+            self.store.clear_schema_cache();
+        }
+    }
+    #[cfg(feature = "typetree-gen")]
+    fn add_generator<T>(
+        &mut self,
+        load: impl FnOnce(&mut binary::typetree::AssemblyTypeTreeGenerator) -> Result<T>,
+    ) -> Result<T> {
+        use binary::typetree::{AssemblyTypeTreeGenerator, CompositeTypeTreeRegistry};
+        let mut generator = AssemblyTypeTreeGenerator::new("");
+        let result = load(&mut generator)?;
+        let mut chain: Vec<_> = self.resolver.take().into_iter().collect();
+        chain.push(Arc::new(generator));
+        self.set_schema_resolver(Some(Arc::new(CompositeTypeTreeRegistry(chain))));
+        Ok(result)
+    }
+    #[cfg(feature = "typetree-gen")]
+    pub fn load_managed_dir(&mut self, dir: impl AsRef<Path>) -> Result<usize> {
+        self.add_generator(|generator| generator.load_managed_dir(dir))
+    }
+    #[cfg(feature = "typetree-gen")]
+    pub fn load_il2cpp_metadata(&mut self, path: impl AsRef<Path>) -> Result<()> {
+        self.add_generator(|generator| generator.load_il2cpp_metadata(&std::fs::read(path)?))
+    }
+    #[cfg(feature = "typetree-gen")]
+    pub fn load_il2cpp(
+        &mut self,
+        binary: impl AsRef<Path>,
+        metadata: impl AsRef<Path>,
+    ) -> Result<()> {
+        self.add_generator(|generator| {
+            generator.load_il2cpp(&std::fs::read(binary)?, &std::fs::read(metadata)?)
+        })
+    }
+    #[cfg(feature = "typetree-gen")]
+    pub fn load_game_assemblies(&mut self, game_root: impl AsRef<Path>) -> Result<()> {
+        self.add_generator(|generator| generator.load_game_dir(game_root))
     }
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
         let mut env = Self::new();
@@ -130,10 +183,13 @@ impl Environment {
         self.store.revision
     }
     pub(crate) fn options(&self) -> ReadOptions<'_> {
-        ReadOptions {
+        let options = ReadOptions {
             resolver: self.resolver.as_deref(),
             ..Default::default()
-        }
+        };
+        #[cfg(feature = "builtin-tpk")]
+        let options = options.with_builtin_tpk(!self.disable_builtin_tpk);
+        options
     }
     pub fn project_index(&self) -> Option<&ProjectIndex> {
         self.project.as_ref()

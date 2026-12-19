@@ -48,7 +48,8 @@ pub fn list(args: List, resolver: Resolver) -> Result<()> {
                 let key = env.locator(id)?.to_string();
                 let name = h
                     .peek_name_with_options(ReadOptions {
-                        resolver: resolver.as_deref(),
+                        resolver: resolver.schema.as_deref(),
+                        use_builtin_tpk: resolver.builtin,
                         ..Default::default()
                     })
                     .unwrap_or_default();
@@ -119,7 +120,8 @@ pub fn inspect(args: Inspect, resolver: Resolver) -> Result<()> {
             .object(path_id)
             .context("missing object")?;
         decoded = h.read_with_options(ReadOptions {
-            resolver: resolver.as_deref(),
+            resolver: resolver.schema.as_deref(),
+            use_builtin_tpk: resolver.builtin,
             ..Default::default()
         })?;
         ensure!(

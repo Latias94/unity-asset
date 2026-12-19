@@ -50,6 +50,37 @@ vector!(Vec3, x, y, z);
 vector!(Vec4, x, y, z, w);
 vector!(Color, r, g, b, a);
 pub type Quaternion = Vec4;
+pub trait FromClass<'a>: UnityView + Sized {
+    fn from_class(class: &'a UnityClass) -> Result<Self>;
+}
+pub trait MutableView: UnityViewMut {
+    type Borrowed<'a>: UnityViewMut;
+    fn borrow_mut(class: &mut UnityClass) -> Result<Self::Borrowed<'_>>;
+}
+pub struct TypedPPtr<T>(crate::PPtr, std::marker::PhantomData<fn() -> T>);
+impl<T> TypedPPtr<T> {
+    pub fn from_pptr(pointer: crate::PPtr) -> Self {
+        Self(pointer, std::marker::PhantomData)
+    }
+    pub fn pptr(&self) -> crate::PPtr {
+        self.0
+    }
+    pub fn is_null(&self) -> bool {
+        self.0.is_null()
+    }
+    pub fn resolve(
+        &self,
+        view: &impl crate::ObjectView,
+        context: crate::ObjectId,
+    ) -> Result<Option<crate::ObjectId>> {
+        view.resolve_pptr(context, self.0)
+    }
+}
+#[cfg(feature = "generated-classes")]
+pub(crate) fn set_field(class: &mut UnityClass, key: &str, value: V) -> Result<()> {
+    *class.get_mut(key).ok_or_else(|| Error::not_found(key))? = value;
+    Ok(())
+}
 macro_rules! views {
     ($r:ident,$m:ident,$name:literal) => {
         #[derive(Clone, Copy)]
@@ -58,7 +89,7 @@ macro_rules! views {
         impl<'a> $r<'a> {
             pub fn new(c: &'a UnityClass) -> Result<Self> {
                 if c.class_name != $name && c.class_id.name() != Some($name) {
-                    return Err(Error::invalid_data(concat!("expected ", $name)));
+                    return Err(crate::Error::invalid_data(concat!("expected ", $name)));
                 }
                 Ok(Self(c))
             }
@@ -70,6 +101,17 @@ macro_rules! views {
             }
             pub fn as_ref(&self) -> $r<'_> {
                 $r(self.0)
+            }
+        }
+        impl<'a> FromClass<'a> for $r<'a> {
+            fn from_class(class: &'a UnityClass) -> Result<Self> {
+                Self::new(class)
+            }
+        }
+        impl MutableView for $m<'_> {
+            type Borrowed<'a> = $m<'a>;
+            fn borrow_mut(class: &mut UnityClass) -> Result<Self::Borrowed<'_>> {
+                $m::new(class)
             }
         }
         impl UnityView for $r<'_> {

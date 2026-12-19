@@ -113,6 +113,7 @@ pub(super) fn decode(
     id: ObjectId,
     cid: i32,
     streams: &Streams,
+    audio_format: crate::cli::AudioFormat,
 ) -> Result<Option<Artifact<'static>>> {
     let view = env.snapshot();
     let resolver = Resources(env, id, streams);
@@ -121,6 +122,11 @@ pub(super) fn decode(
         ensure!(c.class_id.0 == TEXTURE_2D, "expected Texture2D");
         Ok(Texture2D::from_class(c)?
             .with_version(version(env, target)?)?
+            .with_platform(
+                env.source(target.source())?
+                    .serialized_file(target.file()?.1)?
+                    .target_platform(),
+            )
             .decode_to_image(Some(&Resources(env, target, streams)))?)
     };
     let artifact = match cid {
@@ -138,10 +144,17 @@ pub(super) fn decode(
                             .with_context(|| format!("missing sprite texture {p:?}"))?,
                     )
                 };
-                rd.crop(
-                    &resolve(rd.texture)?,
-                    rd.alpha_texture.map(resolve).transpose()?.as_ref(),
-                )?
+                let main = resolve(rd.texture)?;
+                let alpha = rd.alpha_texture.map(resolve).transpose()?;
+                sprite.decode_to_image(atlas.as_ref().map(|(_, atlas)| atlas), |pointer| {
+                    if pointer == rd.texture {
+                        Ok(&main)
+                    } else {
+                        alpha
+                            .as_ref()
+                            .ok_or_else(|| UnityAssetError::not_found("alpha texture"))
+                    }
+                })?
             };
             Artifact {
                 extension: "png",
@@ -168,11 +181,53 @@ pub(super) fn decode(
             let payload = bytes.to_vec();
             Artifact::bytes(ext, Status::Decoded, payload)
         }
+        48 => Artifact::bytes(
+            "shader",
+            Status::Decoded,
+            unity_asset_decode::shader::Shader::from_class(view.get_object(id)?)?
+                .export_shaderlab()?,
+        ),
+        128 => {
+            let font = unity_asset_decode::font::Font::from_class(view.get_object(id)?)?;
+            ensure!(!font.data.is_empty(), "font has no embedded data");
+            Artifact::bytes(font.extension(), Status::Decoded, font.data)
+        }
+        329 => {
+            let video = unity_asset_decode::video::VideoClip::from_class(view.get_object(id)?)?;
+            let data = video.data(Some(&resolver))?;
+            let ext = match video.extension(&data) {
+                "mp4" => "mp4",
+                "webm" => "webm",
+                "ogv" => "ogv",
+                "mov" => "mov",
+                "avi" => "avi",
+                _ => "bin",
+            };
+            let payload = data.into_owned();
+            Artifact::bytes(ext, Status::Decoded, payload)
+        }
+        114 | 1 => Artifact::bytes(
+            "json",
+            Status::Decoded,
+            serde_json::to_vec_pretty(view.get_object(id)?.properties())?,
+        ),
         AUDIO_CLIP => {
             let clip = AudioClip::from_class(view.get_object(id)?)?;
             let data = clip.data(Some(&resolver))?;
             let container = sniff_audio_container(&data);
-            match decode_audio(&data, clip.subsound_index as usize) {
+            use unity_asset_decode::audio::{Fsb5Codec, extract_fsb5, extract_fsb5_vorbis_ogg};
+            let index = clip.subsound_index as usize;
+            if audio_format == crate::cli::AudioFormat::Ogg
+                && container == AudioContainer::Fsb5
+                && extract_fsb5(&data, index)?.codec == Fsb5Codec::Vorbis
+            {
+                return Ok(Some(Artifact::bytes(
+                    "ogg",
+                    Status::Decoded,
+                    extract_fsb5_vorbis_ogg(&data, index)?,
+                )));
+            }
+            match decode_audio(&data, index) {
                 Ok(decoded) => {
                     Artifact::bytes("wav", Status::Decoded, decoded.to_wav(WavFormat::Pcm16)?)
                 }

@@ -24,6 +24,17 @@ pub struct ContainerMatch {
     pub asset: Option<ObjectId>,
     pub preload: Vec<ObjectId>,
 }
+impl ObjectView for Environment {
+    fn environment(&self) -> &Environment {
+        self
+    }
+    fn scanned_pptrs(&self, id: ObjectId) -> Result<Option<&[PPtr]>> {
+        let (source, index) = id.file()?;
+        self.source(source)?
+            .scan_pptrs(index, id.path_id(), self.options())
+            .map(Some)
+    }
+}
 impl ObjectView for SnapshotView<'_> {
     fn scanned_pptrs(&self, id: ObjectId) -> Result<Option<&[PPtr]>> {
         let (source, i) = id.file()?;
@@ -81,6 +92,12 @@ pub trait ObjectView {
                 .get(&file_index)
                 .is_some_and(|f| f.object(path_id).is_some()),
         })
+    }
+    fn get_typed<'a, T: typed::FromClass<'a>>(&'a self, id: ObjectId) -> Result<T>
+    where
+        Self: Sized,
+    {
+        T::from_class(self.get_object(id)?)
     }
     fn get_object(&self, id: ObjectId) -> Result<&UnityClass> {
         #[cfg(feature = "write")]

@@ -2,6 +2,12 @@
 
 This document records format quirks observed in UnityCN/Tuanjie projects so we can keep parsing/edit behavior predictable without hardcoding any project paths or bundling proprietary assets.
 
+## Reading encrypted bundles
+
+Enable the SDK unitycn feature and call `env.set_unitycn_key(Some(key))` before load_file, load_bytes or load_project. The same limits apply to nested bundles and sibling dependencies. Pass None to clear the key for subsequent loads. The low-level entry point is `BundleLimits::default().with_unitycn_key(key)`.
+
+The global CLI flag `--unitycn-key` accepts a UTF-8 string of exactly 16 bytes or a `hex:` prefix and 32 hex digits. A missing or invalid key fails bundle loading. Export resume settings include a key fingerprint. BundleWriter removes encryption flags on save.
+
 ## Version Strings
 
 UnityCN/Tuanjie projects may use version strings like:

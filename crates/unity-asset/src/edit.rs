@@ -94,6 +94,13 @@ impl<'a> EditSession<'a> {
     pub fn finish(self) -> ChangeSet {
         self.changes
     }
+    pub fn edit_typed<T: typed::MutableView>(
+        &mut self,
+        id: ObjectId,
+        edit: impl FnOnce(&mut T::Borrowed<'_>) -> Result<()>,
+    ) -> Result<()> {
+        self.edit_object(id, |class| edit(&mut T::borrow_mut(class)?))
+    }
     pub fn edit_object(
         &mut self,
         id: ObjectId,

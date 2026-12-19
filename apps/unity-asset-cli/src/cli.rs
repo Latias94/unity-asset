@@ -11,6 +11,16 @@ pub struct Cli {
     /// External JSON registry, TPK file or AssetRipper InfoJson directory.
     #[arg(long, global = true)]
     pub typetree_registry: Vec<PathBuf>,
+    #[arg(long, global = true, value_name = "KEY")]
+    pub unitycn_key: Option<String>,
+    #[arg(long, global = true, value_name = "DIR")]
+    pub managed_dir: Option<PathBuf>,
+    #[arg(long, global = true, value_name = "FILE")]
+    pub il2cpp_metadata: Option<PathBuf>,
+    #[arg(long, global = true, value_name = "FILE", requires = "il2cpp_metadata")]
+    pub il2cpp_binary: Option<PathBuf>,
+    #[arg(long, global = true)]
+    pub no_builtin_tpk: bool,
     #[command(subcommand)]
     pub command: Command,
 }
@@ -76,8 +86,10 @@ pub enum Command {
     /// Write embedded type trees as a schema 2 JSON registry.
     #[command(name = "dump-typetree-registry")]
     DumpRegistry {
-        #[command(flatten)]
-        input: Input,
+        #[arg(value_name = "INPUT", conflicts_with = "input")]
+        path: Option<PathBuf>,
+        #[arg(short, long)]
+        input: Option<PathBuf>,
         #[arg(short, long)]
         output: PathBuf,
     },
@@ -89,6 +101,8 @@ pub enum Command {
     EditYaml(YamlEdit),
     /// Replace TextAsset.m_Script in a serialized file or bundle.
     EditTextAsset(TextEdit),
+    #[cfg(feature = "decode")]
+    EditTexture(TextureEdit),
 }
 #[derive(Clone, Copy, ValueEnum)]
 pub enum YamlFormat {
@@ -168,8 +182,35 @@ pub struct Stats {
     #[arg(long)]
     pub json: bool,
 }
+#[derive(Clone, Copy, ValueEnum, Debug, PartialEq, Eq, serde::Serialize)]
+pub enum AudioFormat {
+    Wav,
+    Ogg,
+}
+#[cfg(feature = "decode")]
+#[derive(Args)]
+pub struct TextureEdit {
+    #[command(flatten)]
+    pub input: Input,
+    #[arg(long, allow_negative_numbers = true)]
+    pub path_id: i64,
+    #[arg(long)]
+    pub image: PathBuf,
+    #[arg(long, value_name = "FMT")]
+    pub format: Option<String>,
+    #[arg(short, long)]
+    pub output: PathBuf,
+    #[arg(long, value_enum, default_value = "original")]
+    pub packer: Packer,
+    #[arg(long)]
+    pub verify: bool,
+}
 #[derive(Args)]
 pub struct Export {
+    #[arg(long, value_enum, default_value = "wav")]
+    pub audio_format: AudioFormat,
+    #[arg(long, requires = "decode")]
+    pub cascade: bool,
     #[command(flatten)]
     pub input: Input,
     #[arg(short, long)]

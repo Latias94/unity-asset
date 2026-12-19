@@ -48,6 +48,10 @@ serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 
+[[example]]
+name = "generate_typed_classes"
+required-features = ["builtin-tpk"]
+
 [package.metadata.docs.rs]
 features = ["write", "mmap", "builtin-tpk", "unitycn", "typetree-gen", "generated-classes"]
 rustdoc-args = ["--cfg", "docsrs"]

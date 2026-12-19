@@ -89,6 +89,8 @@ struct Record {
     dependencies: BTreeMap<PathBuf, String>,
     #[serde(default)]
     streams: BTreeMap<PathBuf, String>,
+    #[serde(default)]
+    related: Vec<PathBuf>,
     key: String,
     path_id: Option<i64>,
     class_id: Option<i32>,
@@ -135,8 +137,9 @@ fn registry_fingerprints(paths: &[PathBuf]) -> Result<Vec<(PathBuf, String)>> {
         for entry in fs::read_dir(if sub.is_dir() { sub } else { path })? {
             let p = entry?.path();
             if p.is_file()
-                && p.extension()
-                    .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+                && p.extension().is_some_and(|e| {
+                    e.eq_ignore_ascii_case("json") || e.eq_ignore_ascii_case("dll")
+                })
             {
                 files.insert(p);
             }
@@ -230,6 +233,7 @@ impl Batch<'_> {
             settings: self.settings.clone(),
             dependencies: BTreeMap::new(),
             streams: BTreeMap::new(),
+            related: vec![],
             key: String::new(),
             path_id: None,
             class_id: None,
@@ -249,22 +253,52 @@ impl Batch<'_> {
             }
             let mut names = PathAllocator::default();
             let opts = ReadOptions {
-                resolver: self.resolver.as_deref(),
+                resolver: self.resolver.schema.as_deref(),
+                use_builtin_tpk: self.resolver.builtin,
                 ..Default::default()
             };
-            for src in env.sources().iter().filter(|s| !s.is_dependency) {
+            let mut cascade = BTreeSet::new();
+            if self.args.cascade
+                && (self.args.class_id.is_empty() || self.args.class_id.contains(&1))
+            {
+                let graph = unity_asset::ObjectGraph::binary(&env)?;
+                for root in env.objects()? {
+                    if let ObjectId::Binary {
+                        source,
+                        file_index,
+                        path_id,
+                    } = root
+                        && env
+                            .source(source)?
+                            .serialized_file(file_index)?
+                            .object(path_id)
+                            .is_some_and(|handle| handle.info().class_id.0 == 1)
+                    {
+                        cascade.extend(graph.closure(&root));
+                    }
+                }
+            }
+            for src in env
+                .sources()
+                .iter()
+                .filter(|s| !s.is_dependency || !cascade.is_empty())
+            {
                 for (file_index, f) in src.serialized_files() {
                     for h in f.handles() {
                         let o = h.info();
                         let cid = o.class_id.0;
-                        if !self.args.class_id.is_empty() && !self.args.class_id.contains(&cid) {
-                            continue;
-                        }
                         let id = ObjectId::Binary {
                             source: src.id,
                             file_index,
                             path_id: o.path_id,
                         };
+                        if !cascade.contains(&id)
+                            && (src.is_dependency
+                                || !self.args.class_id.is_empty()
+                                    && !self.args.class_id.contains(&cid))
+                        {
+                            continue;
+                        }
                         let row = Record {
                             key: env.locator(id)?.to_string(),
                             path_id: Some(o.path_id.0),
@@ -281,11 +315,30 @@ impl Batch<'_> {
                             &name,
                             &format!("_{}_{}_{}", src.id.0, file_index, o.path_id),
                         );
+                        #[cfg(feature = "decode")]
+                        if self.args.decode && matches!(cid, 23 | 137) {
+                            let folder = dir.join(&stem);
+                            self.emit(&mut rows, row, &folder, "renderer", |_| {
+                                Ok(Artifact {
+                                    extension: "obj",
+                                    status: Status::Decoded,
+                                    reason: None,
+                                    save: Box::new(|path| {
+                                        let root = path.parent().context("renderer folder")?;
+                                        unity_asset::export_mesh_renderer(&env, id, root)?;
+                                        Ok(())
+                                    }),
+                                })
+                            });
+                            continue;
+                        }
                         self.emit(&mut rows, row, dir, &stem, |_row| {
                             #[cfg(feature = "decode")]
                             if self.args.decode {
                                 let streams = Default::default();
-                                if let Some(artifact) = media::decode(&env, id, cid, &streams)? {
+                                if let Some(artifact) =
+                                    media::decode(&env, id, cid, &streams, self.args.audio_format)?
+                                {
                                     for path in streams.into_inner() {
                                         _row.streams.insert(path.clone(), self.hash(&path)?);
                                     }
@@ -362,6 +415,9 @@ impl Batch<'_> {
                         .is_some_and(|root| path.canonicalize().is_ok_and(|p| p.starts_with(root)))
                         && self.hash(path).is_ok_and(|current| current == *hash)
                 })
+                && r.related
+                    .iter()
+                    .all(|path| path.parent() == Some(dir) && path.is_file())
                 && r.output
                     .as_ref()
                     .and_then(|path| path.file_stem())
@@ -388,6 +444,49 @@ impl Batch<'_> {
                         });
                     let result = (|| -> Result<()> {
                         ensure!(path != self.manifest, "output collides with manifest");
+                        if matches!(row.class_id, Some(23 | 137)) && artifact.extension == "obj" {
+                            let parent = dir.parent().context("renderer output parent")?;
+                            fs::create_dir_all(parent)?;
+                            ensure!(
+                                !parent.is_symlink() && !dir.is_symlink(),
+                                "refusing symlink output"
+                            );
+                            let stage = parent.join(format!(
+                                ".renderer-{}-{}",
+                                std::process::id(),
+                                dir.file_name().unwrap().to_string_lossy()
+                            ));
+                            fs::create_dir(&stage)?;
+                            let result = (|| -> Result<()> {
+                                (artifact.save)(&stage.join("renderer.obj"))?;
+                                let files =
+                                    fs::read_dir(&stage)?.collect::<std::io::Result<Vec<_>>>()?;
+                                for file in &files {
+                                    let dest = dir.join(file.file_name());
+                                    ensure!(
+                                        dest != self.manifest
+                                            && !dest.is_symlink()
+                                            && (replace || !dest.exists()),
+                                        "renderer output collision"
+                                    );
+                                    if dest != path {
+                                        row.related.push(dest);
+                                    }
+                                }
+                                if !dir.exists() {
+                                    fs::rename(&stage, dir)?;
+                                } else {
+                                    for file in files {
+                                        fs::rename(file.path(), dir.join(file.file_name()))?;
+                                    }
+                                }
+                                Ok(())
+                            })();
+                            if stage.exists() {
+                                let _ = fs::remove_dir_all(stage);
+                            }
+                            return result;
+                        }
                         publish(&path, replace, artifact.save)
                     })();
                     if let Err(e) = result {
@@ -456,7 +555,22 @@ pub fn run(args: Export, jobs: usize, resolver: Resolver, registries: &[PathBuf]
         inputs.push((path, args.output.join(dir)));
     }
     let registry = registry_fingerprints(registries)?;
-    let settings = serde_json::to_vec(&(env!("CARGO_PKG_VERSION"), args.decode, &registry))?;
+    let assembly_inputs = registry_fingerprints(&resolver.inputs)?;
+    let key_hash = resolver
+        .limits
+        .unitycn_key
+        .map(|key| checksum(&key[..]))
+        .transpose()?;
+    let settings = serde_json::to_vec(&(
+        env!("CARGO_PKG_VERSION"),
+        args.decode,
+        &registry,
+        assembly_inputs,
+        key_hash,
+        resolver.builtin,
+        args.audio_format,
+        args.cascade,
+    ))?;
     let settings = checksum(&settings[..])?;
     let mut batch = Batch {
         args: &args,
