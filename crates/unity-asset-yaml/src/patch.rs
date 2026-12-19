@@ -1,0 +1,182 @@
+//! Deferred source splicing. Only explicitly edited entries need a tree walk.
+
+use crate::{NodeKind, StructureStyle, UnityValue, YamlDocument, YamlEntry, YamlNode, emit, parse};
+use indexmap::IndexMap;
+use std::ops::Range;
+
+pub struct PatchWriter<'a> {
+    source: &'a str,
+    out: String,
+    cursor: usize,
+}
+
+impl<'a> PatchWriter<'a> {
+    pub fn write(doc: &'a YamlDocument) -> String {
+        let mut writer = Self {
+            source: doc.source(),
+            out: String::with_capacity(doc.source().len()),
+            cursor: 0,
+        };
+        let header = doc.header();
+        if header.has_bom {
+            writer.out.push('\u{feff}');
+        }
+        writer.out.push_str(header.preamble);
+        let nl = doc.line_ending;
+        if doc.source().is_empty() && !doc.entries().is_empty() {
+            writer.out.push_str(&emit::preamble(nl));
+        }
+        for entry in doc.entries() {
+            if entry.root.is_none() {
+                if !writer.out.is_empty() && !writer.out.ends_with(['\r', '\n', '\u{feff}']) {
+                    writer.out.push_str(nl.as_str());
+                }
+                writer.out.push_str(&emit::entry(entry, nl));
+            } else if !entry.is_dirty() {
+                writer
+                    .out
+                    .push_str(&writer.source[entry.source_range.clone()]);
+            } else {
+                writer.edited(entry, nl);
+            }
+        }
+        writer.out
+    }
+    fn edited(&mut self, entry: &YamlEntry, ending: crate::LineEnding) {
+        let start = self.out.len();
+        self.cursor = entry.source_range.start;
+        let renamed = entry.wrapped
+            && entry
+                .root
+                .as_ref()
+                .and_then(|n| n.get(&entry.class.class_name))
+                .is_none();
+        if entry
+            .header
+            .as_ref()
+            .is_some_and(|h| h.class_id != entry.class.class_id)
+        {
+            self.out.push_str(&emit::entry(entry, ending));
+            return;
+        }
+        let fields = entry.properties_node().and_then(YamlNode::fields).unwrap();
+        if !renamed && self.mapping(fields, entry.class.properties()) {
+            self.out
+                .push_str(&self.source[self.cursor..entry.source_range.end]);
+        } else {
+            // A structural change invalidates earlier splices in this entry only.
+            self.out.truncate(start);
+            self.out
+                .push_str(&self.source[entry.source_range.start..entry.body_offset]);
+            self.out.push_str(&emit::body(entry, ending));
+        }
+    }
+    fn mapping(
+        &mut self,
+        fields: &[(YamlNode, YamlNode)],
+        map: &IndexMap<String, UnityValue>,
+    ) -> bool {
+        if fields.len() == map.len()
+            && fields
+                .iter()
+                .zip(map.keys())
+                .all(|((key, _), name)| key.text() == Some(name))
+        {
+            return fields
+                .iter()
+                .zip(map.values())
+                .all(|((_, node), value)| self.value(node, value, false));
+        }
+        // Keep all shadowed occurrences verbatim. The projection exposes the last.
+        let last: IndexMap<_, _> = fields.iter().map(|(k, v)| (k.text().unwrap(), v)).collect();
+        if !last.keys().copied().eq(map.keys().map(String::as_str)) {
+            return false;
+        }
+        fields.iter().all(|(key, node)| {
+            let name = key.text().unwrap();
+            last[name].span != node.span || self.value(node, &map[name], false)
+        })
+    }
+    fn value(&mut self, node: &YamlNode, value: &UnityValue, flow_item: bool) -> bool {
+        match (&node.kind, value) {
+            (NodeKind::Scalar { style, value: text }, _) => {
+                let unchanged = match (parse::resolved(text, *style), value) {
+                    (Some(UnityValue::Float(a)), UnityValue::Float(b)) => {
+                        a.to_bits() == b.to_bits()
+                    }
+                    (None, UnityValue::String(s)) => s == text,
+                    (None, _) => false,
+                    (Some(original), _) => &original == value,
+                };
+                if unchanged {
+                    return true;
+                }
+            }
+            (NodeKind::Mapping { fields, style }, UnityValue::Object(map)) => {
+                let checkpoint = (self.cursor, self.out.len());
+                if self.mapping(fields, map) {
+                    return true;
+                }
+                if *style != StructureStyle::Flow {
+                    return false;
+                }
+                self.cursor = checkpoint.0;
+                self.out.truncate(checkpoint.1);
+            }
+            (NodeKind::Sequence { items, style }, UnityValue::Array(values))
+                if items.len() == values.len() =>
+            {
+                return items
+                    .iter()
+                    .zip(values)
+                    .all(|(item, v)| self.value(item, v, *style == StructureStyle::Flow));
+            }
+            (
+                NodeKind::Mapping {
+                    style: StructureStyle::Block,
+                    ..
+                }
+                | NodeKind::Sequence {
+                    style: StructureStyle::Block,
+                    ..
+                },
+                _,
+            ) => return false,
+            _ => {}
+        }
+        let mut text = if flow_item && value.is_null() {
+            "null".into()
+        } else {
+            emit::flow(value)
+        };
+        if let NodeKind::Scalar { style, .. } = &node.kind {
+            if style.is_folded() || style.is_literal() {
+                let header = node
+                    .raw(self.source)
+                    .split(['\r', '\n'])
+                    .next()
+                    .unwrap_or_default();
+                if let Some(comment) = header.find('#') {
+                    text.push_str(&header[header[..comment].trim_end().len()..]);
+                }
+            }
+        }
+        self.replace(node.span.clone(), &text)
+    }
+    fn replace(&mut self, span: Range<usize>, text: &str) -> bool {
+        if span.start < self.cursor {
+            return false;
+        }
+        self.out.push_str(&self.source[self.cursor..span.start]);
+        if span.is_empty() && !text.is_empty() {
+            // A set-like flow map such as {key, other: 2} has no colon.
+            if !self.source[..span.start].ends_with([':', '-']) {
+                self.out.push(':');
+            }
+            self.out.push(' ');
+        }
+        self.out.push_str(text);
+        self.cursor = span.end;
+        true
+    }
+}

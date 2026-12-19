@@ -1,0 +1,266 @@
+//! Owned source, immutable original syntax and editable Unity projections.
+
+use crate::{
+    ClassId, DocumentHeader, FileHeader, LineEnding, PathId, Result, UnityAssetError, UnityClass,
+    UnityValue, YamlNode, YamlWarning, header, parse, patch::PatchWriter,
+};
+use std::{fs, ops::Range, path::Path, str::FromStr};
+use unity_asset_core::class_name;
+
+#[derive(Debug, Clone)]
+pub struct YamlEntry {
+    pub header: Option<DocumentHeader>,
+    pub class: UnityClass,
+    pub stripped: bool,
+    pub anchor: PathId,
+    pub extra_header: String,
+    pub source_range: Range<usize>,
+    pub root: Option<YamlNode>,
+    pub(crate) body_offset: usize,
+    pub(crate) wrapped: bool,
+    pub(crate) dirty: bool,
+}
+
+impl YamlEntry {
+    pub fn new(anchor: impl Into<PathId>, class: UnityClass) -> Self {
+        Self {
+            header: None,
+            class,
+            anchor: anchor.into(),
+            stripped: false,
+            extra_header: String::new(),
+            source_range: 0..0,
+            root: None,
+            body_offset: 0,
+            wrapped: true,
+            dirty: true,
+        }
+    }
+    pub fn with_stripped(mut self, stripped: bool) -> Self {
+        self.stripped = stripped;
+        self
+    }
+
+    fn load(
+        source: &str,
+        section: header::Section<'_>,
+        warnings: &mut Vec<YamlWarning>,
+    ) -> Result<Self> {
+        let root = parse::tree(source, &section)?;
+        let fields = root.fields().ok_or_else(|| {
+            UnityAssetError::format(format!("expected Unity mapping at line {}", root.line))
+        })?;
+        let candidate = match fields {
+            [(key, value)] if value.fields().is_some() => key.text(),
+            _ => None,
+        };
+        let wrapper = parse::class_wrapper(&section, candidate)?;
+        let (id, name) = wrapper.unwrap_or_else(|| (ClassId(0), class_name(0).unwrap_or("Object")));
+        let header = section.header;
+        let properties = if wrapper.is_some() {
+            &fields[0].1
+        } else {
+            &root
+        };
+        let UnityValue::Object(map) = properties.project(warnings) else {
+            unreachable!()
+        };
+        Ok(Self {
+            class: UnityClass::with_properties(id, name, *map),
+            wrapped: wrapper.is_some(),
+            anchor: header.as_ref().map_or(PathId::NULL, |h| h.file_id),
+            stripped: header.as_ref().is_some_and(|h| h.stripped),
+            extra_header: header
+                .as_ref()
+                .map(|h| source[h.extra.clone()].to_owned())
+                .unwrap_or_default(),
+            header,
+            source_range: section.range,
+            body_offset: section.body_offset,
+            root: Some(root),
+            dirty: false,
+        })
+    }
+
+    /// The original syntax remains stable across edits, including removal of fields.
+    pub fn properties_node(&self) -> Option<&YamlNode> {
+        let root = self.root.as_ref()?;
+        if self.wrapped {
+            Some(&root.fields()?.first()?.1)
+        } else {
+            Some(root)
+        }
+    }
+    pub fn field_span(&self, path: &str) -> Option<Range<usize>> {
+        Some(self.properties_node()?.get_path(path)?.span.clone())
+    }
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct YamlDocument {
+    source: String,
+    preamble: Range<usize>,
+    entries: Vec<YamlEntry>,
+    warnings: Vec<YamlWarning>,
+    pub has_bom: bool,
+    pub line_ending: LineEnding,
+}
+
+impl YamlDocument {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn parse(source: &str) -> Result<Self> {
+        Self::from_string(source.to_owned())
+    }
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        Self::parse(std::str::from_utf8(bytes).map_err(|e| UnityAssetError::format(e.to_string()))?)
+    }
+    pub fn load(path: impl AsRef<Path>) -> Result<Self> {
+        Self::from_string(fs::read_to_string(path)?)
+    }
+    pub fn from_string(source: String) -> Result<Self> {
+        let (file, sections) = header::split(&source);
+        let start = if file.has_bom { 3 } else { 0 };
+        let mut warnings = Vec::new();
+        let entries = sections
+            .map(|s| YamlEntry::load(&source, s?, &mut warnings))
+            .collect::<Result<_>>()?;
+        Ok(Self {
+            has_bom: file.has_bom,
+            line_ending: file.line_ending,
+            preamble: start..start + file.preamble.len(),
+            source,
+            entries,
+            warnings,
+        })
+    }
+    pub fn header(&self) -> FileHeader<'_> {
+        FileHeader {
+            has_bom: self.has_bom,
+            line_ending: self.line_ending,
+            preamble: &self.source[self.preamble.clone()],
+        }
+    }
+    pub fn source(&self) -> &str {
+        &self.source
+    }
+    pub fn warnings(&self) -> &[YamlWarning] {
+        &self.warnings
+    }
+    pub fn entries(&self) -> &[YamlEntry] {
+        &self.entries
+    }
+    pub fn get(&self, id: impl Into<PathId>) -> Option<&YamlEntry> {
+        let id = id.into();
+        self.entries.iter().find(|entry| entry.anchor == id)
+    }
+    pub fn by_class_id(&self, id: impl Into<ClassId>) -> impl Iterator<Item = &YamlEntry> {
+        let id = id.into();
+        self.entries
+            .iter()
+            .filter(move |entry| entry.class.class_id == id)
+    }
+    pub fn by_class_name(&self, name: &str) -> impl Iterator<Item = &YamlEntry> {
+        self.entries
+            .iter()
+            .filter(move |entry| entry.class.class_name == name)
+    }
+    pub fn filter(
+        &self,
+        mut predicate: impl FnMut(&UnityClass) -> bool,
+    ) -> impl Iterator<Item = &YamlEntry> {
+        self.entries
+            .iter()
+            .filter(move |entry| predicate(&entry.class))
+    }
+    fn entry_mut(&mut self, id: PathId) -> Result<&mut YamlEntry> {
+        self.entries
+            .iter_mut()
+            .find(|entry| entry.anchor == id)
+            .ok_or_else(|| UnityAssetError::not_found(format!("anchor {id}")))
+    }
+    /// Insert or replace one top-level field. Keys are literal here, including dots.
+    pub fn set_field(
+        &mut self,
+        id: impl Into<PathId>,
+        key: impl Into<String>,
+        value: impl Into<UnityValue>,
+    ) -> Result<()> {
+        self.edit_entry(id, |class| class.set(key, value))
+    }
+    /// Replace an existing value by a core dot/index path. An empty path
+    /// segment addresses the empty key, as in "defines." in PlayerSettings.
+    pub fn set_path(
+        &mut self,
+        id: impl Into<PathId>,
+        path: &str,
+        value: impl Into<UnityValue>,
+    ) -> Result<()> {
+        let entry = self.entry_mut(id.into())?;
+        let mut parts = path.split('.');
+        let mut field = entry.class.get_path_mut(parts.next().unwrap_or_default());
+        for part in parts {
+            field = field.and_then(|v| {
+                if part.is_empty() {
+                    v.get_mut("")
+                } else {
+                    v.get_path_mut(part)
+                }
+            });
+        }
+        *field.ok_or_else(|| UnityAssetError::not_found(path))? = value.into();
+        entry.dirty = true;
+        Ok(())
+    }
+    /// Edits are compared against the original syntax once at write time, so
+    /// repeated and overlapping changes cannot leave stale patches behind.
+    pub fn edit_entry(
+        &mut self,
+        id: impl Into<PathId>,
+        edit: impl FnOnce(&mut UnityClass),
+    ) -> Result<()> {
+        let entry = self.entry_mut(id.into())?;
+        entry.dirty = true;
+        edit(&mut entry.class);
+        Ok(())
+    }
+    pub fn add_entry(&mut self, mut entry: YamlEntry) -> Result<()> {
+        if self.get(entry.anchor).is_some() {
+            return Err(UnityAssetError::conflict(format!(
+                "duplicate anchor {}",
+                entry.anchor
+            )));
+        }
+        // A cloned entry may carry ranges into a different source file.
+        entry.root = None;
+        entry.header = None;
+        entry.source_range = 0..0;
+        entry.body_offset = 0;
+        entry.wrapped = true;
+        entry.dirty = true;
+        self.entries.push(entry);
+        Ok(())
+    }
+    pub fn remove_entry(&mut self, id: impl Into<PathId>) -> Option<YamlEntry> {
+        let id = id.into();
+        let index = self.entries.iter().position(|e| e.anchor == id)?;
+        Some(self.entries.remove(index))
+    }
+    pub fn to_yaml_string(&self) -> String {
+        PatchWriter::write(self)
+    }
+    pub fn save(&self, path: impl AsRef<Path>) -> Result<()> {
+        Ok(fs::write(path, self.to_yaml_string())?)
+    }
+}
+
+impl FromStr for YamlDocument {
+    type Err = UnityAssetError;
+    fn from_str(s: &str) -> Result<Self> {
+        Self::parse(s)
+    }
+}

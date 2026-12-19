@@ -1,55 +1,39 @@
-//! Unity Asset YAML Parser
+//! Synchronous Unity YAML scanning, lossless loading and selective editing.
 //!
-//! YAML format support for Unity asset parsing, providing a robust and efficient
-//! Unity YAML loader based on the mature serde_yaml library.
+//! [YamlScanner::iter] yields one metadata record per object without building a tree.
+//! [YamlDocument] retains both the original syntax and an editable core projection.
+//! Untagged files with multiple keys expose the entire root mapping as properties
+//! at [PathId::NULL]. For duplicate keys the last occurrence wins in the projection,
+//! while the original tree retains every occurrence and [YamlDocument::warnings]
+//! reports their locations. Spans always refer to the input, even after edits.
 //!
-//! This crate provides parsing of Unity YAML files while maintaining exact
-//! compatibility with Unity's format.
-//!
-//! # Examples
+//! Scalar and flow edits splice the original source. Structural edits may regenerate
+//! the affected body, which can discard comments and shadowed keys in that body.
 //!
 //! ```rust
-//! use unity_asset_yaml::serde_unity_loader::SerdeUnityLoader;
-//!
-//! let loader = SerdeUnityLoader::new();
-//! let yaml = r#"
-//! GameObject:
-//!   m_Name: Player
-//!   m_IsActive: 1
-//! "#;
-//!
-//! let classes = loader.load_from_str(yaml)?;
-//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! use unity_asset_yaml::{PathId, YamlDocument};
+//! let source = "--- !u!1 &-7\nGameObject:\n  m_Name: Old # keep\n";
+//! let mut doc = YamlDocument::parse(source)?;
+//! doc.set_field(PathId(-7), "m_Name", "New")?;
+//! assert_eq!(doc.to_yaml_string(), source.replace("Old", "New"));
+//! # Ok::<(), unity_asset_yaml::UnityAssetError>(())
 //! ```
 
-// Re-export core types
+#![forbid(unsafe_code)]
+
+pub mod document;
+pub mod emit;
+pub mod header;
+pub mod parse;
+pub mod patch;
+pub mod scan;
+
+pub use document::{YamlDocument, YamlEntry};
+pub use granit_parser::{ScalarStyle, StructureStyle};
+pub use header::{DocumentHeader, FileHeader};
+pub use parse::{NodeKind, YamlNode, YamlWarning};
+pub use patch::PatchWriter;
+pub use scan::{ScannedEntry, ScannedRef, YamlScanner};
 pub use unity_asset_core::{
-    DocumentFormat, Result, UnityAssetError, UnityClass, UnityClassRegistry, UnityValue,
-    constants::*,
+    ClassId, Guid, LineEnding, PathId, Result, UnityAssetError, UnityClass, UnityValue, YamlRef,
 };
-
-// Core modules
-pub mod constants;
-pub mod python_like_api;
-pub mod serde_unity_loader;
-pub mod unity_yaml_serializer;
-pub mod yaml_document;
-
-// Re-export main types
-pub use serde_unity_loader::SerdeUnityLoader;
-pub use unity_yaml_serializer::UnityYamlSerializer;
-pub use yaml_document::YamlDocument;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_basic_functionality() {
-        // Test that we can create a serde loader
-        let _loader = SerdeUnityLoader::new();
-
-        // Test that we can create a YAML document
-        let _doc = YamlDocument::new();
-    }
-}
