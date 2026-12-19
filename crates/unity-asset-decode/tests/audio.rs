@@ -1,5 +1,60 @@
 #![cfg(feature = "audio")]
+use indexmap::IndexMap;
+use unity_asset_core::{UnityClass, UnityValue};
+use unity_asset_decode::StreamingInfo;
 use unity_asset_decode::audio::*;
+
+fn stream(offset: Option<u64>, size: Option<u64>, path: &str) -> UnityValue {
+    let mut value = IndexMap::new();
+    if let Some(offset) = offset {
+        value.insert("offset".into(), UnityValue::UInt(offset));
+    }
+    if let Some(size) = size {
+        value.insert("size".into(), UnityValue::UInt(size));
+    }
+    value.insert("path".into(), UnityValue::String(path.into()));
+    UnityValue::object(value)
+}
+
+fn clip_with_streams(resource: Option<UnityValue>, stream_data: Option<UnityValue>) -> AudioClip {
+    let mut class = UnityClass::new(83, "AudioClip");
+    if let Some(resource) = resource {
+        class.set("m_Resource", resource);
+    }
+    if let Some(stream_data) = stream_data {
+        class.set("m_StreamData", stream_data);
+    }
+    class.set("m_AudioData", UnityValue::Bytes(vec![1, 2, 3]));
+    AudioClip::from_class(&class).unwrap()
+}
+
+#[test]
+fn audio_stream_selection_uses_fallback_only_for_empty_resource() {
+    let fallback = stream(Some(4), Some(3), "fallback.resS");
+    let clip = clip_with_streams(Some(stream(Some(0), Some(0), "")), Some(fallback.clone()));
+    assert_eq!(
+        clip.resource,
+        StreamingInfo::parse(Some(&fallback)).unwrap()
+    );
+
+    let primary = stream(Some(1), Some(2), "primary.resS");
+    let clip = clip_with_streams(Some(primary.clone()), Some(fallback));
+    assert_eq!(clip.resource, StreamingInfo::parse(Some(&primary)).unwrap());
+
+    let clip = clip_with_streams(None, None);
+    assert_eq!(&*clip.data(None).unwrap(), &[1, 2, 3]);
+}
+
+#[test]
+fn invalid_named_audio_streams_report_size_and_range_errors() {
+    let mut class = UnityClass::new(83, "AudioClip");
+    class.set("m_Resource", stream(Some(0), None, "audio.resS"));
+    assert!(AudioClip::from_class(&class).is_err());
+
+    let mut class = UnityClass::new(83, "AudioClip");
+    class.set("m_Resource", stream(Some(u64::MAX), Some(1), "audio.resS"));
+    assert!(AudioClip::from_class(&class).is_err());
+}
 
 fn bank(version: u32, mode: u32, count: u32, headers: &[u8], names: &[u8], data: &[u8]) -> Vec<u8> {
     let mut out = b"FSB5".to_vec();

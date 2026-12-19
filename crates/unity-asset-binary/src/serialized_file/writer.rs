@@ -3,10 +3,45 @@ use crate::{
     BinaryWriter, Endian, Error, Result, add, io::aligned, narrow, typetree::SchemaCoverage,
 };
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     io::{Cursor, Seek, Write},
 };
 use unity_asset_core::{PathId, UnityClass, UnityValue};
+
+pub fn allocate_external_file_id(
+    version: u32,
+    externals: &mut Vec<FileIdentifier>,
+    candidate: &FileIdentifier,
+) -> Result<i32> {
+    if candidate.temp_empty.as_bytes().contains(&0) || candidate.path.as_bytes().contains(&0) {
+        return Err(Error::format("external identifier contains embedded NUL"));
+    }
+    if version < 5
+        && (!candidate.guid.is_zero() || candidate.type_ != 0 || !candidate.temp_empty.is_empty())
+    {
+        return Err(Error::format(format!(
+            "SerializedFile v{version} cannot represent external GUID, type, or temp_empty"
+        )));
+    }
+    if version == 5 && !candidate.temp_empty.is_empty() {
+        return Err(Error::format(
+            "SerializedFile v5 cannot represent external temp_empty",
+        ));
+    }
+    if let Some(index) = externals.iter().position(|existing| {
+        existing.temp_empty == candidate.temp_empty
+            && existing.guid == candidate.guid
+            && existing.type_ == candidate.type_
+            && existing.path == candidate.path
+    }) {
+        return i32::try_from(index + 1)
+            .map_err(|_| Error::invalid_data("external file ID exceeds i32"));
+    }
+    let id = i32::try_from(externals.len() + 1)
+        .map_err(|_| Error::invalid_data("external file ID exceeds i32"))?;
+    externals.push(candidate.clone());
+    Ok(id)
+}
 #[derive(Default)]
 pub struct SerializedFileEdits {
     objects: HashMap<PathId, Vec<u8>>,
@@ -154,28 +189,23 @@ impl SerializedFileWriter {
             data_len = aligned(add(data_len, n)?, 8)?;
         }
         m.seek(file.external_range.end)?;
-        let mut seen: HashSet<_> = file
-            .externals
-            .iter()
-            .map(|e| (e.guid, e.type_, e.path.as_str()))
-            .collect();
-        let mut count = file.externals.len();
+        let mut externals = file.externals.clone();
         for e in &edits.additional {
-            if seen.insert((e.guid, e.type_, &e.path)) {
-                count += 1;
-                if v >= 6 {
-                    m.cstring(&e.temp_empty)?
-                }
-                if v >= 5 {
-                    m.write(&e.guid.0)?;
-                    m.i32(e.type_)?
-                }
-                m.cstring(&e.path)?
+            allocate_external_file_id(v, &mut externals, e)?;
+        }
+        for e in externals.iter().skip(file.externals.len()) {
+            if v >= 6 {
+                m.cstring(&e.temp_empty)?
             }
+            if v >= 5 {
+                m.write(&e.guid.0)?;
+                m.i32(e.type_)?
+            }
+            m.cstring(&e.path)?
         }
         m.write(&meta[file.external_range.end..])?;
         m.seek(file.external_range.start)?;
-        m.u32(narrow(count)?)?;
+        m.u32(narrow(externals.len())?)?;
         let metadata = m.into_bytes();
         let header_len = if v < 9 { 16 } else { h.metadata.start };
         let offset = if v < 9 {
@@ -218,5 +248,50 @@ impl SerializedFileWriter {
             w.write(&metadata)?
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use unity_asset_core::Guid;
+
+    fn external(path: &str, guid: u8, type_: i32, temp_empty: &str) -> FileIdentifier {
+        FileIdentifier {
+            path: path.into(),
+            guid: Guid([guid; 16]),
+            type_,
+            temp_empty: temp_empty.into(),
+        }
+    }
+
+    #[test]
+    fn reuses_lowest_exact_external_id_and_preserves_order() {
+        let first = external("shared", 1, 0, "a");
+        let mut table = vec![first.clone(), external("other", 2, 0, "b"), first.clone()];
+        assert_eq!(allocate_external_file_id(6, &mut table, &first).unwrap(), 1);
+        let added = external("new", 3, 4, "c");
+        assert_eq!(allocate_external_file_id(6, &mut table, &added).unwrap(), 4);
+        assert_eq!(table[3], added);
+    }
+
+    #[test]
+    fn temp_empty_participates_in_matching() {
+        let mut table = vec![external("same", 1, 0, "one")];
+        let different = external("same", 1, 0, "two");
+        assert_eq!(
+            allocate_external_file_id(6, &mut table, &different).unwrap(),
+            2
+        );
+    }
+
+    #[test]
+    fn rejects_unrepresentable_versions_and_nuls() {
+        let mut table = Vec::new();
+        assert!(allocate_external_file_id(4, &mut table, &external("a", 1, 0, "")).is_err());
+        assert!(allocate_external_file_id(4, &mut table, &external("a", 0, 1, "")).is_err());
+        assert!(allocate_external_file_id(5, &mut table, &external("a", 0, 0, "x")).is_err());
+        assert!(allocate_external_file_id(6, &mut table, &external("a\0b", 0, 0, "")).is_err());
+        assert!(allocate_external_file_id(6, &mut table, &external("a", 0, 0, "x\0")).is_err());
     }
 }

@@ -1,6 +1,8 @@
 //! Source-relative granit events and an ordered concrete syntax tree.
 
-use crate::{Result, ScalarStyle, StructureStyle, UnityAssetError, UnityValue, header::Section};
+use crate::{
+    Result, ScalarStyle, StructureStyle, UnityAssetError, UnityValue, YamlLimits, header::Section,
+};
 use granit_parser::{Event, Parser};
 use indexmap::IndexMap;
 use std::ops::Range;
@@ -333,10 +335,11 @@ impl Frame {
     }
 }
 
-pub(crate) fn tree(source: &str, section: &Section<'_>) -> Result<YamlNode> {
+pub(crate) fn tree(source: &str, section: &Section<'_>, limits: YamlLimits) -> Result<YamlNode> {
     let mut stack = Vec::<Frame>::new();
     let mut root = None;
     let mut previous = section.body_offset;
+    let mut node_count = 0usize;
     for result in events(section) {
         let mut token = result?;
         normalize(
@@ -347,6 +350,26 @@ pub(crate) fn tree(source: &str, section: &Section<'_>) -> Result<YamlNode> {
         );
         let Token { event, span, line } = token;
         previous = span.end;
+        if !matches!(&event, Event::MappingEnd { .. } | Event::SequenceEnd { .. }) {
+            node_count = node_count
+                .checked_add(1)
+                .ok_or_else(|| UnityAssetError::invalid_data("YAML node count overflow"))?;
+            if node_count > limits.max_nodes {
+                return Err(UnityAssetError::limit_exceeded(
+                    "YAML nodes",
+                    node_count as u64,
+                    limits.max_nodes as u64,
+                ));
+            }
+            let depth = stack.len().saturating_add(1);
+            if depth > limits.max_depth {
+                return Err(UnityAssetError::limit_exceeded(
+                    "YAML depth",
+                    depth as u64,
+                    limits.max_depth as u64,
+                ));
+            }
+        }
         let node = match event {
             Event::Scalar { style, value, .. } => YamlNode {
                 span,

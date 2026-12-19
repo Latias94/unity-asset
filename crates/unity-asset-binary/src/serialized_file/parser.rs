@@ -101,6 +101,9 @@ impl SerializedFile {
             } else {
                 r.i32()?.into()
             });
+            if path_id.is_null() {
+                return Err(Error::invalid_data("object table contains null PathID"));
+            }
             if index.insert(path_id, i).is_some() {
                 return Err(Error::format("duplicate path ID"));
             }
@@ -240,5 +243,64 @@ impl SerializedFile {
             #[cfg(feature = "write")]
             external_range,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn serialized_file(path_id: i64) -> Vec<u8> {
+        let mut metadata = Vec::new();
+        metadata.extend(b"2022.3.1f1\0");
+        metadata.extend(19i32.to_le_bytes());
+        metadata.push(0);
+        metadata.extend(1u32.to_le_bytes());
+        metadata.extend(49i32.to_le_bytes());
+        metadata.push(0);
+        metadata.extend((-1i16).to_le_bytes());
+        metadata.extend([0; 16]);
+        metadata.extend(1u32.to_le_bytes());
+        while metadata.len() % 4 != 0 {
+            metadata.push(0);
+        }
+        metadata.extend(path_id.to_le_bytes());
+        metadata.extend(0u64.to_le_bytes());
+        metadata.extend(1u32.to_le_bytes());
+        metadata.extend(0i32.to_le_bytes());
+        metadata.extend(0u32.to_le_bytes());
+        metadata.extend(0u32.to_le_bytes());
+        metadata.extend(0u32.to_le_bytes());
+        metadata.extend(b"comment\0");
+        let data_offset = (48 + metadata.len()).next_multiple_of(16);
+        let file_size = data_offset + 1;
+        let mut output = Vec::new();
+        output.extend((metadata.len() as u32).to_be_bytes());
+        output.extend((file_size as u32).to_be_bytes());
+        output.extend(22u32.to_be_bytes());
+        output.extend((data_offset as u32).to_be_bytes());
+        output.extend([0, 0, 0, 0]);
+        output.extend((metadata.len() as u32).to_be_bytes());
+        output.extend((file_size as u64).to_be_bytes());
+        output.extend((data_offset as u64).to_be_bytes());
+        output.extend(0u64.to_be_bytes());
+        output.extend(metadata);
+        output.resize(data_offset, 0);
+        output.push(7);
+        output
+    }
+
+    #[test]
+    fn rejects_null_object_path_ids() {
+        let result = SerializedFile::from_bytes(serialized_file(0));
+        assert!(result.is_err(), "{result:?}");
+    }
+
+    #[test]
+    fn accepts_negative_minimum_object_path_id() {
+        let result = SerializedFile::from_bytes(serialized_file(i64::MIN));
+        assert!(result.is_ok(), "{result:?}");
+        let file = result.unwrap();
+        assert_eq!(file.objects()[0].path_id, PathId(i64::MIN));
     }
 }

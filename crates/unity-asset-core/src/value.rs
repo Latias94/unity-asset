@@ -443,7 +443,7 @@ impl<'de> Deserialize<'de> for UnityValue {
                 self,
                 mut seq: A,
             ) -> Result<Self::Value, A::Error> {
-                let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+                let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(4096));
                 while let Some(elem) = seq.next_element()? {
                     out.push(elem);
                 }
@@ -454,7 +454,7 @@ impl<'de> Deserialize<'de> for UnityValue {
                 self,
                 mut map: A,
             ) -> Result<Self::Value, A::Error> {
-                let mut out = IndexMap::with_capacity(map.size_hint().unwrap_or(0));
+                let mut out = IndexMap::with_capacity(map.size_hint().unwrap_or(0).min(4096));
                 while let Some((k, v)) = map.next_entry::<String, UnityValue>()? {
                     out.insert(k, v);
                 }

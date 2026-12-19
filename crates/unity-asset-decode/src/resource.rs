@@ -25,7 +25,7 @@ impl StreamingInfo {
                 .as_u64()
                 .ok_or_else(|| Error::invalid_data(format!("invalid {key}"))),
         };
-        Ok(Self {
+        let info = Self {
             offset: number("offset", "m_Offset")?,
             size: number("size", "m_Size")?,
             path: v
@@ -34,7 +34,20 @@ impl StreamingInfo {
                 .and_then(UnityValue::as_str)
                 .unwrap_or_default()
                 .into(),
-        })
+        };
+        info.validate()?;
+        Ok(info)
+    }
+    pub fn select(primary: Option<&UnityValue>, fallback: Option<&UnityValue>) -> Result<Self> {
+        let primary = Self::parse(primary)?;
+        if !primary.is_empty_declaration() {
+            return Ok(primary);
+        }
+        let fallback = Self::parse(fallback)?;
+        if !fallback.is_empty_declaration() {
+            return Ok(fallback);
+        }
+        Ok(Self::default())
     }
     pub fn is_streamed(&self) -> bool {
         self.size != 0 && !self.path.is_empty()
@@ -47,6 +60,7 @@ impl StreamingInfo {
         if !self.is_streamed() {
             return Ok(Cow::Borrowed(inline));
         }
+        self.validate()?;
         let data = resolver
             .ok_or_else(|| Error::not_found(format!("missing resolver for {}", self.path)))?
             .resolve(self)?;
@@ -54,6 +68,22 @@ impl StreamingInfo {
             return Err(Error::invalid_data("incorrect resource length"));
         }
         Ok(Cow::Owned(data))
+    }
+    fn is_empty_declaration(&self) -> bool {
+        self.offset == 0 && self.size == 0 && self.path.is_empty()
+    }
+    fn validate(&self) -> Result<()> {
+        if !self.path.is_empty() {
+            if self.size == 0 {
+                return Err(Error::format(
+                    "streaming resource path requires a non-zero size",
+                ));
+            }
+            self.offset
+                .checked_add(self.size)
+                .ok_or_else(|| Error::format("streaming resource offset and size overflow"))?;
+        }
+        Ok(())
     }
     fn check(&self, len: u64) -> Result<()> {
         if self.offset > len || self.size > len - self.offset {
@@ -86,11 +116,8 @@ impl ResourceResolver for BundleResourceResolver<'_> {
             .bundle
             .find_resource_node(&info.path)?
             .ok_or_else(|| Error::not_found(&info.path))?;
-        info.check(self.bundle.nodes()[i].size as u64)?;
-        let bytes = self.bundle.node_bytes(i)?;
-        info.check(bytes.len() as u64)?;
-        let start = info.offset as usize;
-        Ok(bytes[start..start + info.size as usize].to_vec())
+        info.validate()?;
+        self.bundle.node_range(i, info.offset, info.size)
     }
 }
 
@@ -106,6 +133,7 @@ impl DirResourceResolver {
 }
 impl ResourceResolver for DirResourceResolver {
     fn resolve(&self, info: &StreamingInfo) -> Result<Vec<u8>> {
+        info.validate()?;
         let root = self.root.canonicalize()?;
         let path = if info.path.starts_with("archive:/") {
             basename(&info.path).to_owned()

@@ -67,7 +67,7 @@ impl AudioClip {
             frequency: field("m_Frequency")?,
             bits_per_sample: field("m_BitsPerSample")?,
             subsound_index: field("m_SubsoundIndex")?,
-            resource: StreamingInfo::parse(c.get("m_Resource").or_else(|| c.get("m_StreamData")))?,
+            resource: StreamingInfo::select(c.get("m_Resource"), c.get("m_StreamData"))?,
             audio_data: bytes(c.get("m_AudioData").or_else(|| c.get("m_Data")))?,
         })
     }

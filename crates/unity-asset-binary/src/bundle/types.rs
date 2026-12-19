@@ -34,6 +34,7 @@ pub struct BundleLimits {
     pub max_node_size: usize,
     pub max_blocks: usize,
     pub max_nodes: usize,
+    pub max_total_serialized_bytes: usize,
     /// A positive LRU budget retains at least the most recent block.
     pub cache_bytes: usize,
 }
@@ -44,6 +45,10 @@ impl std::fmt::Debug for BundleLimits {
             .field("max_node_size", &self.max_node_size)
             .field("max_blocks", &self.max_blocks)
             .field("max_nodes", &self.max_nodes)
+            .field(
+                "max_total_serialized_bytes",
+                &self.max_total_serialized_bytes,
+            )
             .field("cache_bytes", &self.cache_bytes)
             .finish_non_exhaustive()
     }
@@ -64,6 +69,7 @@ impl Default for BundleLimits {
             max_node_size: 2 << 30,
             max_blocks: 1 << 20,
             max_nodes: 1 << 20,
+            max_total_serialized_bytes: 2 << 30,
             cache_bytes: 128 << 20,
         }
     }
@@ -132,6 +138,57 @@ fn oversized_single_block_cache() -> Result<()> {
         assert_eq!(cache.items.len(), usize::from(cache_bytes > 0));
         assert_eq!(cache.used, if cache_bytes > 0 { 1024 } else { 0 });
     }
+    Ok(())
+}
+
+#[test]
+fn node_range_reads_only_the_requested_multi_block_span() -> Result<()> {
+    let bundle = AssetBundle {
+        #[cfg(feature = "unitycn")]
+        decryptor: None,
+        header: BundleHeader {
+            signature: "UnityFS".into(),
+            version: 6,
+            unity_version: String::new(),
+            unity_revision: String::new(),
+            flags: 0,
+            extra: 0,
+            hash: [0; 16],
+            crc: 0,
+        },
+        nodes: vec![DirectoryNode {
+            name: "data".into(),
+            flags: 0,
+            offset: 0,
+            size: 8,
+        }],
+        blocks: vec![
+            BlockInfo {
+                offset: 0,
+                uncompressed_size: 4,
+                compressed_size: 4,
+                flags: 0,
+                start: 0,
+                lock: Mutex::new(()),
+            },
+            BlockInfo {
+                offset: 4,
+                uncompressed_size: 4,
+                compressed_size: 4,
+                flags: 0,
+                start: 4,
+                lock: Mutex::new(()),
+            },
+        ],
+        data: DataView::from(vec![0, 1, 2, 3, 4, 5, 6, 7]),
+        cache: Mutex::default(),
+        limits: BundleLimits::default(),
+    };
+    assert_eq!(bundle.node_range(0, 2, 4)?, [2, 3, 4, 5]);
+    assert_eq!(bundle.node_range(0, 8, 0)?, Vec::<u8>::new());
+    assert!(bundle.node_range(0, 7, 2).is_err());
+    assert!(bundle.node_range(0, u64::MAX, 1).is_err());
+    assert!(bundle.node_range(1, 0, 1).is_err());
     Ok(())
 }
 #[derive(Debug)]
@@ -251,13 +308,40 @@ impl AssetBundle {
         Ok(bytes)
     }
     pub fn node_bytes(&self, i: usize) -> Result<Vec<u8>> {
-        let n = self
+        let size = self
+            .nodes
+            .get(i)
+            .map(|node| node.size)
+            .ok_or_else(|| Error::not_found("directory index"))?;
+        self.node_range(i, 0, size as u64)
+    }
+    pub fn node_range(&self, i: usize, offset: u64, size: u64) -> Result<Vec<u8>> {
+        let node = self
             .nodes
             .get(i)
             .ok_or_else(|| Error::not_found("directory index"))?;
-        check_limit("node size", n.size, self.limits.max_node_size)?;
+        let node_size = u64::try_from(node.size)
+            .map_err(|_| Error::invalid_data("directory node size exceeds u64"))?;
+        let end = offset
+            .checked_add(size)
+            .ok_or_else(|| Error::invalid_data("directory range overflow"))?;
+        if offset > node_size || end > node_size {
+            return Err(Error::out_of_bounds(
+                offset,
+                size,
+                node_size.saturating_sub(offset),
+            ));
+        }
+        let offset = usize::try_from(offset)
+            .map_err(|_| Error::invalid_data("directory range offset exceeds address space"))?;
+        let size = usize::try_from(size)
+            .map_err(|_| Error::invalid_data("directory range size exceeds address space"))?;
+        check_limit("node size", size, self.limits.max_node_size)?;
+        let start = add(node.offset, offset)?;
         let mut out = vec![];
-        self.visit_range(n.offset, n.size, |chunk| {
+        out.try_reserve_exact(size)
+            .map_err(|_| Error::invalid_data("cannot allocate directory range"))?;
+        self.visit_range(start, size, |chunk| {
             out.extend_from_slice(chunk);
             Ok(())
         })?;

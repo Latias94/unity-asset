@@ -1,7 +1,7 @@
 //! Borrowed file preamble and lazy, column-zero Unity document boundaries.
 
-use crate::{ClassId, LineEnding, PathId, Result, UnityAssetError};
-use std::ops::Range;
+use crate::{ClassId, LineEnding, PathId, Result, UnityAssetError, parse::YamlWarning};
+use std::{collections::HashMap, ops::Range};
 
 #[derive(Clone, Debug)]
 pub struct FileHeader<'a> {
@@ -74,6 +74,65 @@ pub fn split(source: &str) -> (FileHeader<'_>, Sections<'_>) {
             line,
         },
     )
+}
+
+fn canonical_anchor(id: &str) -> bool {
+    if id.is_empty() || id.starts_with('+') {
+        return false;
+    }
+    let digits = id.strip_prefix('-').unwrap_or(id);
+    !digits.is_empty()
+        && digits.bytes().all(|byte| byte.is_ascii_digit())
+        && (digits == "0" || !digits.starts_with('0'))
+        && id != "-0"
+        && id.parse::<i64>().is_ok()
+}
+
+pub fn anchor_diagnostics(source: &str) -> Vec<YamlWarning> {
+    let mut diagnostics = Vec::new();
+    let mut anchors = HashMap::<i64, usize>::new();
+    let mut offset = usize::from(source.starts_with('﻿')) * 3;
+    let mut line = 1;
+    while offset < source.len() {
+        let (text, next) = line_at(source, offset);
+        if let Some(tail) = marker(text)
+            && tail.starts_with("!u!")
+            && let Some(ampersand) = text.find('&')
+        {
+            let start = ampersand + 1;
+            let token = text[start..].trim_start();
+            let whitespace = text[start..].len() - token.len();
+            let id = token.split_whitespace().next().unwrap_or_default();
+            let span_start = offset + start + whitespace - usize::from(whitespace > 0);
+            let span_end = offset + start + whitespace + id.len();
+            let span = span_start..span_end;
+            if !canonical_anchor(id) {
+                diagnostics.push(YamlWarning {
+                    line,
+                    span: span.clone(),
+                    message: format!("non-canonical Unity anchor &{id}"),
+                });
+            }
+            if let Ok(value) = id.parse::<i64>()
+                && let Some(first_line) = anchors.insert(value, line)
+            {
+                diagnostics.push(YamlWarning {
+                    line,
+                    span,
+                    message: format!(
+                        "duplicate Unity anchor &{id}; first declared at line {first_line}"
+                    ),
+                });
+            }
+        }
+        offset = next;
+        line += 1;
+    }
+    diagnostics
+}
+
+pub fn validate_anchors(source: &str) -> Vec<YamlWarning> {
+    anchor_diagnostics(source)
 }
 
 fn marker(line: &str) -> Option<&str> {

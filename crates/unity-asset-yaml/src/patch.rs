@@ -1,6 +1,9 @@
 //! Deferred source splicing. Only explicitly edited entries need a tree walk.
 
-use crate::{NodeKind, StructureStyle, UnityValue, YamlDocument, YamlEntry, YamlNode, emit, parse};
+use crate::{
+    NodeKind, Result, StructureStyle, UnityAssetError, UnityValue, YamlDocument, YamlEntry,
+    YamlLimits, YamlNode, emit, parse,
+};
 use indexmap::IndexMap;
 use std::ops::Range;
 
@@ -15,14 +18,24 @@ pub struct PatchWriter<'a> {
     source: &'a str,
     out: String,
     cursor: usize,
+    limits: YamlLimits,
 }
 
 impl<'a> PatchWriter<'a> {
     pub fn write(doc: &'a YamlDocument) -> String {
+        Self::try_write(doc, YamlLimits::default())
+            .expect("YAML patch output exceeds configured limits")
+    }
+
+    pub fn try_write(doc: &'a YamlDocument, limits: YamlLimits) -> Result<String> {
+        for entry in doc.entries() {
+            emit::validate_entry(entry, limits)?;
+        }
         let mut writer = Self {
             source: doc.source(),
-            out: String::with_capacity(doc.source().len()),
+            out: String::with_capacity(doc.source().len().min(limits.max_output_bytes)),
             cursor: 0,
+            limits,
         };
         let header = doc.header();
         if header.has_bom {
@@ -38,18 +51,25 @@ impl<'a> PatchWriter<'a> {
                 if !writer.out.is_empty() && !writer.out.ends_with(['\r', '\n', '\u{feff}']) {
                     writer.out.push_str(nl.as_str());
                 }
-                writer.out.push_str(&emit::entry(entry, nl));
+                writer.out.push_str(&emit::try_entry(entry, nl, limits)?);
             } else if !entry.is_dirty() {
                 writer
                     .out
                     .push_str(&writer.source[entry.source_range.clone()]);
             } else {
-                writer.edited(entry, nl);
+                writer.edited(entry, nl)?;
+            }
+            if writer.out.len() > limits.max_output_bytes {
+                return Err(UnityAssetError::limit_exceeded(
+                    "YAML output bytes",
+                    writer.out.len() as u64,
+                    limits.max_output_bytes as u64,
+                ));
             }
         }
-        writer.out
+        Ok(writer.out)
     }
-    fn edited(&mut self, entry: &YamlEntry, ending: crate::LineEnding) {
+    fn edited(&mut self, entry: &YamlEntry, ending: crate::LineEnding) -> Result<()> {
         let start = self.out.len();
         self.cursor = entry.source_range.start;
         let renamed = entry.wrapped
@@ -63,8 +83,9 @@ impl<'a> PatchWriter<'a> {
             .as_ref()
             .is_some_and(|h| h.class_id != entry.class.class_id)
         {
-            self.out.push_str(&emit::entry(entry, ending));
-            return;
+            self.out
+                .push_str(&emit::try_entry(entry, ending, self.limits)?);
+            return Ok(());
         }
         let fields = entry.properties_node().and_then(YamlNode::fields).unwrap();
         if !renamed && self.mapping(fields, entry.class.properties()) {
@@ -75,8 +96,10 @@ impl<'a> PatchWriter<'a> {
             self.out.truncate(start);
             self.out
                 .push_str(&self.source[entry.source_range.start..entry.body_offset]);
-            self.out.push_str(&emit::body(entry, ending));
+            self.out
+                .push_str(&emit::try_body(entry, ending, self.limits)?);
         }
+        Ok(())
     }
     fn mapping(
         &mut self,

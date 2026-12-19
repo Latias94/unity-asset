@@ -1,9 +1,9 @@
 //! Unity block mappings, indentless sequences and compact flow values.
 
-use crate::{LineEnding, UnityValue, YamlEntry, YamlRef, parse::plain_value};
+use crate::{LineEnding, Result, UnityValue, YamlEntry, YamlLimits, YamlRef, parse::plain_value};
 use indexmap::IndexMap;
 use std::fmt::Write;
-use unity_asset_core::{UNITY_TAG_URI, UNITY_YAML_VERSION};
+use unity_asset_core::{UNITY_TAG_URI, UNITY_YAML_VERSION, UnityAssetError};
 
 pub fn preamble(ending: LineEnding) -> String {
     let (major, minor) = UNITY_YAML_VERSION;
@@ -125,6 +125,76 @@ fn compact(value: &UnityValue) -> bool {
     }
 }
 
+fn charge_node(nodes: &mut usize, depth: usize, limits: YamlLimits) -> Result<()> {
+    if depth > limits.max_depth {
+        return Err(UnityAssetError::limit_exceeded(
+            "YAML depth",
+            depth as u64,
+            limits.max_depth as u64,
+        ));
+    }
+    *nodes = nodes
+        .checked_add(1)
+        .ok_or_else(|| UnityAssetError::invalid_data("YAML node count overflow"))?;
+    if *nodes > limits.max_nodes {
+        return Err(UnityAssetError::limit_exceeded(
+            "YAML nodes",
+            *nodes as u64,
+            limits.max_nodes as u64,
+        ));
+    }
+    Ok(())
+}
+
+fn validate_value(
+    value: &UnityValue,
+    depth: usize,
+    nodes: &mut usize,
+    limits: YamlLimits,
+) -> Result<()> {
+    charge_node(nodes, depth, limits)?;
+    match value {
+        UnityValue::Object(map) => {
+            for item in map.values() {
+                charge_node(nodes, depth + 1, limits)?;
+                validate_value(item, depth + 1, nodes, limits)?;
+            }
+        }
+        UnityValue::Array(items) => {
+            for item in items {
+                validate_value(item, depth + 1, nodes, limits)?;
+            }
+        }
+        UnityValue::TypedArray(items) => {
+            for _ in 0..items.len() {
+                charge_node(nodes, depth + 1, limits)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_entry(entry: &YamlEntry, limits: YamlLimits) -> Result<()> {
+    let mut nodes = 0;
+    for value in entry.class.properties().values() {
+        charge_node(&mut nodes, 1, limits)?;
+        validate_value(value, 2, &mut nodes, limits)?;
+    }
+    Ok(())
+}
+
+fn checked_output(output: String, limits: YamlLimits) -> Result<String> {
+    if output.len() > limits.max_output_bytes {
+        return Err(UnityAssetError::limit_exceeded(
+            "YAML output bytes",
+            output.len() as u64,
+            limits.max_output_bytes as u64,
+        ));
+    }
+    Ok(output)
+}
+
 struct Emitter {
     out: String,
     nl: &'static str,
@@ -168,7 +238,7 @@ impl Emitter {
     }
 }
 
-pub(crate) fn body(entry: &YamlEntry, ending: LineEnding) -> String {
+fn render_body(entry: &YamlEntry, ending: LineEnding) -> String {
     let mut e = Emitter {
         out: String::new(),
         nl: ending.as_str(),
@@ -189,8 +259,7 @@ pub(crate) fn body(entry: &YamlEntry, ending: LineEnding) -> String {
     e.out
 }
 
-/// Canonical tagged Unity entry without file directives.
-pub fn entry(entry: &YamlEntry, ending: LineEnding) -> String {
+fn render_entry(entry: &YamlEntry, ending: LineEnding) -> String {
     let mut out = format!("--- !u!{} &{}", entry.class.class_id, entry.anchor);
     for word in entry
         .extra_header
@@ -204,6 +273,29 @@ pub fn entry(entry: &YamlEntry, ending: LineEnding) -> String {
         out.push_str(" stripped");
     }
     out.push_str(ending.as_str());
-    out.push_str(&body(entry, ending));
+    out.push_str(&render_body(entry, ending));
     out
+}
+
+pub(crate) fn try_body(
+    entry: &YamlEntry,
+    ending: LineEnding,
+    limits: YamlLimits,
+) -> Result<String> {
+    validate_entry(entry, limits)?;
+    checked_output(render_body(entry, ending), limits)
+}
+
+/// Canonical tagged Unity entry without file directives.
+pub fn entry(entry: &YamlEntry, ending: LineEnding) -> String {
+    try_entry(entry, ending, YamlLimits::default()).expect("YAML entry exceeds configured limits")
+}
+
+pub(crate) fn try_entry(
+    entry: &YamlEntry,
+    ending: LineEnding,
+    limits: YamlLimits,
+) -> Result<String> {
+    validate_entry(entry, limits)?;
+    checked_output(render_entry(entry, ending), limits)
 }

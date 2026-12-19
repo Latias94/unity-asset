@@ -90,9 +90,19 @@ impl TpkTypeTreeRegistry {
         let mut classes = HashMap::new();
         for _ in 0..check_limit("TPK classes", r.count(8)?, 65536)? {
             let id = r.i32()?;
+            if classes.contains_key(&id) {
+                return Err(Error::invalid_data(format!("duplicate TPK class ID {id}")));
+            }
             let mut history = BTreeMap::new();
+            let mut previous_version = None;
             for _ in 0..check_limit("TPK history", r.count(9)?, 65536)? {
                 let v = r.u64()?;
+                if previous_version.is_some_and(|previous| v <= previous) {
+                    return Err(Error::invalid_data(format!(
+                        "TPK class {id} version records are not strictly increasing"
+                    )));
+                }
+                previous_version = Some(v);
                 let mut roots = Roots::default();
                 if r.u8()? != 0 {
                     r.u32()?;
@@ -262,5 +272,111 @@ impl SchemaResolver for TpkTypeTreeRegistry {
             });
         root.map(|id| self.build(id).map(|t| ResolvedSchema::class(t, k)))
             .transpose()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type TpkClassEntry<'a> = (i32, &'a [(u64, Option<u16>)]);
+
+    fn tpk(classes: &[TpkClassEntry<'_>]) -> Vec<u8> {
+        let mut payload = Vec::new();
+        payload.extend(0u64.to_le_bytes());
+        payload.extend(0u32.to_le_bytes());
+        payload.extend((classes.len() as u32).to_le_bytes());
+        for &(class_id, history) in classes {
+            payload.extend(class_id.to_le_bytes());
+            payload.extend((history.len() as u32).to_le_bytes());
+            for &(version, root) in history {
+                payload.extend(version.to_le_bytes());
+                match root {
+                    Some(root) => {
+                        payload.push(1);
+                        payload.extend(0u32.to_le_bytes());
+                        payload.push(128);
+                        payload.extend(root.to_le_bytes());
+                    }
+                    None => payload.push(0),
+                }
+            }
+        }
+        payload.extend(0u32.to_le_bytes());
+        payload.extend(1u32.to_le_bytes());
+        payload.extend(0u16.to_le_bytes());
+        payload.extend(1u16.to_le_bytes());
+        payload.extend((-1i32).to_le_bytes());
+        payload.extend(1u16.to_le_bytes());
+        payload.push(0);
+        payload.extend(0u32.to_le_bytes());
+        payload.extend(0u16.to_le_bytes());
+        payload.extend(2u32.to_le_bytes());
+        for value in ["Root", "Base"] {
+            payload.push(value.len() as u8);
+            payload.extend(value.as_bytes());
+        }
+        let mut output = b"TPK*".to_vec();
+        output.extend([2, 0, 0, 0, 0, 0, 0, 0]);
+        output.extend((payload.len() as u32).to_le_bytes());
+        output.extend((payload.len() as u32).to_le_bytes());
+        output.extend(payload);
+        output
+    }
+
+    #[test]
+    fn rejects_duplicate_class_versions() {
+        let data = tpk(&[(1, &[(2, Some(0)), (2, None)])]);
+        let error = match TpkTypeTreeRegistry::from_bytes(&data) {
+            Ok(_) => panic!("duplicate version accepted"),
+            Err(error) => error,
+        };
+        assert!(
+            error.to_string().contains("strictly increasing"),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn rejects_out_of_order_class_versions() {
+        let data = tpk(&[(1, &[(3, Some(0)), (2, None)])]);
+        let error = match TpkTypeTreeRegistry::from_bytes(&data) {
+            Ok(_) => panic!("out-of-order version accepted"),
+            Err(error) => error,
+        };
+        assert!(
+            error.to_string().contains("strictly increasing"),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn rejects_duplicate_class_ids() {
+        let data = tpk(&[(1, &[(2, Some(0))]), (1, &[(3, Some(0))])]);
+        let error = match TpkTypeTreeRegistry::from_bytes(&data) {
+            Ok(_) => panic!("duplicate class ID accepted"),
+            Err(error) => error,
+        };
+        assert!(
+            error.to_string().contains("duplicate TPK class ID"),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn preserves_missing_class_tombstones() {
+        let data = tpk(&[(1, &[(2, Some(0)), (3, None)])]);
+        let registry =
+            TpkTypeTreeRegistry::from_bytes(&data).unwrap_or_else(|error| panic!("{error:?}"));
+        let history = registry.classes.get(&1).unwrap();
+        assert!(history.get(&2).unwrap().release.is_some());
+        assert!(history.get(&3).unwrap().release.is_none());
+    }
+
+    #[cfg(feature = "builtin-tpk")]
+    #[test]
+    fn builtin_tpk_loads_after_validation() {
+        let registry = TpkTypeTreeRegistry::builtin().unwrap();
+        assert!(!registry.class_ids().is_empty());
     }
 }

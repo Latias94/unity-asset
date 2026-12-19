@@ -33,7 +33,7 @@ pub struct ObjectInfo {
     #[cfg(feature = "write")]
     pub(super) entry: Range<usize>,
 }
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FileIdentifier {
     pub temp_empty: String,
     pub guid: Guid,

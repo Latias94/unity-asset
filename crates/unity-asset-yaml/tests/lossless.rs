@@ -1,7 +1,7 @@
 use std::{fs, path::Path};
 use unity_asset_yaml::{
     ClassId, LineEnding, NodeKind, PathId, StructureStyle, UnityValue as V, YamlDocument,
-    YamlScanner,
+    YamlLimits, YamlScanner,
 };
 
 fn fixture(file: &str) -> YamlDocument {
@@ -353,4 +353,51 @@ fn scanner_retracts_duplicate_field_subtrees() {
             unity_asset_yaml::YamlRef::from_unity_value(cls.get_path(&r.path).unwrap())
         );
     }
+}
+
+#[test]
+fn yaml_limits_cover_parse_and_output_paths() {
+    let source = "root:\n  nested:\n    value: 1\n";
+    assert!(
+        YamlDocument::parse_with_limits(
+            source,
+            YamlLimits {
+                max_depth: 1,
+                ..Default::default()
+            }
+        )
+        .is_err()
+    );
+    assert!(
+        YamlDocument::parse_with_limits(
+            source,
+            YamlLimits {
+                max_nodes: 2,
+                ..Default::default()
+            }
+        )
+        .is_err()
+    );
+
+    let doc = YamlDocument::parse("root: value\n").unwrap();
+    assert!(
+        doc.try_to_yaml_string(YamlLimits {
+            max_output_bytes: 2,
+            ..Default::default()
+        })
+        .is_err()
+    );
+}
+
+#[test]
+fn anchor_diagnostics_are_canonical_and_non_destructive() {
+    let source = "--- !u!1 &0\nGameObject: {}\n--- !u!1 &-0\nGameObject: {}\n--- !u!1 &0012\nGameObject: {}\n--- !u!1 &+12\nGameObject: {}\n--- !u!1 &12\nGameObject: {}\n";
+    let doc = YamlDocument::parse(source).unwrap();
+    let diagnostics = doc.anchor_diagnostics();
+    assert!(diagnostics.iter().any(|d| d.message.contains("&-0")));
+    assert!(diagnostics.iter().any(|d| d.message.contains("&0012")));
+    assert!(diagnostics.iter().any(|d| d.message.contains("&+12")));
+    assert!(diagnostics.iter().any(|d| d.message.contains("duplicate")));
+    assert_eq!(doc.to_yaml_string(), source);
+    assert!(unity_asset_yaml::anchor_diagnostics("fileFormatVersion: 2\n").is_empty());
 }

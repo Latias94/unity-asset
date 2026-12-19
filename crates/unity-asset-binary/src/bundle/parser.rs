@@ -128,6 +128,17 @@ impl AssetBundle {
                 name: info.cstring()?,
             })
         }
+        let mut total_serialized_bytes = 0usize;
+        for node in &nodes {
+            total_serialized_bytes = total_serialized_bytes
+                .checked_add(node.size)
+                .ok_or_else(|| Error::invalid_data("serialized node size overflow"))?;
+        }
+        check_limit(
+            "total serialized bytes",
+            total_serialized_bytes,
+            limits.max_total_serialized_bytes,
+        )?;
         Ok(Self {
             header,
             blocks,
@@ -194,6 +205,17 @@ impl AssetBundle {
                 size,
             })
         }
+        let mut total_serialized_bytes = 0usize;
+        for node in &nodes {
+            total_serialized_bytes = total_serialized_bytes
+                .checked_add(node.size)
+                .ok_or_else(|| Error::invalid_data("serialized node size overflow"))?;
+        }
+        check_limit(
+            "total serialized bytes",
+            total_serialized_bytes,
+            limits.max_total_serialized_bytes,
+        )?;
         let blocks = vec![BlockInfo {
             offset: 0,
             compressed_size: len,

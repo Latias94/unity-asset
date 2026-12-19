@@ -24,13 +24,15 @@
 pub mod document;
 pub mod emit;
 pub mod header;
+pub mod limits;
 pub mod parse;
 pub mod patch;
 pub mod scan;
 
 pub use document::{YamlDocument, YamlEntry};
 pub use granit_parser::{ScalarStyle, StructureStyle};
-pub use header::{DocumentHeader, FileHeader};
+pub use header::{DocumentHeader, FileHeader, anchor_diagnostics, validate_anchors};
+pub use limits::YamlLimits;
 pub use parse::{NodeKind, YamlNode, YamlWarning};
 pub use patch::PatchWriter;
 pub use scan::{ScannedEntry, ScannedRef, YamlScanner};

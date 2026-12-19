@@ -2,7 +2,7 @@
 
 use crate::{
     ClassId, DocumentHeader, FileHeader, LineEnding, PathId, Result, UnityAssetError, UnityClass,
-    UnityValue, YamlNode, YamlWarning, header, parse, patch::PatchWriter,
+    UnityValue, YamlLimits, YamlNode, YamlWarning, header, parse, patch::PatchWriter,
 };
 use std::{fs, ops::Range, path::Path, str::FromStr};
 use unity_asset_core::class_name;
@@ -45,8 +45,9 @@ impl YamlEntry {
         source: &str,
         section: header::Section<'_>,
         warnings: &mut Vec<YamlWarning>,
+        limits: YamlLimits,
     ) -> Result<Self> {
-        let root = parse::tree(source, &section)?;
+        let root = parse::tree(source, &section, limits)?;
         let fields = root.fields().ok_or_else(|| {
             UnityAssetError::format(format!("expected Unity mapping at line {}", root.line))
         })?;
@@ -114,20 +115,42 @@ impl YamlDocument {
         Self::default()
     }
     pub fn parse(source: &str) -> Result<Self> {
-        Self::from_string(source.to_owned())
+        Self::parse_with_limits(source, YamlLimits::default())
+    }
+    pub fn parse_with_limits(source: &str, limits: YamlLimits) -> Result<Self> {
+        Self::from_string_with_limits(source.to_owned(), limits)
     }
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
-        Self::parse(std::str::from_utf8(bytes).map_err(|e| UnityAssetError::format(e.to_string()))?)
+        Self::from_bytes_with_limits(bytes, YamlLimits::default())
+    }
+    pub fn from_bytes_with_limits(bytes: &[u8], limits: YamlLimits) -> Result<Self> {
+        Self::parse_with_limits(
+            std::str::from_utf8(bytes).map_err(|e| UnityAssetError::format(e.to_string()))?,
+            limits,
+        )
     }
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
-        Self::from_string(fs::read_to_string(path)?)
+        Self::load_with_limits(path, YamlLimits::default())
+    }
+    pub fn load_with_limits(path: impl AsRef<Path>, limits: YamlLimits) -> Result<Self> {
+        Self::from_string_with_limits(fs::read_to_string(path)?, limits)
     }
     pub fn from_string(source: String) -> Result<Self> {
+        Self::from_string_with_limits(source, YamlLimits::default())
+    }
+    pub fn from_string_with_limits(source: String, limits: YamlLimits) -> Result<Self> {
+        if source.len() > limits.max_output_bytes {
+            return Err(UnityAssetError::limit_exceeded(
+                "YAML input bytes",
+                source.len() as u64,
+                limits.max_output_bytes as u64,
+            ));
+        }
         let (file, sections) = header::split(&source);
         let start = if file.has_bom { 3 } else { 0 };
         let mut warnings = Vec::new();
         let entries = sections
-            .map(|s| YamlEntry::load(&source, s?, &mut warnings))
+            .map(|s| YamlEntry::load(&source, s?, &mut warnings, limits))
             .collect::<Result<_>>()?;
         Ok(Self {
             has_bom: file.has_bom,
@@ -150,6 +173,9 @@ impl YamlDocument {
     }
     pub fn warnings(&self) -> &[YamlWarning] {
         &self.warnings
+    }
+    pub fn anchor_diagnostics(&self) -> Vec<YamlWarning> {
+        header::anchor_diagnostics(&self.source)
     }
     pub fn entries(&self) -> &[YamlEntry] {
         &self.entries
@@ -259,10 +285,18 @@ impl YamlDocument {
         Some(self.entries.remove(index))
     }
     pub fn to_yaml_string(&self) -> String {
-        PatchWriter::write(self)
+        self.try_to_yaml_string(YamlLimits::default())
+            .expect("YAML output exceeds configured limits")
+    }
+    pub fn try_to_yaml_string(&self, limits: YamlLimits) -> Result<String> {
+        PatchWriter::try_write(self, limits)
     }
     pub fn save(&self, path: impl AsRef<Path>) -> Result<()> {
         Ok(fs::write(path, self.to_yaml_string())?)
+    }
+    pub fn try_write_to(&self, path: impl AsRef<Path>, limits: YamlLimits) -> Result<()> {
+        fs::write(path, self.try_to_yaml_string(limits)?)?;
+        Ok(())
     }
 }
 

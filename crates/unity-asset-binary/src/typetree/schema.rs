@@ -38,8 +38,16 @@ pub(super) enum Op {
     Bytes,
     Array(usize),
     Struct,
+    PPtr(PPtrLayout),
     Opaque(usize),
     Unknown,
+}
+#[derive(Debug, Clone, Copy)]
+pub struct PPtrLayout {
+    pub file_id: usize,
+    pub path_id: usize,
+    file: Primitive,
+    path: Primitive,
 }
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) enum Primitive {
@@ -56,6 +64,80 @@ pub(super) enum Primitive {
     Bool,
 }
 use Primitive::*;
+
+fn primitive_type(ty: &str) -> Option<Primitive> {
+    Some(match ty {
+        "SInt8" => I8,
+        "UInt8" | "char" => U8,
+        "short" | "SInt16" => I16,
+        "UInt16" | "unsigned short" => U16,
+        "int" | "SInt32" => I32,
+        "UInt32" | "unsigned int" | "Type*" => U32,
+        "SInt64" | "long long" => I64,
+        "UInt64" | "unsigned long long" | "FileSize" => U64,
+        "float" => F32,
+        "double" => F64,
+        "bool" => Bool,
+        _ => return None,
+    })
+}
+
+fn is_integer(p: Primitive) -> bool {
+    matches!(p, I8 | U8 | I16 | U16 | I32 | U32 | I64 | U64)
+}
+
+fn is_pptr_type(ty: &str) -> bool {
+    ty == "PPtr" || ty.starts_with("PPtr<")
+}
+
+fn pptr_layout(nodes: &[super::TypeNode], i: usize) -> Result<PPtrLayout> {
+    let parent_level = nodes[i].level;
+    let end = nodes[i].subtree_end;
+    let mut file_id = None;
+    let mut path_id = None;
+    let mut child = i + 1;
+    while child < end {
+        if nodes[child].level == parent_level.saturating_add(1) {
+            let name = nodes[child].name.as_str();
+            let kind = if matches!(name, "m_FileID" | "fileID") {
+                Some(&mut file_id)
+            } else if matches!(name, "m_PathID" | "pathID") {
+                Some(&mut path_id)
+            } else {
+                None
+            };
+            if let Some(slot) = kind {
+                if slot.is_some() {
+                    return Err(Error::format(format!("duplicate PPtr field {name}")));
+                }
+                let primitive = primitive_type(&nodes[child].type_name)
+                    .filter(|primitive| is_integer(*primitive))
+                    .ok_or_else(|| Error::format(format!("PPtr field {name} is not an integer")))?;
+                if nodes[child].subtree_end != child + 1 {
+                    return Err(Error::format(format!("PPtr field {name} is not a leaf")));
+                }
+                if name == "m_FileID" || name == "fileID" {
+                    if primitive.width() > 4 {
+                        return Err(Error::format("PPtr file_id exceeds 32 bits"));
+                    }
+                    *slot = Some((child, primitive));
+                } else {
+                    *slot = Some((child, primitive));
+                }
+            }
+        }
+        child = nodes[child].subtree_end.max(child + 1);
+    }
+    let (file_id, file) = file_id.ok_or_else(|| Error::format("PPtr is missing file_id"))?;
+    let (path_id, path) = path_id.ok_or_else(|| Error::format("PPtr is missing path_id"))?;
+    Ok(PPtrLayout {
+        file_id,
+        path_id,
+        file,
+        path,
+    })
+}
+
 pub(super) fn compile(nodes: &[super::TypeNode]) -> Result<Vec<Op>> {
     nodes
         .iter()
@@ -66,50 +148,44 @@ pub(super) fn compile(nodes: &[super::TypeNode]) -> Result<Vec<Op>> {
                 return Ok(Op::Unknown);
             }
             let ty = n.type_name.as_str();
-            let p = match ty {
-                "SInt8" => I8,
-                "UInt8" | "char" => U8,
-                "short" | "SInt16" => I16,
-                "UInt16" | "unsigned short" => U16,
-                "int" | "SInt32" => I32,
-                "UInt32" | "unsigned int" | "Type*" => U32,
-                "SInt64" | "long long" => I64,
-                "UInt64" | "unsigned long long" | "FileSize" => U64,
-                "float" => F32,
-                "double" => F64,
-                "bool" => Bool,
-                "string" => return Ok(Op::String),
-                "TypelessData" => return Ok(Op::Bytes),
-                _ => {
-                    let array = if ty == "Array" {
-                        Some(i)
-                    } else if !leaf
-                        && nodes[i + 1].type_name == "Array"
-                        && nodes[i + 1].subtree_end == n.subtree_end
-                    {
-                        Some(i + 1)
-                    } else {
-                        None
-                    };
-                    if let Some(a) = array {
-                        if a + 2 >= n.subtree_end
-                            || nodes[a + 1].subtree_end != a + 2
-                            || nodes[a + 2].subtree_end != n.subtree_end
-                        {
-                            return Err(Error::format("malformed Array"));
-                        }
-                        return Ok(Op::Array(a + 2));
-                    }
-                    return Ok(if !leaf {
-                        Op::Struct
-                    } else if n.byte_size >= 0 {
-                        Op::Opaque(n.byte_size as usize)
-                    } else {
-                        Op::Unknown
-                    });
-                }
+            if ty == "string" {
+                return Ok(Op::String);
+            }
+            if ty == "TypelessData" {
+                return Ok(Op::Bytes);
+            }
+            if is_pptr_type(ty) {
+                return Ok(Op::PPtr(pptr_layout(nodes, i)?));
+            }
+            if let Some(primitive) = primitive_type(ty) {
+                return Ok(Op::Primitive(primitive));
+            }
+            let array = if ty == "Array" {
+                Some(i)
+            } else if !leaf
+                && nodes[i + 1].type_name == "Array"
+                && nodes[i + 1].subtree_end == n.subtree_end
+            {
+                Some(i + 1)
+            } else {
+                None
             };
-            Ok(Op::Primitive(p))
+            if let Some(a) = array {
+                if a + 2 >= n.subtree_end
+                    || nodes[a + 1].subtree_end != a + 2
+                    || nodes[a + 2].subtree_end != n.subtree_end
+                {
+                    return Err(Error::format("malformed Array"));
+                }
+                return Ok(Op::Array(a + 2));
+            }
+            Ok(if !leaf {
+                Op::Struct
+            } else if n.byte_size >= 0 {
+                Op::Opaque(n.byte_size as usize)
+            } else {
+                Op::Unknown
+            })
         })
         .collect()
 }
@@ -207,6 +283,52 @@ impl Primitive {
         }
     }
 }
+
+fn integer_as_i64(value: &V) -> Result<i64> {
+    value
+        .as_i64()
+        .ok_or_else(|| Error::type_mismatch("signed integer", value.kind_name()))
+}
+
+fn integer_as_u64(value: &V) -> Result<u64> {
+    value
+        .as_u64()
+        .ok_or_else(|| Error::type_mismatch("unsigned integer", value.kind_name()))
+}
+
+fn pptr_from_value(t: &TypeTree, layout: PPtrLayout, value: &V) -> Result<PPtr> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| Error::type_mismatch("object", value.kind_name()))?;
+    let file = object
+        .get(&t.nodes[layout.file_id].name)
+        .ok_or_else(|| Error::format("invalid PPtr file_id"))?;
+    let path = object
+        .get(&t.nodes[layout.path_id].name)
+        .ok_or_else(|| Error::format("invalid PPtr path_id"))?;
+    let file_id = if matches!(layout.file, I8 | I16 | I32) {
+        i32::try_from(integer_as_i64(file)?)
+    } else {
+        i32::try_from(integer_as_u64(file)?)
+    }
+    .map_err(|_| Error::format("PPtr file_id is out of range"))?;
+    let path_id = if matches!(layout.path, I8 | I16 | I32 | I64) {
+        integer_as_i64(path)?
+    } else {
+        i64::try_from(integer_as_u64(path)?)
+            .map_err(|_| Error::format("PPtr path_id is out of range"))?
+    };
+    Ok(PPtr::new(file_id, path_id))
+}
+
+fn normalize_pptr_field(value: &V, primitive: Primitive) -> Result<V> {
+    if matches!(primitive, I8 | I16 | I32 | I64) {
+        Ok(V::Int(integer_as_i64(value)?))
+    } else {
+        Ok(V::UInt(integer_as_u64(value)?))
+    }
+}
+
 // The operation list is compiled once per tree. Reading modes share a cursor
 // and only materialize fields needed for the requested output or dynamic dispatch.
 // Encoding supplies the corresponding input value at the same visit sites.
@@ -339,16 +461,13 @@ impl<'a, 'b> Walk<'a, 'b> {
                 return Ok(V::Null);
             }
             match op {
-                Op::Struct => {
+                Op::Struct | Op::PPtr(_) => {
                     let fields = value
                         .as_object()
                         .ok_or_else(|| Error::type_mismatch("object", value.kind_name()))?;
                     self.structure(t, i, depth, Some(fields), false, tail)?;
-                    if node.type_name.starts_with("PPtr<") {
-                        self.refs.push(
-                            PPtr::from_unity_value(value)
-                                .ok_or_else(|| Error::format("invalid PPtr"))?,
-                        );
+                    if let Op::PPtr(layout) = op {
+                        self.refs.push(pptr_from_value(t, layout, value)?);
                     }
                 }
                 Op::Array(data) if !matches!(t.ops[data], Op::Primitive(_)) => {
@@ -407,7 +526,7 @@ impl<'a, 'b> Walk<'a, 'b> {
                 align |= t.nodes[data - 2].aligned();
                 self.array(t, data, depth, input, keep)?
             }
-            Op::Struct | Op::Unknown => {
+            Op::Struct | Op::PPtr(_) | Op::Unknown => {
                 #[cfg(feature = "write")]
                 if registry && let Some(V::Bytes(raw)) = input {
                     let size = match usize::try_from(node.byte_size) {
@@ -625,7 +744,11 @@ impl<'a, 'b> Walk<'a, 'b> {
         tail: bool,
     ) -> Result<V> {
         let node = &t.nodes[i];
-        let pointer = self.scan && input.is_none() && node.type_name.starts_with("PPtr<");
+        let pointer_layout = match t.ops[i] {
+            Op::PPtr(layout) => Some(layout),
+            _ => None,
+        };
+        let pointer = self.scan && input.is_none() && pointer_layout.is_some();
         let referenced = node.type_name == "ReferencedObject";
         let mut fields = IndexMap::new();
         let mut consumed = input.map(|map| vec![false; map.len()]).unwrap_or_default();
@@ -649,6 +772,18 @@ impl<'a, 'b> Walk<'a, 'b> {
                 }
                 None => None,
             };
+            let normalized = pointer_layout
+                .and_then(|layout| {
+                    if j == layout.file_id {
+                        field.map(|value| normalize_pptr_field(value, layout.file))
+                    } else if j == layout.path_id {
+                        field.map(|value| normalize_pptr_field(value, layout.path))
+                    } else {
+                        None
+                    }
+                })
+                .transpose()?;
+            let field = normalized.as_ref().or(field);
             let capture = keep || pointer || referenced && child.name == "type" && input.is_none();
             let last = tail && child.subtree_end == node.subtree_end;
             let result = if child.type_name == "ReferencedObjectData" {
@@ -726,8 +861,100 @@ impl<'a, 'b> Walk<'a, 'b> {
         };
         if pointer {
             self.refs
-                .push(PPtr::from_unity_value(&v).ok_or_else(|| Error::format("invalid PPtr"))?)
+                .push(pptr_from_value(t, pointer_layout.unwrap(), &v)?);
         }
         Ok(v)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[cfg(feature = "write")]
+    use crate::BinaryWriter;
+
+    fn pptr_tree(pointer_type: &str, file_type: &str, path_type: &str) -> Result<TypeTree> {
+        TypeTree::new(vec![
+            super::super::TypeNode::new(0, "Host", "Base"),
+            super::super::TypeNode::new(1, pointer_type, "reference"),
+            super::super::TypeNode::new(2, file_type, "m_FileID"),
+            super::super::TypeNode::new(2, path_type, "m_PathID"),
+        ])
+    }
+
+    #[test]
+    fn bare_and_generic_pptrs_decode_scan_and_skip_with_signed_path_ids() -> Result<()> {
+        for pointer_type in ["PPtr", "PPtr<GameObject>"] {
+            let tree = pptr_tree(pointer_type, "int", "SInt64")?;
+            let bytes = [3, 0, 0, 0, 0xf6, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
+            let mut reader = BinaryReader::new(&bytes, crate::Endian::Little);
+            let value = tree.decode(&mut reader, DecodeOptions::default())?;
+            assert_eq!(reader.remaining(), 0);
+            assert_eq!(
+                PPtr::from_unity_value(value.get("reference").unwrap()),
+                Some(PPtr::new(3, -10))
+            );
+
+            let mut scan_reader = BinaryReader::new(&bytes, crate::Endian::Little);
+            assert_eq!(
+                tree.scan_pptrs(&mut scan_reader, DecodeOptions::default())?,
+                [PPtr::new(3, -10)]
+            );
+            let mut skip_reader = BinaryReader::new(&bytes, crate::Endian::Little);
+            tree.skip(&mut skip_reader, DecodeOptions::default())?;
+            assert_eq!(skip_reader.remaining(), 0);
+
+            #[cfg(feature = "write")]
+            {
+                let mut writer = BinaryWriter::new(crate::Endian::Little);
+                tree.encode(&mut writer, &value, DecodeOptions::default())?;
+                assert_eq!(writer.into_bytes(), bytes);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pptr_layout_preserves_unsigned_32_bit_path_ids() -> Result<()> {
+        let tree = pptr_tree("PPtr<Object>", "UInt32", "UInt32")?;
+        let bytes = [2, 0, 0, 0, 0xff, 0xff, 0xff, 0x7f];
+        let mut reader = BinaryReader::new(&bytes, crate::Endian::Little);
+        let value = tree.decode(&mut reader, DecodeOptions::default())?;
+        assert_eq!(
+            tree.scan_pptrs(
+                &mut BinaryReader::new(&bytes, crate::Endian::Little),
+                DecodeOptions::default()
+            )?,
+            [PPtr::new(2, i64::from(i32::MAX))]
+        );
+        assert_eq!(
+            value
+                .get("reference")
+                .unwrap()
+                .get("m_PathID")
+                .and_then(V::as_u64),
+            Some(i32::MAX as u64)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_pptr_layouts_are_rejected_at_compile_time() {
+        for (file_type, path_type, fields) in [
+            ("SInt64", "SInt64", vec!["m_FileID", "m_PathID"]),
+            ("int", "SInt64", vec!["m_FileID", "m_FileID"]),
+            ("bool", "SInt64", vec!["m_FileID", "m_PathID"]),
+            ("int", "SInt64", vec!["m_FileID"]),
+        ] {
+            let mut nodes = vec![
+                super::super::TypeNode::new(0, "Host", "Base"),
+                super::super::TypeNode::new(1, "PPtr", "reference"),
+            ];
+            for (index, name) in fields.into_iter().enumerate() {
+                let ty = if index == 0 { file_type } else { path_type };
+                nodes.push(super::super::TypeNode::new(2, ty, name));
+            }
+            assert!(TypeTree::new(nodes).is_err());
+        }
     }
 }
