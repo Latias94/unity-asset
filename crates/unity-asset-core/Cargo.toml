@@ -1,47 +1,24 @@
 [package]
 name = "unity-asset-core"
-version = "0.3.0"
+version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
-description = "Core data structures and traits for Unity asset parsing"
+description = "Core data structures, identities, and diagnostics for Unity asset parsing and editing"
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 documentation = "https://docs.rs/unity-asset-core"
 keywords = ["unity", "assets", "core", "game"]
 categories = ["parsing", "game-development"]
-exclude = [
-    "tests/fixtures/*",
-    "tests/samples/*",
-    "*.ab",
-    "*.unity",
-    "*.asset",
-    "*.prefab",
-    "*.meta",
-]
-
-[package.metadata.docs.rs]
-no-default-features = true
-all-features = false
-features = []
-rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
-serde = { workspace = true }
-serde_bytes = { workspace = true }
-indexmap = { workspace = true }
-thiserror = { workspace = true }
-lazy_static = { workspace = true }
-
-# Async support (optional)
-tokio = { workspace = true, optional = true }
-async-trait = { workspace = true, optional = true }
-futures = { workspace = true, optional = true }
+indexmap.workspace = true
+serde.workspace = true
+serde_bytes.workspace = true
+thiserror.workspace = true
 
 [dev-dependencies]
-anyhow = { workspace = true }
-tokio-test = "0.4"
+serde_json.workspace = true
 
-[features]
-default = []
-async = ["tokio", "async-trait", "futures"]
+[package.metadata.docs.rs]
+rustdoc-args = ["--cfg", "docsrs"]

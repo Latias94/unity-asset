@@ -1,13 +1,12 @@
 [package]
 name = "unity-asset-search-daemon"
-version = "0.3.0"
+version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
-description = "Local HTTP daemon for Unity project search (used by UnityHero)"
+description = "Local HTTP daemon for Unity project search"
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
-documentation = "https://github.com/Latias94/unity-asset"
 keywords = ["unity", "search", "daemon", "references"]
 categories = ["command-line-utilities", "game-development"]
 
@@ -23,9 +22,3 @@ rand.workspace = true
 hex.workspace = true
 notify.workspace = true
 unity-asset-search-index = { path = "../../crates/unity-asset-search-index", version = "0.3.0" }
-
-[package.metadata.docs.rs]
-rustdoc-args = ["--cfg", "docsrs"]
-
-[package.metadata.dist]
-dist = true

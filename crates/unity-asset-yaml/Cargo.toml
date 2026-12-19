@@ -1,14 +1,14 @@
 [package]
 name = "unity-asset-yaml"
-version = "0.3.0"
+version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
-description = "YAML format support for Unity asset parsing"
+description = "Lossless Unity YAML 1.1 scanner, span-preserving parser, and surgical patch writer"
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 documentation = "https://docs.rs/unity-asset-yaml"
-keywords = ["unity", "yaml", "parser", "game"]
+keywords = ["unity", "yaml", "parser", "lossless", "game"]
 categories = ["parsing", "game-development"]
 exclude = [
     "tests/fixtures/*",
@@ -21,30 +21,14 @@ exclude = [
 ]
 
 [dependencies]
-# Core dependency
 unity-asset-core = { path = "../unity-asset-core", version = "0.3.0" }
-
-# Workspace dependencies
-serde = { workspace = true }
-serde_yaml = { workspace = true }
-indexmap = { workspace = true }
-thiserror = { workspace = true }
-
-# Async support (optional)
-tokio = { workspace = true, optional = true }
-async-trait = { workspace = true, optional = true }
-futures = { workspace = true, optional = true }
+granit-parser.workspace = true
+indexmap.workspace = true
+serde.workspace = true
 
 [dev-dependencies]
-anyhow = { workspace = true }
-tokio-test = "0.4"
-
-[features]
-default = []
-async = ["unity-asset-core/async", "tokio", "async-trait", "futures"]
+serde_json.workspace = true
+tempfile.workspace = true
 
 [package.metadata.docs.rs]
-no-default-features = true
-all-features = false
-features = []
 rustdoc-args = ["--cfg", "docsrs"]

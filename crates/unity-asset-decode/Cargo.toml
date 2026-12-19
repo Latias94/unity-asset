@@ -1,60 +1,38 @@
 [package]
 name = "unity-asset-decode"
-version = "0.3.0"
+version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
-description = "Decode/export helpers for Unity assets (Texture/Audio/Sprite/Mesh) built on unity-asset-binary"
+description = "Media codecs for Unity assets (Texture2D, AudioClip/FSB5, Sprite, Mesh)"
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 documentation = "https://docs.rs/unity-asset-decode"
-keywords = ["unity", "assets", "decode", "export", "parser"]
+keywords = ["unity", "assets", "decode", "texture", "audio"]
 categories = ["parsing", "game-development"]
 
 [dependencies]
-unity-asset-binary = { path = "../unity-asset-binary", version = "0.3.0" }
 unity-asset-core = { path = "../unity-asset-core", version = "0.3.0" }
-serde = { workspace = true }
+unity-asset-binary = { path = "../unity-asset-binary", version = "0.3.0", default-features = false }
+indexmap.workspace = true
+serde.workspace = true
 image = { workspace = true, optional = true }
-symphonia = { version = "0.5", features = ["all"], optional = true }
-hound = { version = "3.5", optional = true }
-texture2ddecoder = { version = "0.1", optional = true }
-obj = { version = "0.10", optional = true }
-indexmap = { workspace = true }
+texture2ddecoder = { workspace = true, optional = true }
+symphonia = { workspace = true, optional = true }
 
 [features]
 default = []
-
 texture = ["dep:image"]
 texture-advanced = ["texture", "dep:texture2ddecoder"]
-audio = ["dep:symphonia", "dep:hound"]
+audio = ["dep:symphonia"]
 mesh = []
-mesh-export = ["mesh", "dep:obj"]
 sprite = ["texture"]
-
-full = ["texture", "texture-advanced", "audio", "mesh", "mesh-export", "sprite"]
+full = ["texture", "texture-advanced", "audio", "mesh", "sprite"]
 
 [dev-dependencies]
-tempfile = { workspace = true }
-hex = "0.4"
-
-[[example]]
-name = "debug_texture_formats"
-path = "examples/debug_texture_formats.rs"
-required-features = ["texture"]
-
-[[example]]
-name = "texture_decoding_demo"
-path = "examples/texture_decoding_demo.rs"
-required-features = ["texture"]
-
-[[example]]
-name = "export_textures"
-path = "examples/export_textures.rs"
-required-features = ["texture"]
+hex.workspace = true
+tempfile.workspace = true
 
 [package.metadata.docs.rs]
-no-default-features = true
-all-features = false
 features = ["full"]
 rustdoc-args = ["--cfg", "docsrs"]
