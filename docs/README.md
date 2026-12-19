@@ -1,35 +1,12 @@
-# Documentation
+# unity-asset 0.3 documentation
 
-## Start Here
+Start with the [Rust and CLI quickstart](../README.md). The synchronous SDK has five library crates and one CLI package. Search has its own Cargo workspace in [tools/search](../tools/search/).
 
-- [Domain vocabulary](../CONTEXT.md): identity, revisions, plans, prepared authority, recovery,
-  references, extraction, and search handoff.
-- [Examples](EXAMPLES.md): runnable library examples and the typed workspace, reference,
-  extraction, and search CLI workflows.
-- [Migrating to AssetWorkspace](MIGRATING_TO_ASSET_WORKSPACE.md): breaking migration guide from
-  the superseded aggregate API.
-- [Workspace transaction ADR](adr/0004-asset-workspace-transactions.md): prepare, publication,
-  recovery, and consistency decisions.
+- [Examples](EXAMPLES.md) covers YAML and binary edits, inspection, graphs and resumable exports.
+- [Format coverage](UNITYPY_PARITY.md) tracks implemented UnityPy workflows and codec limits.
+- [Architecture](../ARCHITECTURE.md) defines ownership, storage, reference resolution and editing contracts.
+- [Release guide](RELEASING.md) covers CI checks, tag validation, publication and binary archives.
+- [Architecture decisions](adr/README.md) records earlier design decisions.
 
-## Compatibility and Operations
+For editor data, `unity-asset-yaml` uses `granit-parser` spans to retain original syntax. For compiled assets, `unity-asset-binary` owns readers and writers, including SerializedFile v23/v26, UnityFS v9, UnityWeb v6 and TPK v1/v2 schema resolution. The facade exposes these modules as `unity_asset::yaml` and `unity_asset::binary`. Enable `decode` on the facade or CLI for media support.
 
-- [UnityPy compatibility](UNITYPY_PARITY.md): format support, architectural differences, evidence,
-  and remaining gaps.
-- [Script TypeTrees](SCRIPT_TYPETREES.md): external MonoBehaviour schema generation and immutable
-  `WorkspaceOptions` registry loading.
-- [UnityCN/Tuanjie notes](UNITYCN_NOTES.md): version, bundle-flag, and signed path-ID observations.
-- [Releasing](RELEASING.md): maintainer release process.
-
-## Architecture
-
-- [Architecture Decision Records](adr/README.md)
-- [Roadmap](ROADMAP.md)
-- [Engineering knowledge index](knowledge/engineering/index.md)
-
-## Performance Contracts
-
-- [TypeTree traversal performance baseline](TYPE_TREE_PERFORMANCE_BASELINE.md)
-- [Prepared artifact performance baseline](PREPARED_ARTIFACT_PERFORMANCE_BASELINE.md)
-
-Runtime measurements are machine-specific diagnostics. The deterministic fixture counters,
-budgets, digests, and conformance tests described by each baseline are the portable contract.

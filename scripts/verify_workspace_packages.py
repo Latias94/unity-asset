@@ -1,110 +1,130 @@
 #!/usr/bin/env python3
-"""Verify that every published workspace package is repository-independent."""
+"""Check all publishable crates together, using only their packaged sources."""
 
-from __future__ import annotations
-
-import argparse
-import os
-import sys
+import json
+import shutil
+import subprocess
+import tarfile
 import tempfile
-from pathlib import Path
-
-from workspace_package_contract import (
-    VerificationError,
-    discover_workspace_packages,
-    load_toml,
-    published_production_closure,
-    reject_root_source_overrides,
-    validate_source_dependencies,
-)
-from workspace_package_verification import (
-    configuration_clean_cargo_cwd,
-    isolated_cargo_environment,
-    run_captured,
-    run_verification,
-)
+from pathlib import Path, PurePosixPath
 
 
-def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        description=(
-            "Package all publishable workspace crates and verify isolated "
-            "registry-backed archive and consumer workspaces."
+REQUIRED_FILES = {
+    "unity-asset-binary": {"NOTICE", "resources/lzma.tpk"},
+    "unity-asset-decode": {"NOTICE", "resources/fsb5_vorbis_headers.zlib"},
+}
+EXCLUDED_DIRS = {"samples", "fixtures"}
+EXCLUDED_SUFFIXES = {".ab", ".bundle", ".asset", ".prefab", ".unity"}
+
+
+def cargo(*args, cwd=None):
+    subprocess.run(["cargo", *args], cwd=cwd, check=True)
+
+
+def unpack(archive, destination, package):
+    name = package["name"]
+    folder = f"{name}-{package['version']}"
+    seen = set()
+    files = set()
+    with tarfile.open(archive, "r:gz") as tar:
+        for member in tar:
+            path = PurePosixPath(member.name)
+            if (
+                not path.parts or path.parts[0] != folder
+                or ".." in path.parts or "\\" in member.name or ":" in member.name
+                or not (member.isdir() or member.isfile())
+                or path.as_posix().casefold() in seen
+            ):
+                raise ValueError(f"{archive.name}: invalid tar member {member.name!r}")
+            seen.add(path.as_posix().casefold())
+            if (
+                EXCLUDED_DIRS.intersection(part.lower() for part in path.parts[1:])
+                or path.suffix.lower() in EXCLUDED_SUFFIXES
+            ):
+                raise ValueError(f"{archive.name}: unexpected sample/fixture {path}")
+            if member.isdir():
+                continue
+            if len(path.parts) == 1:
+                raise ValueError(f"{archive.name}: expected a top-level directory")
+            files.add(path.relative_to(folder).as_posix())
+            target = destination.joinpath(*path.parts)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with tar.extractfile(member) as src, target.open("xb") as dst:
+                shutil.copyfileobj(src, dst)
+
+    missing = REQUIRED_FILES.get(name, set()) - files
+    if missing:
+        raise ValueError(f"{archive.name}: missing {', '.join(sorted(missing))}")
+    return folder
+
+
+def patches(folders, prefix=""):
+    return "\n[patch.crates-io]\n" + "".join(
+        f'{name} = {{ path = "{prefix}{folder}" }}\n'
+        for name, folder in sorted(folders.items())
+    )
+
+
+def check_consumer(root, folders, version):
+    consumer = root / "consumer"
+    (consumer / "src").mkdir(parents=True)
+    (consumer / "Cargo.toml").write_text(
+        f'''[package]
+name = "package-consumer"
+version = "0.0.0"
+edition = "2024"
+
+[workspace]
+
+[dependencies.unity-asset]
+version = "={version}"
+default-features = false
+features = ["decode", "builtin-tpk"]
+''' + patches({name: folder for name, folder in folders.items() if name != "unity-asset-cli"}, "../"),
+        encoding="utf-8",
+    )
+    (consumer / "src/main.rs").write_text(
+        "fn main() {\n"
+        "    unity_asset::Environment::new().set_use_builtin_tpk(true);\n"
+        "    let _ = unity_asset::decode::texture::TextureFormat::RGBA32;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    shutil.copyfile(root / "Cargo.lock", consumer / "Cargo.lock")
+    cargo("check", cwd=consumer)
+
+
+def main():
+    metadata = json.loads(subprocess.check_output([
+        "cargo", "metadata", "--no-deps", "--format-version", "1", "--locked",
+    ]))
+    members = set(metadata["workspace_members"])
+    packages = {package["name"]: package for package in metadata["packages"]
+                if package["id"] in members and package["publish"] != []}
+    if len(packages) != 6 or not ({"unity-asset"} | REQUIRED_FILES.keys()) <= packages.keys():
+        raise ValueError(f"expected the six release crates; found {', '.join(sorted(packages))}")
+
+    cargo("package", "--workspace", "--no-verify", "--locked", "--allow-dirty")
+    target = Path(metadata["target_directory"])
+    with tempfile.TemporaryDirectory(prefix="verify-packages-", dir=target) as temporary:
+        root = Path(temporary)
+        folders = {}
+        for name, package in sorted(packages.items()):
+            archive = target / "package" / f"{name}-{package['version']}.crate"
+            folders[name] = unpack(archive, root, package)
+        (root / "Cargo.toml").write_text(
+            f'[workspace]\nresolver = "2"\nmembers = {json.dumps(list(folders.values()))}\n'
+            + patches(folders),
+            encoding="utf-8",
         )
-    )
-    parser.add_argument(
-        "--cargo",
-        default=os.environ.get("CARGO", "cargo"),
-        help="Cargo executable to invoke (default: CARGO or cargo).",
-    )
-    parser.add_argument(
-        "--mode",
-        choices=("preflight", "packages", "full"),
-        default="packages",
-        help=(
-            "Verification depth: preflight checks policy only; packages mode also "
-            "proves unpacked archives and external consumers; full additionally "
-            "installs and probes published binaries (default: packages)."
-        ),
-    )
-    return parser.parse_args()
-
-
-def main() -> int:
-    args = parse_args()
-    workspace_root = Path(__file__).resolve().parent.parent
-    root_manifest = workspace_root / "Cargo.toml"
-    root_document = load_toml(root_manifest)
-    reject_root_source_overrides(root_document, root_manifest)
-
-    cargo_cwd = configuration_clean_cargo_cwd(workspace_root)
-    with tempfile.TemporaryDirectory(
-        prefix="unity-asset-workspace-package-preflight-", ignore_cleanup_errors=True
-    ) as temporary:
-        temporary_root = Path(temporary).resolve()
-        preflight_environment = isolated_cargo_environment(
-            temporary_root / "cargo-home", temporary_root / "target"
-        )
-        metadata_text = run_captured(
-            [
-                args.cargo,
-                "metadata",
-                "--manifest-path",
-                str(root_manifest),
-                "--format-version",
-                "1",
-                "--no-deps",
-                "--locked",
-            ],
-            cwd=cargo_cwd,
-            env=preflight_environment,
-        )
-    packages = discover_workspace_packages(metadata_text)
-    closure = published_production_closure(packages)
-    validate_source_dependencies(closure, packages)
-
-    names = ", ".join(package.name for package in closure)
-    print(f"preflight passed; package order: {names}")
-    if args.mode == "preflight":
-        return 0
-
-    run_verification(
-        cargo=args.cargo,
-        workspace_root=workspace_root,
-        closure=closure,
-        verify_binaries=args.mode == "full",
-    )
-    print(
-        f"workspace package verification ({args.mode}) passed: every publishable "
-        "archive and consumer resolved only from unpacked internal archives and "
-        "crates.io"
-    )
-    return 0
+        shutil.copyfile("Cargo.lock", root / "Cargo.lock")
+        cargo("check", "--workspace", "--all-targets", "--locked", cwd=root)
+        check_consumer(root, folders, packages["unity-asset"]["version"])
+    print(f"Verified {len(packages)} packaged crates and the minimal SDK consumer.")
 
 
 if __name__ == "__main__":
     try:
-        raise SystemExit(main())
-    except VerificationError as error:
-        print(f"error: {error}", file=sys.stderr)
-        raise SystemExit(1) from None
+        main()
+    except (OSError, ValueError, subprocess.CalledProcessError, tarfile.TarError) as error:
+        raise SystemExit(f"Package verification failed: {error}") from None

@@ -1,0 +1,27 @@
+[package]
+name = "unity-asset-search-index"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+description = "Local search index for Unity projects (Search Everything / Find References)"
+license.workspace = true
+repository.workspace = true
+keywords = ["unity", "search", "index", "references"]
+categories = ["command-line-utilities", "game-development"]
+
+[dependencies]
+anyhow.workspace = true
+arc-swap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+regex.workspace = true
+tantivy.workspace = true
+ignore.workspace = true
+unity-asset-search-core = { path = "../unity-asset-search-core", version = "0.3.0" }
+unity-asset-core = { path = "../../../../crates/unity-asset-core", version = "0.3.0" }
+unity-asset-yaml = { path = "../../../../crates/unity-asset-yaml", version = "0.3.0" }
+unity-asset-binary = { path = "../../../../crates/unity-asset-binary", version = "0.3.0" }
+
+[dev-dependencies]
+tempfile.workspace = true

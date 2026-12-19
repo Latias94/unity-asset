@@ -1,160 +1,23 @@
-# UnityPy Compatibility and Rewrite Status
+# UnityPy workflow coverage in v0.4
 
-This project uses UnityPy behavior as a compatibility reference while deliberately exposing a
-different public architecture. The goal is format interoperability and equivalent user outcomes,
-not API-shape parity.
+This table describes the Rust SDK and CLI behavior for common UnityPy workflows. Format versions refer to on-disk headers. A Unity editor version such as `2018.4.4f1` is a separate field used for schema and codec selection.
 
-## Comparison Baseline
+| Workflow | Implemented behavior | Boundaries |
+| --- | --- | --- |
+| Load and enumerate | `Environment` indexes projects, expands WebFile entries and loads reachable sibling dependencies. `list-objects` emits locator keys. | Path IDs are signed and scoped to a serialized file. Select a key when IDs repeat. |
+| Inspect schemas | Embedded TypeTrees, schema 1/2 JSON, TPK v1/v2 and AssetRipper InfoJson directories. The binary crate shares the compiled traversal for decode, skip, pointer scans and encoding. | Missing script layouts can leave partial or opaque coverage. Binary edits require complete coverage. |
+| Read and save SerializedFile | `unity-asset-binary` accepts versions 1–26, including v23 `mhtt` payloads and v26 shared subtrees. | Format support does not imply a schema for every class. The `write` feature enables writers. |
+| Repack bundles | UnityFS v6–v9 including explicit v9 block offsets, UnityWeb and UnityRaw v1–v6 including the v6 block directory. Preserves node order, names, flags and resource payloads. | Pre-v6 writers use legacy framing. UnityCN requires a supplied key. Saved bundles use unencrypted framing. Compressed bytes and offsets can change. |
+| Read and save web data | WebFile handles UnityWebData and TuanjieWebData, including gzip and Brotli. The SDK exposes `WebFileWriter`. | CLI `repack` targets bundles. WebFile export expands recognized binary children. |
+| Resolve references | `ObjectView` resolves binary PPtrs, YAML file IDs and GUIDs. Container lookup returns asset and resolved preload targets. | Graph edges require a resolved target. `scan-pptr --format json` also includes scanned pointers. |
+| Edit and save | `EditSession` stages changes and `SavePlan` checks collisions and encodes outputs before file replacement. | Atomicity applies to each file. Archive and WebFile entries require export. |
+| Editor YAML | `YamlScanner` handles metadata. `YamlDocument` retains source spans from `granit-parser` and patches individual fields. | The last duplicate key wins in the projection. Regenerating a body may drop shadowed keys or comments. |
+| Built-in and generated schemas | Embedded lzma.tpk fallback, pure Rust .NET and IL2CPP generation, 389 generated class views and typed pointers. | The latest schema determines accessor names. Object data still uses its file schema. |
+| Decode media | 76/76 texture formats, Switch swizzle, tight sprites, CompressedMesh, renderer OBJ with MTL and textures, ShaderLab, fonts, video, JSON and TextAsset bytes. | Texture editing writes one base mip with raw or supported compressed formats (26 compressed encoders). |
+| Audio | Pure Rust FSB5 Vorbis to WAV or lossless Ogg, PCM, IMA ADPCM and MPEG to WAV. | Both formats preserve unsupported FSB5 banks as `.fsb` with status `extracted_container`. Invalid input reports a decode error. |
 
-- UnityPy version: `1.25.2`
-- UnityPy commit: `5567c5eddc9dbeaef27b5113f5927226bee4f8ca`
-- UnityCN/Tuanjie observations: [UNITYCN_NOTES.md](UNITYCN_NOTES.md)
+Renderer dry runs decode meshes and linked textures and list the MTL and PNG paths in `related`. Resume checks external stream fingerprints. Empty material slots select `__default__`. Unknown font data uses `.bin`.
 
-Historical comparison results remain useful, but the current Rust authority is the checked-in
-wire, characterization, recovery, and end-to-end test suite.
+For MonoBehaviour JSON, `partial` means the export includes only fields covered by the available script schema. The manifest records a reason. Complete script layouts produce `decoded`.
 
-## Compatibility Definition
-
-Compatibility means that supported inputs can be:
-
-1. loaded with bounded parsing and decompression;
-2. inspected with stable source and object identity;
-3. changed through a guarded, deterministic plan;
-4. independently rebuilt and reparsed before publication;
-5. published with explicit packing and recovery semantics; and
-6. reopened by this project and, where the external validator supports the format, UnityPy.
-
-The following are intentionally not goals:
-
-- reproducing the Python object model or mutation API;
-- silently scanning the filesystem while resolving references;
-- byte-identical output when a semantic rewrite legitimately changes layout;
-- guessing stripped schemas or encrypted bundle policy;
-- treating a successful write call as sufficient proof of a valid artifact.
-
-## Architecture
-
-| Concern | Current Rust authority | Compatibility outcome |
-|---|---|---|
-| Source ownership and identity | `AssetWorkspace`, `SourceLocator`, `WorkspaceSnapshot` | Nested archive, WebFile, bundle, SerializedFile, YAML, and streamed-resource sources retain exact ownership and revision identity. |
-| Inspection | `WorkspaceInspector` over committed or prepared `WorkspaceView` values | Sources and objects have versioned JSON projections; exact lookup preserves missing, ambiguous, and invalid states. |
-| Mutation | `MutationPlan` v3 and `MutationPlanFragment` | Ordered, digest-guarded operations replace implicit mutable object state. |
-| Preflight | `AssetWorkspace::prepare` and opaque `PreparedChange` | Every candidate artifact is encoded, sealed, independently reparsed, and exposed through read-your-writes inspection before publication. |
-| Publication | `AssetWorkspace::commit`, `PublicationTarget`, and recovery contracts | Publication is per-artifact recoverable, transaction-keyed, and idempotently recoverable from durable evidence. |
-| TypeTree semantics | `TypeTreeSchema` shared by read, skip, scan, write, and rewrite | Alignment, numeric bulk paths, unsigned values, PPtr scanning, and unnamed-field byte preservation use one schema execution model. |
-| References | Revision-bound `ReferenceGraph` | Incoming, outgoing, closure, and projections preserve field paths, raw targets, coverage, and resolution state without hidden loads. |
-| Extraction | `ExtractionRequest`, `ExtractionPlan`, `ExtractionManifest`, and `ExtractionReport` | Selection, representation, output collision policy, resume verification, and resource ceilings are persisted as typed contracts. |
-| Search | Consumer-owned `SearchGeneration` updated from `ChangeSet` | Search and reverse-reference state remain derived from an authoritative workspace revision. |
-
-Run `unity-asset workspace capabilities` to discover the exact supported operation families and
-wire versions instead of inferring them from this narrative.
-
-## Format Status
-
-### TypeTree Read and Rewrite
-
-Implemented:
-
-- signed and unsigned primitives, floating-point values, booleans, strings, TypelessData, pairs,
-  arrays, maps, PPtr values, referenced objects, and managed-reference traversal;
-- strict and lenient parsing policy;
-- allocation-free skip and zero-object-materialization PPtr scans on bulk-compatible data;
-- template rewrite that preserves untouched bytes, alignment, padding, and unnamed fields;
-- budgeted JSON and TPK registries, including script-ID lookup for stripped MonoBehaviour data;
-- frozen per-source registry snapshots with allocation-free lookup.
-
-Script-specific schemas can be generated by an external toolchain as documented in
-[SCRIPT_TYPETREES.md](SCRIPT_TYPETREES.md). Native managed-assembly and IL2CPP schema generation is
-not implemented.
-
-### SerializedFile
-
-Implemented:
-
-- version-sensitive headers and metadata, including extended version 22 fields;
-- modern metadata-before-data and legacy metadata-at-end layouts;
-- 32-bit and 64-bit offsets, object alignment, scripts, externals, reference types, and user data;
-- guarded object replacement through `EncodedSerializedObject`;
-- unchanged object ranges retained from immutable source backing;
-- independent reparse before a prepared artifact becomes committable.
-
-The external compatibility suite covers representative version and layout matrices. Additional
-real-world corpora are still valuable for uncommon engine forks and custom metadata.
-
-### AssetBundle
-
-Implemented:
-
-- UnityFS parse, lazy block access, deterministic rebuild, and explicit preserve, uncompressed,
-  LZ4, or LZMA packing;
-- legacy UnityWeb and UnityRaw layouts where the external reference also supports saving them;
-- directory order and duplicate member occurrences;
-- structured rejection of encrypted layouts that cannot be reproduced safely.
-
-UnityCN encrypted UnityFS decryption and encrypted output are not implemented. The writer does not
-publish a silently decrypted substitute.
-
-### WebFile
-
-Implemented:
-
-- UnityWebData and TuanjieWebData signatures;
-- deterministic file-table rebuild;
-- uncompressed, Gzip, and Brotli policies;
-- member replacement and addition;
-- segmented prepared images and independent validation.
-
-Brotli output is valid for the Rust reader. Compatibility with UnityPy's historical Brotli magic
-heuristic remains best-effort and is not used as a universal external acceptance gate.
-
-### Streamed Resources
-
-Implemented:
-
-- exact resolution against streamed-resource sources already present in a workspace;
-- checked range access without filesystem probing;
-- deterministic, budgeted multi-extent allocation;
-- resource-replacement mutation as a public mutation family;
-- prepared artifact digests, validation, and publication evidence.
-
-Broader convenience recipes that coordinate every class-specific metadata shape with newly
-allocated external payloads remain an expansion area.
-
-### Semantic Recipes
-
-Implemented recipes include guarded field replacement, reference replacement, schema replacement,
-sequence edits, Transform and RectTransform changes, hierarchy reparenting, UnityEvent persistent
-calls, material texture references, and AudioClip streamed-resource shapes. Recipe capability
-inspection reports unsupported schema variants instead of falling back to an unsafe setter.
-
-Coverage is intentionally incomplete. New recipes should lower to `MutationPlanFragment`, preserve
-observed schema provenance, and add cross-format tests; they should not create a parallel mutation
-lifecycle.
-
-## Verification
-
-The compatibility evidence is split by risk:
-
-- exact wire matrices for SerializedFile versions and bundle/container layouts;
-- no-op and guarded TypeTree rewrite tests;
-- independent prepared-artifact reparsing;
-- deterministic canonical JSON and digest contracts;
-- commit interruption, discovery, resume, abandon, and finalize tests;
-- optional UnityPy end-to-end reopening;
-- characterization baselines for TypeTree traversal and prepared artifacts.
-
-The opt-in external validator is enabled with `UNITYPY_E2E=1`. It is a second reader, not the
-authority for budget, identity, transaction, or recovery semantics.
-
-## Remaining Priorities
-
-1. Expand real-world encrypted and engine-fork corpora before designing decryption policy.
-2. Add native script-schema generation only when managed and IL2CPP outputs can be validated
-   deterministically across Unity versions.
-3. Broaden semantic recipe coverage from observed schemas and end-to-end game-development needs.
-4. Extend decoded extraction representations without pulling heavy codecs into the core workspace.
-5. Keep Unix, big-endian, compression, and interruption matrices in CI while local development
-   remains resource-conscious.
-
-Any new compatibility feature must preserve caller-owned budgets, stable identities, immutable
-views, canonical contracts, and the prepare-before-publish proof boundary.
+The CLI integration suite checks the bundled banner and audio streams, atlas crops, signed IDs, the 724-vertex mesh, and binary and YAML edits. The [media table](../README.md#media-export) lists output formats. The isolated [search workspace](../tools/search/) has separate tests and release ownership.

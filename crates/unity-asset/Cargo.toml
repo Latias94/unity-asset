@@ -4,13 +4,12 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
-description = "A comprehensive Rust library for parsing Unity asset files (YAML and binary formats)"
+description = "Rust library for parsing, inspecting, and losslessly editing Unity YAML and binary assets"
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 documentation = "https://docs.rs/unity-asset"
 readme = "../../README.md"
-keywords = ["unity", "assets", "parser", "game", "yaml"]
+keywords = ["unity", "assets", "parser", "editor", "yaml"]
 categories = ["parsing", "game-development"]
 exclude = [
     "tests/fixtures/*",
@@ -23,57 +22,36 @@ exclude = [
 ]
 
 [dependencies]
-# Re-export sub-crates
-unity-asset-core = { workspace = true }
-unity-asset-yaml = { workspace = true }
-unity-asset-binary = { workspace = true }
-unity-asset-write = { workspace = true }
-unity-asset-decode = { workspace = true }
-zip = { workspace = true }
-thiserror = { workspace = true }
-serde = { workspace = true }
-serde_json = { workspace = true, features = ["unbounded_depth"] }
-yaml-rust2 = { workspace = true }
-rand = { workspace = true }
-indexmap = { workspace = true }
-unicode-normalization = { workspace = true }
-
-[target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = [
-    "Wdk_Foundation",
-    "Wdk_Storage_FileSystem",
-    "Win32_Foundation",
-    "Win32_Security",
-    "Win32_Storage_FileSystem",
-    "Win32_System_IO",
-    "Win32_System_SystemServices",
-    "Win32_System_Threading",
-    "Win32_System_WindowsProgramming",
-] }
-
-[target.'cfg(unix)'.dependencies]
-rustix = { workspace = true, features = ["fs"] }
-libc = "0.2"
+unity-asset-core = { path = "../unity-asset-core", version = "0.3.0" }
+unity-asset-yaml = { path = "../unity-asset-yaml", version = "0.3.0" }
+unity-asset-binary = { path = "../unity-asset-binary", version = "0.3.0", default-features = false }
+unity-asset-decode = { path = "../unity-asset-decode", version = "0.3.0", optional = true, features = ["full"] }
+indexmap.workspace = true
+ignore.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+zip.workspace = true
 
 [features]
-default = ["mmap"]
-async = ["unity-asset-core/async", "unity-asset-yaml/async"]
+default = ["write", "mmap", "builtin-tpk", "unitycn", "typetree-gen", "generated-classes"]
+write = ["unity-asset-binary/write"]
 mmap = ["unity-asset-binary/mmap"]
-decode = [
-    "unity-asset-decode/audio",
-    "unity-asset-decode/sprite",
-    "unity-asset-decode/texture-advanced",
-]
+builtin-tpk = ["unity-asset-binary/builtin-tpk"]
+unitycn = ["unity-asset-binary/unitycn"]
+typetree-gen = ["unity-asset-binary/typetree-gen"]
+generated-classes = []
+decode = ["dep:unity-asset-decode"]
 
 [dev-dependencies]
-flate2 = { workspace = true }
-image = { workspace = true }
-tempfile = { workspace = true }
-symphonia = { version = "0.5", default-features = false, features = ["ogg", "vorbis"] }
-unity-asset-decode = { workspace = true, features = ["audio"] }
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+
+[[example]]
+name = "generate_typed_classes"
+required-features = ["builtin-tpk"]
 
 [package.metadata.docs.rs]
-no-default-features = true
-all-features = false
-features = ["mmap"]
+features = ["write", "mmap", "builtin-tpk", "unitycn", "typetree-gen", "generated-classes"]
 rustdoc-args = ["--cfg", "docsrs"]

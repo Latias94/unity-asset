@@ -1,0 +1,16 @@
+[package]
+name = "unity-asset-search-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+description = "Core fuzzy matching and query helpers for unity-asset search tooling"
+license.workspace = true
+repository.workspace = true
+keywords = ["unity", "search", "fuzzy"]
+categories = ["command-line-utilities", "game-development"]
+
+[dependencies]
+unicode-normalization.workspace = true
+fuzzy-matcher.workspace = true
+serde.workspace = true

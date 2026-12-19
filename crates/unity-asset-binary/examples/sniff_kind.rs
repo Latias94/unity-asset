@@ -14,13 +14,13 @@ fn main() -> unity_asset_binary::Result<()> {
         .unwrap_or_else(|| PathBuf::from("tests/samples/char_118_yuki.ab"));
 
     if path.is_dir() {
-        return Err(unity_asset_binary::BinaryError::invalid_format(
+        return Err(unity_asset_binary::UnityAssetError::format(
             "Please provide a file path (not a directory)",
         ));
     }
 
     let mut f = std::fs::File::open(&path).map_err(|e| {
-        unity_asset_binary::BinaryError::generic(format!(
+        unity_asset_binary::UnityAssetError::format(format!(
             "Failed to open file {}: {}",
             path.display(),
             e
@@ -29,7 +29,7 @@ fn main() -> unity_asset_binary::Result<()> {
 
     let mut prefix = vec![0u8; 64];
     let n = f.read(&mut prefix).map_err(|e| {
-        unity_asset_binary::BinaryError::generic(format!(
+        unity_asset_binary::UnityAssetError::format(format!(
             "Failed to read file {}: {}",
             path.display(),
             e

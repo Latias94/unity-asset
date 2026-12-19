@@ -4,47 +4,52 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
-description = "Decode/export helpers for Unity assets (Texture/Audio/Sprite) built on unity-asset-binary"
+description = "Media codecs for Unity assets (Texture2D, AudioClip/FSB5, Sprite, Mesh)"
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 documentation = "https://docs.rs/unity-asset-decode"
-keywords = ["unity", "assets", "decode", "export", "parser"]
+keywords = ["unity", "assets", "decode", "texture", "audio"]
 categories = ["parsing", "game-development"]
-include = ["src/**", "assets/**", "tests/**", "Cargo.toml"]
 
 [dependencies]
-unity-asset-binary = { workspace = true }
-unity-asset-core = { workspace = true }
-serde = { workspace = true }
+unity-asset-core = { path = "../unity-asset-core", version = "0.3.0" }
+unity-asset-binary = { path = "../unity-asset-binary", version = "0.3.0", default-features = false }
+indexmap.workspace = true
+serde.workspace = true
 image = { workspace = true, optional = true }
-crc32fast = { version = "1.5", optional = true }
-texture2ddecoder = { version = "0.1", optional = true }
-indexmap = { workspace = true }
-base64 = { version = "0.22", optional = true }
-ogg = { version = "0.9", optional = true }
-serde_json = { workspace = true, optional = true }
-thiserror = { workspace = true }
+texture2ddecoder = { workspace = true, optional = true }
+texture-compressor = { workspace = true, optional = true }
+symphonia = { workspace = true, optional = true }
+flate2 = { workspace = true, optional = true }
+lz4_flex = { workspace = true, optional = true }
 
 [features]
 default = []
-
-texture = ["dep:crc32fast", "dep:image"]
+texture = ["dep:image"]
 texture-advanced = ["texture", "dep:texture2ddecoder"]
-audio = [
-    "dep:base64",
-    "dep:ogg",
-    "dep:serde_json",
+texture-encode = ["texture", "dep:texture-compressor"]
+audio = ["dep:symphonia", "dep:flate2"]
+mesh = []
+sprite = ["texture", "mesh"]
+shader = ["dep:lz4_flex"]
+font = []
+video = []
+full = [
+    "texture",
+    "texture-advanced",
+    "texture-encode",
+    "audio",
+    "mesh",
+    "sprite",
+    "shader",
+    "font",
+    "video",
 ]
-sprite = ["texture"]
-
-full = ["texture", "texture-advanced", "audio", "sprite"]
 
 [dev-dependencies]
-serde_json = { workspace = true }
+hex.workspace = true
+tempfile.workspace = true
 
 [package.metadata.docs.rs]
-no-default-features = true
-all-features = false
 features = ["full"]
 rustdoc-args = ["--cfg", "docsrs"]

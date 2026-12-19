@@ -1,0 +1,153 @@
+name: Upload cargo-dist assets to an existing tag
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag (vMAJOR.MINOR.PATCH)"
+        required: true
+
+concurrency:
+  group: ${{ github.workflow }}-${{ inputs.tag }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  resolve:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      commit: ${{ steps.source.outputs.commit }}
+    steps:
+      - name: Validate tag name
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: '[[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]'
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          persist-credentials: false
+      - name: Resolve tag to a commit
+        id: source
+        shell: bash
+        run: echo "commit=$(git rev-parse 'HEAD^{commit}')" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build dist artifacts
+    needs: resolve
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            targets: x86_64-unknown-linux-musl
+          - os: windows-2025
+            targets: x86_64-pc-windows-msvc
+          - os: macos-15
+            targets: aarch64-apple-darwin,x86_64-apple-darwin
+    steps:
+      - name: Checkout the resolved source commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.commit }}
+          path: source
+          persist-credentials: false
+
+      - name: Checkout tools from the workflow revision
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: release-tools
+          sparse-checkout: scripts
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install verified cargo-dist
+        shell: bash
+        run: python release-tools/scripts/install_cargo_dist.py
+
+      - name: Install Linux musl tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y musl-tools
+          rustup target add x86_64-unknown-linux-musl
+
+      - name: Install macOS targets
+        if: runner.os == 'macOS'
+        run: |
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
+      - name: Build archives
+        shell: bash
+        working-directory: source
+        env:
+          DIST_TARGETS: ${{ matrix.targets }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          IFS=',' read -ra TARGETS <<< "$DIST_TARGETS"
+          for target in "${TARGETS[@]}"; do
+            cargo dist build --artifacts=local --tag "$RELEASE_TAG" --target "$target"
+          done
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.os }}
+          path: |
+            source/target/distrib/*.tar.xz
+            source/target/distrib/*.zip
+            source/target/distrib/*.sha256
+          if-no-files-found: error
+
+  upload:
+    name: Upload to GitHub Release
+    runs-on: ubuntu-24.04
+    needs: [resolve, build]
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          sparse-checkout: scripts
+          persist-credentials: false
+
+      - name: Download dist artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          path: dist-artifacts
+          merge-multiple: false
+
+      - name: Verify archives and assemble release bundle
+        run: python scripts/assemble_release_assets.py dist-artifacts release-bundle
+
+      - name: Reject a moved tag
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          EXPECTED_COMMIT: ${{ needs.resolve.outputs.commit }}
+        run: |
+          commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/tags/$RELEASE_TAG" --jq '.sha')
+          test "$commit" = "$EXPECTED_COMMIT"
+
+      - name: Upload assets to release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag }}
+          files: release-bundle/*
+          fail_on_unmatched_files: true

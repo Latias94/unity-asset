@@ -1,396 +1,308 @@
-use std::path::PathBuf;
-
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use unity_asset::extraction::{ExistingOutputPolicy, ExtractionFailurePolicy};
+use std::path::{Path, PathBuf};
+use unity_asset::ObjectLocator;
 
 #[derive(Parser)]
-#[command(name = "unity-asset")]
-#[command(about = "Typed Unity asset workspace and extraction tools")]
-#[command(version = crate::build_identity::VERSION_REPORT)]
-pub(crate) struct Cli {
-    /// Fail-fast TypeTree parsing.
-    #[arg(long)]
-    pub(crate) strict: bool,
-
-    /// Emit non-fatal load warnings without corrupting structured failures.
-    #[arg(long)]
-    pub(crate) show_warnings: bool,
-
-    /// External TypeTree registry JSON, TPK, or AssetRipper InfoJson directory.
-    #[arg(long)]
-    pub(crate) typetree_registry: Vec<PathBuf>,
-
+#[command(version, about = "Inspect, export and edit Unity assets")]
+pub struct Cli {
+    /// Workers for recursive commands. Zero uses available parallelism.
+    #[arg(long, global = true, default_value_t = 0)]
+    pub jobs: usize,
+    /// External JSON registry, TPK file or AssetRipper InfoJson directory.
+    #[arg(long, global = true)]
+    pub typetree_registry: Vec<PathBuf>,
+    #[arg(long, global = true, value_name = "KEY")]
+    pub unitycn_key: Option<String>,
+    #[arg(long, global = true, value_name = "DIR")]
+    pub managed_dir: Option<PathBuf>,
+    #[arg(long, global = true, value_name = "FILE")]
+    pub il2cpp_metadata: Option<PathBuf>,
+    #[arg(long, global = true, value_name = "FILE", requires = "il2cpp_metadata")]
+    pub il2cpp_binary: Option<PathBuf>,
+    #[arg(long, global = true)]
+    pub no_builtin_tpk: bool,
     #[command(subcommand)]
-    pub(crate) command: Commands,
+    pub command: Command,
+}
+
+#[derive(Args)]
+#[group(required = true, multiple = false)]
+pub struct Input {
+    #[arg(value_name = "INPUT")]
+    path: Option<PathBuf>,
+    #[arg(short, long)]
+    input: Option<PathBuf>,
+}
+impl Input {
+    pub fn path(&self) -> &Path {
+        self.path
+            .as_deref()
+            .or(self.input.as_deref())
+            .expect("required input group")
+    }
 }
 
 #[derive(Subcommand)]
-pub(crate) enum Commands {
-    /// Inspect and mutate one revision-bound Asset Workspace.
-    Workspace(WorkspaceCommand),
-
-    /// Query revision-bound reference facts through structured projections.
-    References(ReferencesCommand),
-
-    /// Export one deterministic, revision-bound artifact set.
-    Export(Box<ExportCommand>),
-
-    /// Extract Unity YAML documents through the canonical extraction planner and publisher.
-    #[command(name = "split-yaml")]
-    SplitYaml {
+pub enum Command {
+    /// Parse a Unity YAML document or recursively scan a directory.
+    ParseYaml {
+        #[command(flatten)]
+        input: Input,
+        #[arg(short, long, value_enum, default_value = "summary")]
+        format: YamlFormat,
+    },
+    /// List every directory node, including streamed resources.
+    ListBundle {
+        #[command(flatten)]
+        input: Input,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List objects and reusable locator keys without decoding whole objects.
+    ListObjects(List),
+    /// Resolve container paths and their preload tables.
+    FindObject {
+        #[command(flatten)]
+        input: Input,
+        #[arg(long, default_value = "*")]
+        pattern: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Read a single object by locator key or signed path ID.
+    InspectObject(Inspect),
+    /// Scan binary pointers and report resolved targets.
+    #[command(name = "scan-pptr")]
+    ScanPptr(Graph),
+    /// Show outgoing dependencies, optionally rooted at one path ID.
+    Deps(Graph),
+    /// Build a reference graph including editor YAML.
+    #[command(visible_alias = "graph")]
+    ProjectGraph(Graph),
+    /// Summarize container headers and serialized file versions.
+    Stats(Stats),
+    /// Count signed object IDs in each serialized file.
+    #[command(name = "stats-pathid")]
+    StatsPathid(Stats),
+    /// Write embedded and generated type trees as a schema 2 JSON registry.
+    #[command(name = "dump-typetree-registry")]
+    DumpRegistry {
+        /// Unity version for generated trees (defaults to INPUT's version or 2021.3.0f1).
+        #[arg(long, value_name = "VER")]
+        unity_version: Option<String>,
+        #[arg(value_name = "INPUT", conflicts_with = "input")]
+        path: Option<PathBuf>,
         #[arg(short, long)]
-        input: PathBuf,
+        input: Option<PathBuf>,
         #[arg(short, long)]
         output: PathBuf,
-        #[arg(long, value_enum, default_value_t = ExistingOutputArg::Error)]
-        existing_output: ExistingOutputArg,
     },
-
-    /// List physical AssetBundle nodes through the low-level binary adapter.
-    #[command(name = "list-bundle")]
-    ListBundle {
-        #[arg(short, long)]
-        input: PathBuf,
-        #[arg(long, default_value = "")]
-        filter: String,
-        #[arg(long)]
-        verbose: bool,
-    },
+    /// Export raw objects or decode supported media.
+    Export(Export),
+    /// Rewrite a bundle or directory of bundles using the selected compression.
+    Repack(Repack),
+    /// Patch an existing YAML field by anchor and dot/index path.
+    EditYaml(YamlEdit),
+    /// Replace TextAsset.m_Script in a serialized file or bundle.
+    EditTextAsset(TextEdit),
+    #[cfg(feature = "decode")]
+    EditTexture(TextureEdit),
 }
-
-#[derive(Debug, Clone, Copy, ValueEnum)]
-pub(crate) enum ExistingOutputArg {
-    Error,
-    Skip,
-    Replace,
+#[derive(Clone, Copy, ValueEnum)]
+pub enum YamlFormat {
+    Summary,
+    Detailed,
+    Json,
 }
-
-impl ExistingOutputArg {
-    pub(crate) const fn into_policy(self) -> ExistingOutputPolicy {
-        match self {
-            Self::Error => ExistingOutputPolicy::Error,
-            Self::Skip => ExistingOutputPolicy::Skip,
-            Self::Replace => ExistingOutputPolicy::Replace,
-        }
-    }
+#[derive(Clone, Copy, ValueEnum)]
+pub enum GraphFormat {
+    Summary,
+    Json,
+    Dot,
 }
-
-#[derive(Debug, Clone, Copy, ValueEnum)]
-pub(crate) enum ExtractionFailureArg {
-    CollectAll,
-    StopInPlanOrder,
+#[derive(Clone, Copy, ValueEnum)]
+pub enum Kind {
+    #[value(alias = "all")]
+    Auto,
+    Bundle,
+    #[value(alias = "serialized-file")]
+    Serialized,
+    #[value(alias = "webfile")]
+    Web,
 }
-
-impl ExtractionFailureArg {
-    pub(crate) const fn into_policy(self) -> ExtractionFailurePolicy {
-        match self {
-            Self::CollectAll => ExtractionFailurePolicy::CollectAll,
-            Self::StopInPlanOrder => ExtractionFailurePolicy::StopInPlanOrder,
-        }
-    }
+#[derive(Clone, Copy, ValueEnum)]
+pub enum Packer {
+    None,
+    Lz4,
+    Lz4hc,
+    Lzma,
+    Original,
 }
 
 #[derive(Args)]
-pub(crate) struct WorkspaceCommand {
-    #[command(subcommand)]
-    pub(crate) command: WorkspaceSubcommand,
+pub struct List {
+    #[command(flatten)]
+    pub input: Input,
+    #[arg(long, value_enum, default_value = "auto")]
+    pub kind: Kind,
+    #[arg(long, value_delimiter = ',')]
+    pub class_id: Vec<i32>,
+    #[arg(long)]
+    pub json: bool,
 }
-
-#[derive(Subcommand)]
-pub(crate) enum WorkspaceSubcommand {
-    /// Print the stable machine-readable capability catalog.
-    Capabilities,
-
-    /// Inspect immutable workspace state.
-    Inspect(WorkspaceInspectCommand),
-
-    /// Validate persisted mutation plans.
-    Plan(WorkspacePlanCommand),
-
-    /// Build and prove a zero-write candidate revision.
-    Prepare {
-        #[arg(short, long)]
-        input: PathBuf,
-        /// MutationPlan JSON file, or `-` for stdin.
-        #[arg(long)]
-        plan: PathBuf,
-    },
-
-    /// Inspect one object through the prepared read-your-writes view.
-    Preview {
-        #[arg(short, long)]
-        input: PathBuf,
-        /// MutationPlan JSON file, or `-` for stdin.
-        #[arg(long)]
-        plan: PathBuf,
-        /// ObjectAddress JSON file, or `-` for stdin.
-        #[arg(long)]
-        address_json: PathBuf,
-    },
-
-    /// Re-prepare and durably publish one exact mutation plan.
-    Commit {
-        #[arg(short, long)]
-        input: PathBuf,
-        /// MutationPlan JSON file, or `-` for stdin.
-        #[arg(long)]
-        plan: PathBuf,
-        /// Existing absolute containment root for publication and recovery.
-        #[arg(long)]
-        publication_root: PathBuf,
-    },
-
-    /// Discover, resume, abandon, or finalize durable recovery evidence.
-    Recover(WorkspaceRecoverCommand),
-}
-
 #[derive(Args)]
-pub(crate) struct WorkspaceInspectCommand {
-    #[command(subcommand)]
-    pub(crate) command: WorkspaceInspectSubcommand,
+pub struct Inspect {
+    #[command(flatten)]
+    pub input: Input,
+    #[arg(long, required_unless_present = "path_id", conflicts_with = "path_id")]
+    pub key: Option<ObjectLocator>,
+    #[arg(long, allow_negative_numbers = true)]
+    pub path_id: Option<i64>,
+    /// Require complete schema coverage and exact object consumption.
+    #[arg(long)]
+    pub strict: bool,
+    #[arg(long)]
+    pub json: bool,
 }
-
-#[derive(Subcommand)]
-pub(crate) enum WorkspaceInspectSubcommand {
-    /// Inspect all loaded sources without reparsing or reopening them.
-    Sources {
-        #[arg(short, long)]
-        input: PathBuf,
-    },
-
-    /// Inspect all loaded objects in deterministic address order.
-    Objects {
-        #[arg(short, long)]
-        input: PathBuf,
-    },
-
-    /// Inspect one object by a structured ObjectAddress.
-    Object {
-        #[arg(short, long)]
-        input: PathBuf,
-        /// ObjectAddress JSON file, or `-` for stdin.
-        #[arg(long)]
-        address_json: PathBuf,
-    },
-
-    /// Inspect every matching AssetBundle m_Container occurrence.
-    #[command(name = "bundle-containers")]
-    BundleContainers {
-        #[arg(short, long)]
-        input: PathBuf,
-        /// BundleContainerQuery JSON file, or `-` for stdin.
-        #[arg(long)]
-        query_json: PathBuf,
-    },
-}
-
 #[derive(Args)]
-pub(crate) struct WorkspacePlanCommand {
-    #[command(subcommand)]
-    pub(crate) command: WorkspacePlanSubcommand,
-}
-
-#[derive(Subcommand)]
-pub(crate) enum WorkspacePlanSubcommand {
-    /// Parse, validate, and emit the current canonical MutationPlan JSON.
-    Validate {
-        /// MutationPlan JSON file, or `-` for stdin.
-        #[arg(long)]
-        plan: PathBuf,
-    },
-}
-
-#[derive(Args)]
-pub(crate) struct WorkspaceRecoverCommand {
-    #[command(subcommand)]
-    pub(crate) command: WorkspaceRecoverSubcommand,
-}
-
-#[derive(Subcommand)]
-pub(crate) enum WorkspaceRecoverSubcommand {
-    /// List canonical recovery candidates below one publication root.
-    Discover {
-        #[arg(long)]
-        publication_root: PathBuf,
-    },
-
-    /// Resume filesystem publication without attaching a workspace baseline.
-    Resume {
-        /// RecoveryLocator JSON file, or `-` for stdin.
-        #[arg(long)]
-        locator_json: PathBuf,
-    },
-
-    /// Roll back an unfinished publication when the journal proves it is safe.
-    Abandon {
-        /// RecoveryLocator JSON file, or `-` for stdin.
-        #[arg(long)]
-        locator_json: PathBuf,
-    },
-
-    /// Reopen trusted sources and attach a recovered publication to the workspace.
-    Finalize {
-        #[arg(short, long)]
-        input: PathBuf,
-        /// RecoveryLocator JSON file, or `-` for stdin.
-        #[arg(long)]
-        locator_json: PathBuf,
-    },
-}
-
-#[derive(Args)]
-pub(crate) struct ReferencesCommand {
-    #[command(subcommand)]
-    pub(crate) command: ReferencesSubcommand,
-}
-
-#[derive(Subcommand)]
-pub(crate) enum ReferencesSubcommand {
-    /// Emit one versioned JSON reference-graph projection.
-    Graph {
-        #[arg(short, long)]
-        input: PathBuf,
-        /// Apply Unity-project root filtering for generated directories.
-        #[arg(long)]
-        unity_project: bool,
-        /// Maximum facts included in the projection.
-        #[arg(long, default_value_t = 200_000)]
-        max_facts: u64,
-    },
-}
-
-#[derive(Args)]
-pub(crate) struct ExportCommand {
+pub struct Graph {
+    #[command(flatten)]
+    pub input: Input,
+    #[arg(long, value_enum, default_value = "summary")]
+    pub format: GraphFormat,
+    #[arg(long, allow_negative_numbers = true)]
+    pub path_id: Option<i64>,
+    /// Report reference resolution counts and unresolved references for the input.
+    #[arg(long)]
+    pub diagnostics: bool,
+    /// Limit traversal to this distance from --path-id (the root is at depth zero).
+    #[arg(long, requires = "path_id")]
+    pub max_depth: Option<usize>,
+    /// Limit traversal to this many nodes, including the root.
+    #[arg(long, requires = "path_id")]
+    pub max_nodes: Option<usize>,
     #[arg(short, long)]
-    pub(crate) input: PathBuf,
-
+    pub output: Option<PathBuf>,
+}
+#[derive(Args)]
+pub struct Stats {
+    #[command(flatten)]
+    pub input: Input,
+    #[arg(long, value_enum, default_value = "auto")]
+    pub kind: Kind,
+    #[arg(long)]
+    pub check_duplicates: bool,
+    #[arg(long)]
+    pub json: bool,
+}
+#[derive(Clone, Copy, ValueEnum, Debug, PartialEq, Eq, serde::Serialize)]
+pub enum AudioFormat {
+    Wav,
+    Ogg,
+}
+#[cfg(feature = "decode")]
+#[derive(Args)]
+pub struct TextureEdit {
+    #[command(flatten)]
+    pub input: Input,
+    #[arg(long, allow_negative_numbers = true)]
+    pub path_id: i64,
+    #[arg(long)]
+    pub image: PathBuf,
+    #[arg(long, value_name = "FMT")]
+    pub format: Option<String>,
     #[arg(short, long)]
-    pub(crate) output: PathBuf,
-
-    /// Execute a canonical ExtractionPlan JSON file, or `-` for stdin.
+    pub output: PathBuf,
+    #[arg(long, value_enum, default_value = "original")]
+    pub packer: Packer,
+    #[arg(long)]
+    pub verify: bool,
+}
+#[derive(Args)]
+pub struct Export {
+    #[arg(long, value_enum, default_value = "wav")]
+    pub audio_format: AudioFormat,
+    #[arg(long, requires = "decode")]
+    pub cascade: bool,
+    #[command(flatten)]
+    pub input: Input,
+    #[arg(short, long)]
+    pub output: PathBuf,
+    #[arg(long, value_enum, default_value = "auto")]
+    pub kind: Kind,
+    #[arg(long, value_delimiter = ',')]
+    pub class_id: Vec<i32>,
+    #[arg(long)]
+    pub decode: bool,
+    /// JSON Lines report, defaulting to manifest.jsonl in the output directory.
+    #[arg(long)]
+    pub manifest: Option<PathBuf>,
+    /// Reuse matching successful outputs from a previous JSON Lines report.
+    #[arg(long, conflicts_with = "retry_failed_from")]
+    pub resume: Option<PathBuf>,
+    /// Select only previously failed objects or sources.
+    #[arg(long)]
+    pub retry_failed_from: Option<PathBuf>,
+    #[arg(long)]
+    pub continue_on_error: bool,
+    #[arg(long)]
+    pub overwrite: bool,
+    #[arg(long)]
+    pub dry_run: bool,
+}
+#[derive(Args)]
+pub struct Repack {
+    #[command(flatten)]
+    pub input: Input,
+    #[arg(short, long, required_unless_present = "dry_run")]
+    pub output: Option<PathBuf>,
+    #[arg(long, value_enum, default_value = "original")]
+    pub packer: Packer,
+    #[arg(long)]
+    pub verify: bool,
+    #[arg(long)]
+    pub dry_run: bool,
+}
+#[derive(Args)]
+pub struct YamlEdit {
+    #[command(flatten)]
+    pub input: Input,
+    #[arg(long, allow_negative_numbers = true)]
+    pub anchor: i64,
+    #[arg(long)]
+    pub field: String,
+    #[arg(long, allow_negative_numbers = true)]
+    pub value: String,
+    #[arg(
+        short,
+        long,
+        required_unless_present_any = ["in_place", "dry_run"],
+        conflicts_with = "in_place"
+    )]
+    pub output: Option<PathBuf>,
+    #[arg(long)]
+    pub in_place: bool,
+    #[arg(long)]
+    pub dry_run: bool,
+}
+#[derive(Args)]
+pub struct TextEdit {
+    #[command(flatten)]
+    pub input: Input,
+    #[arg(long, allow_negative_numbers = true)]
+    pub path_id: i64,
     #[arg(
         long,
-        conflicts_with_all = ["request", "dry_run"],
-        required_unless_present = "request"
+        required_unless_present = "from_file",
+        conflicts_with = "from_file"
     )]
-    pub(crate) plan: Option<PathBuf>,
-
-    /// Build a plan from a canonical ExtractionRequest JSON file, or `-` for stdin.
-    #[arg(long, conflicts_with = "plan", required_unless_present = "plan")]
-    pub(crate) request: Option<PathBuf>,
-
-    /// Print the canonical ExtractionPlan without writing artifacts.
-    #[arg(long, conflicts_with_all = ["resume", "plan", "manifest"])]
-    pub(crate) dry_run: bool,
-
-    /// Read a canonical extraction manifest and verify resumable artifacts.
+    pub text: Option<String>,
     #[arg(long)]
-    pub(crate) resume: Option<PathBuf>,
-
-    /// Publish the canonical manifest at this relative path under `--output`.
-    #[arg(long, conflicts_with = "dry_run")]
-    pub(crate) manifest: Option<PathBuf>,
-
-    #[arg(long, value_enum, default_value_t = ExistingOutputArg::Error)]
-    pub(crate) existing_output: ExistingOutputArg,
-
-    #[arg(long, value_enum, default_value_t = ExtractionFailureArg::CollectAll)]
-    pub(crate) failure: ExtractionFailureArg,
-
+    pub from_file: Option<PathBuf>,
+    #[arg(short, long)]
+    pub output: PathBuf,
+    #[arg(long, value_enum, default_value = "original")]
+    pub packer: Packer,
     #[arg(long)]
-    pub(crate) workers: Option<usize>,
-
-    #[arg(long)]
-    pub(crate) max_in_flight_bytes: Option<u64>,
-
-    /// Cap simultaneous open files; the safe publication minimum is 5.
-    #[arg(long)]
-    pub(crate) max_open_files: Option<usize>,
-
-    /// Cap total bytes published by this execution.
-    #[arg(long)]
-    pub(crate) max_output_bytes: Option<u64>,
-
-    /// Cap cumulative final-path bytes read to verify persisted evidence.
-    #[arg(long)]
-    pub(crate) max_evidence_verification_bytes: Option<u64>,
-
-    #[arg(long)]
-    pub(crate) max_report_bytes: Option<u64>,
-}
-
-#[cfg(test)]
-mod tests {
-    use clap::Parser;
-
-    use super::{Cli, Commands, WorkspaceInspectSubcommand, WorkspaceSubcommand};
-
-    #[test]
-    fn workspace_inspection_uses_nested_typed_commands() {
-        let cli = Cli::try_parse_from([
-            "unity-asset",
-            "workspace",
-            "inspect",
-            "object",
-            "--input",
-            "game.ab",
-            "--address-json",
-            "address.json",
-        ])
-        .unwrap();
-        let Commands::Workspace(command) = cli.command else {
-            panic!("workspace command expected");
-        };
-        let WorkspaceSubcommand::Inspect(command) = command.command else {
-            panic!("workspace inspect command expected");
-        };
-        assert!(matches!(
-            command.command,
-            WorkspaceInspectSubcommand::Object { .. }
-        ));
-    }
-
-    #[test]
-    fn extraction_requires_exactly_one_typed_contract() {
-        assert!(
-            Cli::try_parse_from([
-                "unity-asset",
-                "export",
-                "--input",
-                "game.ab",
-                "--output",
-                "out",
-            ])
-            .is_err()
-        );
-        assert!(
-            Cli::try_parse_from([
-                "unity-asset",
-                "export",
-                "--input",
-                "game.ab",
-                "--output",
-                "out",
-                "--request",
-                "request.json",
-                "--plan",
-                "plan.json",
-            ])
-            .is_err()
-        );
-        assert!(
-            Cli::try_parse_from([
-                "unity-asset",
-                "export",
-                "--input",
-                "game.ab",
-                "--output",
-                "out",
-                "--request",
-                "request.json",
-                "--dry-run",
-            ])
-            .is_ok()
-        );
-    }
+    pub verify: bool,
 }

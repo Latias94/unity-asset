@@ -1,0 +1,29 @@
+[package]
+name = "unity-asset-search-daemon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+description = "Local HTTP daemon for Unity project search"
+license.workspace = true
+repository.workspace = true
+keywords = ["unity", "search", "daemon", "references"]
+categories = ["command-line-utilities", "game-development"]
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+clap.workspace = true
+tower-http.workspace = true
+rand.workspace = true
+hex.workspace = true
+notify.workspace = true
+unity-asset-search-index = { path = "../../crates/unity-asset-search-index", version = "0.3.0" }
+form_urlencoded.workspace = true
+tempfile.workspace = true
+
+[dev-dependencies]
+tower.workspace = true

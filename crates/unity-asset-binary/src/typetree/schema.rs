@@ -1,24 +1,56 @@
-//! Canonical, immutable TypeTree schemas used by semantic traversals.
-
-use std::cmp::Ordering;
-use std::iter::FusedIterator;
-use std::ops::Range;
-use std::sync::Arc;
-
-use thiserror::Error;
-use unity_asset_core::{AssetLoadBudget, BudgetError, DigestBuildError, DigestV1, DigestV1Builder};
-
-mod compile;
-
-#[cfg(test)]
-mod tests;
-
-const SEMANTIC_DIGEST_PREFIX: &[u8] = b"unity-asset:typetree-schema:semantic:v1\0";
-
-/// Canonical primitive kinds understood by every TypeTree traversal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum PrimitiveKind {
-    Bool,
+use super::TypeTree;
+use crate::{BinaryReader, Error, Result, check_limit};
+use indexmap::IndexMap;
+use std::{collections::HashMap, sync::Arc};
+use unity_asset_core::{PPtr, TypedArray as A, UnityClass, UnityValue as V};
+pub type RefTypes = HashMap<(String, String, String), Arc<TypeTree>>;
+#[derive(Debug, Clone, Copy)]
+pub struct DecodeLimits {
+    pub max_elements: usize,
+    pub max_bytes: usize,
+    pub max_depth: usize,
+}
+impl Default for DecodeLimits {
+    fn default() -> Self {
+        Self {
+            max_elements: 64 << 20,
+            max_bytes: 256 << 20,
+            max_depth: 128,
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum DecodeMode {
+    #[default]
+    Strict,
+    Lenient,
+}
+#[derive(Clone, Copy, Default)]
+pub struct DecodeOptions<'a> {
+    pub limits: DecodeLimits,
+    pub mode: DecodeMode,
+    pub ref_types: Option<&'a RefTypes>,
+}
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Op {
+    Primitive(Primitive),
+    String,
+    Bytes,
+    Array(usize),
+    Struct,
+    PPtr(PPtrLayout),
+    Opaque(usize),
+    Unknown,
+}
+#[derive(Debug, Clone, Copy)]
+pub struct PPtrLayout {
+    pub file_id: usize,
+    pub path_id: usize,
+    file: Primitive,
+    path: Primitive,
+}
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum Primitive {
     I8,
     U8,
     I16,
@@ -29,1091 +61,900 @@ pub enum PrimitiveKind {
     U64,
     F32,
     F64,
+    Bool,
+}
+use Primitive::*;
+
+fn primitive_type(ty: &str) -> Option<Primitive> {
+    Some(match ty {
+        "SInt8" => I8,
+        "UInt8" | "char" => U8,
+        "short" | "SInt16" => I16,
+        "UInt16" | "unsigned short" => U16,
+        "int" | "SInt32" => I32,
+        "UInt32" | "unsigned int" | "Type*" => U32,
+        "SInt64" | "long long" => I64,
+        "UInt64" | "unsigned long long" | "FileSize" => U64,
+        "float" => F32,
+        "double" => F64,
+        "bool" => Bool,
+        _ => return None,
+    })
 }
 
-impl PrimitiveKind {
-    /// Returns the encoded width of one value in bytes.
-    #[must_use]
-    pub const fn width(self) -> u8 {
-        match self {
-            Self::Bool | Self::I8 | Self::U8 => 1,
-            Self::I16 | Self::U16 => 2,
-            Self::I32 | Self::U32 | Self::F32 => 4,
-            Self::I64 | Self::U64 | Self::F64 => 8,
-        }
-    }
-
-    /// Returns integer signedness, or `None` for booleans and floating-point values.
-    #[must_use]
-    pub const fn signedness(self) -> Option<IntegerSignedness> {
-        match self {
-            Self::I8 | Self::I16 | Self::I32 | Self::I64 => Some(IntegerSignedness::Signed),
-            Self::U8 | Self::U16 | Self::U32 | Self::U64 => Some(IntegerSignedness::Unsigned),
-            Self::Bool | Self::F32 | Self::F64 => None,
-        }
-    }
-
-    #[must_use]
-    pub const fn is_integer(self) -> bool {
-        self.signedness().is_some()
-    }
-
-    #[must_use]
-    pub const fn is_float(self) -> bool {
-        matches!(self, Self::F32 | Self::F64)
-    }
+fn is_integer(p: Primitive) -> bool {
+    matches!(p, I8 | U8 | I16 | U16 | I32 | U32 | I64 | U64)
 }
 
-/// Signedness of an integer primitive.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum IntegerSignedness {
-    Signed,
-    Unsigned,
+fn is_pptr_type(ty: &str) -> bool {
+    ty == "PPtr" || ty.starts_with("PPtr<")
 }
 
-/// Compatibility projection of a TypeTree node's semantic shape.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum SemanticKind {
-    Scalar(PrimitiveKind),
-    String,
-    TypelessData,
-    Sequence,
-    Map,
-    Pair,
-    PPtr,
-    ReferencedObject,
-    ManagedPayload,
-    ManagedRegistry,
-    Record,
-    OpaqueFixed { byte_size: u64 },
-}
-
-const fn guards_managed_registry(kind: SemanticKind) -> bool {
-    matches!(
-        kind,
-        SemanticKind::Record | SemanticKind::ManagedRegistry | SemanticKind::PPtr
-    )
-}
-
-/// Lexically inherited state shared by every adapter traversing a canonical schema.
-///
-/// Unity applies the managed-registry guard only while iterating generic record-like children.
-/// State changes flow to later siblings and their descendants, but a nested record receives a copy
-/// and cannot mutate its parent's state.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct TypeTreeTraversalContext {
-    has_managed_registry: bool,
-}
-
-impl TypeTreeTraversalContext {
-    #[must_use]
-    pub const fn root() -> Self {
-        Self {
-            has_managed_registry: false,
-        }
-    }
-
-    /// Returns the context for one child, or `None` when a duplicate registry has zero extent.
-    ///
-    /// Call this on a local copy while iterating siblings. Pair, ReferencedObject, and collection
-    /// adapters intentionally do not update the registry guard.
-    #[must_use]
-    pub fn descend(&mut self, parent: SchemaNode<'_>, child: SchemaNode<'_>) -> Option<Self> {
-        debug_assert!(std::ptr::eq(parent.arena, child.arena));
-        if guards_managed_registry(parent.kind()) && child.kind() == SemanticKind::ManagedRegistry {
-            if self.has_managed_registry {
-                return None;
-            }
-            self.has_managed_registry = true;
-        }
-        Some(*self)
-    }
-}
-
-/// An immutable, compiled TypeTree program.
-///
-/// Cloning this value is cheap. Raw TypeTree nodes are never exposed through this interface.
-#[derive(Debug, Clone)]
-pub struct TypeTreeSchema {
-    program: Arc<SchemaProgram>,
-    managed: Option<Arc<ManagedReferenceCatalog>>,
-}
-
-#[derive(Debug, Error)]
-pub enum TypeTreeSemanticDigestError {
-    #[error(transparent)]
-    Budget(#[from] BudgetError),
-    #[error(transparent)]
-    Digest(#[from] DigestBuildError),
-}
-
-impl TypeTreeSchema {
-    #[must_use]
-    pub fn root(&self) -> SchemaNode<'_> {
-        self.node(self.program.root)
-    }
-
-    #[must_use]
-    pub fn node_count(&self) -> usize {
-        self.program.arena.nodes.len()
-            + self
-                .managed
-                .as_deref()
-                .map_or(0, |catalog| catalog.arena.nodes.len())
-    }
-
-    /// Returns the versioned digest of this schema's complete compiled semantic contract.
-    ///
-    /// The digest covers the primary tree, every managed-reference type, semantic layouts,
-    /// alignment, and ordered child relationships. Encoding runs twice without recursion or
-    /// allocation: once to determine its exact length and once to stream into [`DigestV1Builder`].
-    pub fn semantic_digest(&self) -> Result<DigestV1, DigestBuildError> {
-        let mut length = SemanticDigestLength::default();
-        self.encode_semantic_digest(&mut length)?;
-
-        let mut stream = SemanticDigestStream::new(length.encoded_length());
-        self.encode_semantic_digest(&mut stream)?;
-        stream.finalize()
-    }
-
-    /// Computes the semantic digest while charging one complete schema traversal.
-    pub fn semantic_digest_with_budget(
-        &self,
-        budget: &mut AssetLoadBudget,
-    ) -> Result<DigestV1, TypeTreeSemanticDigestError> {
-        let managed_entries = self
-            .managed
-            .as_deref()
-            .map_or(0, |catalog| catalog.reference_index.len());
-        let entries = self
-            .node_count()
-            .checked_add(managed_entries)
-            .and_then(|entries| entries.checked_add(1))
-            .ok_or(BudgetError::ArithmeticOverflow {
-                resource: "typetree_semantic_digest",
-            })?;
-        budget.consume_entries(u64::try_from(entries).map_err(|_| {
-            BudgetError::ArithmeticOverflow {
-                resource: "typetree_semantic_digest",
-            }
-        })?)?;
-        Ok(self.semantic_digest()?)
-    }
-
-    fn encode_semantic_digest(
-        &self,
-        sink: &mut impl SemanticDigestSink,
-    ) -> Result<(), DigestBuildError> {
-        sink.write_raw(SEMANTIC_DIGEST_PREFIX)?;
-        encode_schema_tree(&self.program.arena, self.program.root, sink)?;
-
-        match self.managed.as_deref() {
-            None => sink.write_u8(digest_tag::CATALOG_ABSENT),
-            Some(catalog) => {
-                sink.write_u8(digest_tag::CATALOG_PRESENT)?;
-                sink.write_count(catalog.reference_index.len())?;
-                for reference in &catalog.reference_index {
-                    sink.write_framed(reference.key.class_name.as_bytes())?;
-                    sink.write_framed(reference.key.namespace.as_bytes())?;
-                    sink.write_framed(reference.key.assembly_name.as_bytes())?;
-                    encode_schema_tree(&catalog.arena, reference.root, sink)?;
+fn pptr_layout(nodes: &[super::TypeNode], i: usize) -> Result<PPtrLayout> {
+    let parent_level = nodes[i].level;
+    let end = nodes[i].subtree_end;
+    let mut file_id = None;
+    let mut path_id = None;
+    let mut child = i + 1;
+    while child < end {
+        if nodes[child].level == parent_level.saturating_add(1) {
+            let name = nodes[child].name.as_str();
+            let kind = if matches!(name, "m_FileID" | "fileID") {
+                Some(&mut file_id)
+            } else if matches!(name, "m_PathID" | "pathID") {
+                Some(&mut path_id)
+            } else {
+                None
+            };
+            if let Some(slot) = kind {
+                if slot.is_some() {
+                    return Err(Error::format(format!("duplicate PPtr field {name}")));
                 }
-                Ok(())
+                let primitive = primitive_type(&nodes[child].type_name)
+                    .filter(|primitive| is_integer(*primitive))
+                    .ok_or_else(|| Error::format(format!("PPtr field {name} is not an integer")))?;
+                if nodes[child].subtree_end != child + 1 {
+                    return Err(Error::format(format!("PPtr field {name} is not a leaf")));
+                }
+                if name == "m_FileID" || name == "fileID" {
+                    if primitive.width() > 4 {
+                        return Err(Error::format("PPtr file_id exceeds 32 bits"));
+                    }
+                    *slot = Some((child, primitive));
+                } else {
+                    *slot = Some((child, primitive));
+                }
             }
         }
+        child = nodes[child].subtree_end.max(child + 1);
     }
+    let (file_id, file) = file_id.ok_or_else(|| Error::format("PPtr is missing file_id"))?;
+    let (path_id, path) = path_id.ok_or_else(|| Error::format("PPtr is missing path_id"))?;
+    Ok(PPtrLayout {
+        file_id,
+        path_id,
+        file,
+        path,
+    })
+}
 
-    fn node(&self, id: NodeId) -> SchemaNode<'_> {
-        SchemaNode {
-            arena: &self.program.arena,
-            id,
-        }
-    }
-
-    pub(super) fn owns_node(&self, node: SchemaNode<'_>) -> bool {
-        std::ptr::eq(&self.program.arena, node.arena)
-            || self
-                .managed
-                .as_deref()
-                .is_some_and(|catalog| std::ptr::eq(&catalog.arena, node.arena))
-    }
-
-    /// Resolves a managed-reference TypeTree without allocating a lookup key.
-    ///
-    /// An empty class name represents a null managed reference and intentionally resolves to
-    /// `None`; traversal adapters must treat that case as a zero-extent payload.
-    #[must_use]
-    pub fn resolve_managed_root(
-        &self,
-        class_name: &str,
-        namespace: &str,
-        assembly_name: &str,
-    ) -> Option<SchemaNode<'_>> {
-        if class_name.is_empty() {
-            return None;
-        }
-
-        let catalog = self.managed.as_deref()?;
-        catalog
-            .reference_index
-            .binary_search_by(|entry| entry.compare(class_name, namespace, assembly_name))
-            .ok()
-            .map(|index| SchemaNode {
-                arena: &catalog.arena,
-                id: catalog.reference_index[index].root,
+pub(super) fn compile(nodes: &[super::TypeNode]) -> Result<Vec<Op>> {
+    nodes
+        .iter()
+        .enumerate()
+        .map(|(i, n)| {
+            let leaf = i + 1 == n.subtree_end;
+            if leaf && n.type_flags & 32 != 0 {
+                return Ok(Op::Unknown);
+            }
+            let ty = n.type_name.as_str();
+            if ty == "string" {
+                return Ok(Op::String);
+            }
+            if ty == "TypelessData" {
+                return Ok(Op::Bytes);
+            }
+            if is_pptr_type(ty) {
+                return Ok(Op::PPtr(pptr_layout(nodes, i)?));
+            }
+            if let Some(primitive) = primitive_type(ty) {
+                return Ok(Op::Primitive(primitive));
+            }
+            let array = if ty == "Array" {
+                Some(i)
+            } else if !leaf
+                && nodes[i + 1].type_name == "Array"
+                && nodes[i + 1].subtree_end == n.subtree_end
+            {
+                Some(i + 1)
+            } else {
+                None
+            };
+            if let Some(a) = array {
+                if a + 2 >= n.subtree_end
+                    || nodes[a + 1].subtree_end != a + 2
+                    || nodes[a + 2].subtree_end != n.subtree_end
+                {
+                    return Err(Error::format("malformed Array"));
+                }
+                return Ok(Op::Array(a + 2));
+            }
+            Ok(if !leaf {
+                Op::Struct
+            } else if n.byte_size >= 0 {
+                Op::Opaque(n.byte_size as usize)
+            } else {
+                Op::Unknown
             })
+        })
+        .collect()
+}
+impl Primitive {
+    fn width(self) -> usize {
+        match self {
+            Bool | I8 | U8 => 1,
+            I16 | U16 => 2,
+            I32 | U32 | F32 => 4,
+            _ => 8,
+        }
+    }
+    fn read(self, r: &mut BinaryReader) -> Result<V> {
+        Ok(match self {
+            Bool => V::Bool(r.u8()? != 0),
+            I8 => r.i8()?.into(),
+            U8 => r.u8()?.into(),
+            I16 => r.i16()?.into(),
+            U16 => r.u16()?.into(),
+            I32 => r.i32()?.into(),
+            U32 => r.u32()?.into(),
+            I64 => r.i64()?.into(),
+            U64 => r.u64()?.into(),
+            F32 => r.f32()?.into(),
+            F64 => r.f64()?.into(),
+        })
+    }
+    fn array(self, r: &mut BinaryReader, n: usize, keep: bool, aligned: bool) -> Result<V> {
+        let width = self.width();
+        // The first element may begin at any byte. Following aligned elements
+        // start at a multiple of four, even for 8- and 16-bit primitives.
+        let bytes = if aligned && n > 0 {
+            let first = crate::io::aligned(crate::add(r.position(), width)?, 4)? - r.position();
+            crate::add(
+                first,
+                (n - 1).checked_mul(width.max(4)).ok_or_else(|| r.eof(n))?,
+            )?
+        } else {
+            n.checked_mul(width).ok_or_else(|| r.eof(n))?
+        };
+        if bytes > r.remaining() {
+            return Err(r.eof(bytes));
+        }
+        if !keep {
+            r.read_slice(bytes)?;
+            return Ok(V::Null);
+        }
+        macro_rules! values {
+            ($t:ident) => {
+                (0..n)
+                    .map(|_| {
+                        let x = r.$t()?;
+                        if aligned {
+                            r.align(4)?
+                        }
+                        Ok(x)
+                    })
+                    .collect::<Result<Vec<_>>>()?
+            };
+        }
+        macro_rules! read {
+            ($t:ident,$kind:ident) => {
+                A::$kind(values!($t))
+            };
+        }
+        Ok(V::typed_array(match self {
+            Bool => A::Bool(values!(u8).into_iter().map(|b| b != 0).collect()),
+            I8 | U8 if aligned => return Ok(V::Bytes(values!(u8))),
+            I8 | U8 => return Ok(V::Bytes(r.read_slice(n)?.to_vec())),
+            I16 => read!(i16, I16),
+            U16 => read!(u16, U16),
+            I32 => read!(i32, I32),
+            U32 => read!(u32, U32),
+            I64 => read!(i64, I64),
+            U64 => read!(u64, U64),
+            F32 => read!(f32, F32),
+            F64 => read!(f64, F64),
+        }))
+    }
+    #[cfg(feature = "write")]
+    fn write(self, w: &mut crate::BinaryWriter, v: &V) -> Result<()> {
+        let bad = || Error::type_mismatch(format!("{self:?}"), v.to_string());
+        match self {
+            Bool => w.u8(v.as_bool().ok_or_else(bad)?.into()),
+            F32 => w.f32(v.as_f64().ok_or_else(bad)? as f32),
+            F64 => w.f64(v.as_f64().ok_or_else(bad)?),
+            I8 => w.i8(i8::try_from(v.as_i64().ok_or_else(bad)?).map_err(|_| bad())?),
+            U8 => w.u8(u8::try_from(v.as_u64().ok_or_else(bad)?).map_err(|_| bad())?),
+            I16 => w.i16(i16::try_from(v.as_i64().ok_or_else(bad)?).map_err(|_| bad())?),
+            U16 => w.u16(u16::try_from(v.as_u64().ok_or_else(bad)?).map_err(|_| bad())?),
+            I32 => w.i32(i32::try_from(v.as_i64().ok_or_else(bad)?).map_err(|_| bad())?),
+            U32 => w.u32(u32::try_from(v.as_u64().ok_or_else(bad)?).map_err(|_| bad())?),
+            I64 => w.i64(v.as_i64().ok_or_else(bad)?),
+            U64 => w.u64(v.as_u64().ok_or_else(bad)?),
+        }
     }
 }
 
-fn encode_schema_tree(
-    arena: &SchemaArena,
-    root: NodeId,
-    sink: &mut impl SemanticDigestSink,
-) -> Result<(), DigestBuildError> {
-    let tree = schema_tree_range(arena, root)?;
-    sink.write_count(tree.len())?;
-    sink.write_node_id(root, tree)?;
-
-    for (local_index, node) in arena.nodes[tree.start..tree.end].iter().enumerate() {
-        sink.write_count(local_index)?;
-        sink.write_framed(node.name.as_bytes())?;
-        sink.write_framed(node.type_name.as_bytes())?;
-        sink.write_u8(u8::from(node.align_after))?;
-        encode_semantics(node.semantics, tree, sink)?;
-
-        let children = arena
-            .edges
-            .get(node.children.clone())
-            .ok_or(DigestBuildError::LengthOverflow)?;
-        sink.write_count(children.len())?;
-        for child in children {
-            sink.write_node_id(*child, tree)?;
-        }
-    }
-    Ok(())
+fn integer_as_i64(value: &V) -> Result<i64> {
+    value
+        .as_i64()
+        .ok_or_else(|| Error::type_mismatch("signed integer", value.kind_name()))
 }
 
-fn encode_semantics(
-    semantics: CompiledSemantics,
-    tree: SchemaTreeRange,
-    sink: &mut impl SemanticDigestSink,
-) -> Result<(), DigestBuildError> {
-    match semantics {
-        CompiledSemantics::Scalar(primitive) => {
-            sink.write_u8(digest_tag::SCALAR)?;
-            sink.write_primitive(primitive)
+fn integer_as_u64(value: &V) -> Result<u64> {
+    value
+        .as_u64()
+        .ok_or_else(|| Error::type_mismatch("unsigned integer", value.kind_name()))
+}
+
+fn pptr_from_value(t: &TypeTree, layout: PPtrLayout, value: &V) -> Result<PPtr> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| Error::type_mismatch("object", value.kind_name()))?;
+    let file = object
+        .get(&t.nodes[layout.file_id].name)
+        .ok_or_else(|| Error::format("invalid PPtr file_id"))?;
+    let path = object
+        .get(&t.nodes[layout.path_id].name)
+        .ok_or_else(|| Error::format("invalid PPtr path_id"))?;
+    let file_id = if matches!(layout.file, I8 | I16 | I32) {
+        i32::try_from(integer_as_i64(file)?)
+    } else {
+        i32::try_from(integer_as_u64(file)?)
+    }
+    .map_err(|_| Error::format("PPtr file_id is out of range"))?;
+    let path_id = if matches!(layout.path, I8 | I16 | I32 | I64) {
+        integer_as_i64(path)?
+    } else {
+        i64::try_from(integer_as_u64(path)?)
+            .map_err(|_| Error::format("PPtr path_id is out of range"))?
+    };
+    Ok(PPtr::new(file_id, path_id))
+}
+
+fn normalize_pptr_field(value: &V, primitive: Primitive) -> Result<V> {
+    if matches!(primitive, I8 | I16 | I32 | I64) {
+        Ok(V::Int(integer_as_i64(value)?))
+    } else {
+        Ok(V::UInt(integer_as_u64(value)?))
+    }
+}
+
+// The operation list is compiled once per tree. Reading modes share a cursor
+// and only materialize fields needed for the requested output or dynamic dispatch.
+// Encoding supplies the corresponding input value at the same visit sites.
+struct Walk<'a, 'b> {
+    r: BinaryReader<'a>,
+    options: DecodeOptions<'b>,
+    scan: bool,
+    refs: Vec<PPtr>,
+    registry: bool,
+    budget: usize,
+    #[cfg(feature = "write")]
+    w: Option<&'b mut crate::BinaryWriter>,
+}
+impl TypeTree {
+    /// Decode one root. Bound the reader to the object so a final unresolved
+    /// managed registry can be preserved verbatim without consuming a sibling.
+    pub fn decode(&self, r: &mut BinaryReader, options: DecodeOptions) -> Result<V> {
+        Ok(self.run(r, options, true, false)?.0)
+    }
+    pub fn skip(&self, r: &mut BinaryReader, options: DecodeOptions) -> Result<()> {
+        self.run(r, options, false, false)?;
+        Ok(())
+    }
+    pub fn scan_pptrs(&self, r: &mut BinaryReader, options: DecodeOptions) -> Result<Vec<PPtr>> {
+        Ok(self.run(r, options, false, true)?.1)
+    }
+    /// Scan an edited projection without encoding it or guessing pointers by field names.
+    pub fn scan_pptrs_value(&self, class: &UnityClass) -> Result<Vec<PPtr>> {
+        self.scan_pptrs_value_with_options(class, DecodeOptions::default())
+    }
+    /// Supply the same managed reference types used to decode the object.
+    pub fn scan_pptrs_value_with_options(
+        &self,
+        class: &UnityClass,
+        options: DecodeOptions,
+    ) -> Result<Vec<PPtr>> {
+        let mut walk = Walk::new(BinaryReader::new(&[], crate::Endian::Little), options);
+        walk.scan = true;
+        walk.structure(self, 0, 0, Some(class.properties()), false, true)?;
+        Ok(walk.refs)
+    }
+    fn run(
+        &self,
+        r: &mut BinaryReader,
+        options: DecodeOptions,
+        keep: bool,
+        scan: bool,
+    ) -> Result<(V, Vec<PPtr>)> {
+        let mut walk = Walk::new(*r, options);
+        walk.scan = scan;
+        let v = walk.visit(self, 0, 0, None, keep, true)?;
+        *r = walk.r;
+        Ok((v, walk.refs))
+    }
+    pub fn peek_name(
+        &self,
+        r: &mut BinaryReader,
+        options: DecodeOptions,
+    ) -> Result<Option<String>> {
+        if !self.children(0).any(|i| self.nodes[i].name == "m_Name") {
+            return Ok(None);
         }
-        CompiledSemantics::String => sink.write_u8(digest_tag::STRING),
-        CompiledSemantics::TypelessData => sink.write_u8(digest_tag::TYPELESS_DATA),
-        CompiledSemantics::Sequence(layout) => {
-            sink.write_u8(digest_tag::SEQUENCE)?;
-            sink.write_node_id(layout.element, tree)?;
-            sink.write_optional_primitive(layout.bulk_primitive)
-        }
-        CompiledSemantics::Map(layout) => {
-            sink.write_u8(digest_tag::MAP)?;
-            sink.write_node_id(layout.element, tree)?;
-            sink.write_optional_primitive(layout.bulk_primitive)
-        }
-        CompiledSemantics::Pair(layout) => {
-            sink.write_u8(digest_tag::PAIR)?;
-            sink.write_node_id(layout.first, tree)?;
-            sink.write_node_id(layout.second, tree)
-        }
-        CompiledSemantics::PPtr(layout) => {
-            sink.write_u8(digest_tag::PPTR)?;
-            sink.write_node_id(layout.file_child, tree)?;
-            sink.write_primitive(layout.file_integer.primitive)?;
-            sink.write_node_id(layout.path_child, tree)?;
-            sink.write_primitive(layout.path_integer.primitive)
-        }
-        CompiledSemantics::ReferencedObject(layout) => {
-            sink.write_u8(digest_tag::REFERENCED_OBJECT)?;
-            sink.write_node_id(layout.type_node, tree)?;
-            sink.write_node_id(layout.class_field, tree)?;
-            sink.write_node_id(layout.namespace_field, tree)?;
-            sink.write_node_id(layout.assembly_field, tree)?;
-            match layout.payload {
-                ManagedPayloadNode::Dynamic(node) => {
-                    sink.write_u8(digest_tag::DYNAMIC_PAYLOAD)?;
-                    sink.write_node_id(node, tree)
-                }
-                ManagedPayloadNode::Fallback(node) => {
-                    sink.write_u8(digest_tag::FALLBACK_PAYLOAD)?;
-                    sink.write_node_id(node, tree)
-                }
+        let mut walk = Walk::new(*r, options);
+        for i in self.children(0) {
+            let found = self.nodes[i].name == "m_Name";
+            let v = walk.visit(self, i, 1, None, found, false)?;
+            if found {
+                return Ok(v.as_str().map(str::to_owned));
             }
         }
-        CompiledSemantics::ManagedPayload => sink.write_u8(digest_tag::MANAGED_PAYLOAD),
-        CompiledSemantics::ManagedRegistry => sink.write_u8(digest_tag::MANAGED_REGISTRY),
-        CompiledSemantics::Record => sink.write_u8(digest_tag::RECORD),
-        CompiledSemantics::OpaqueFixed { byte_size } => {
-            sink.write_u8(digest_tag::OPAQUE_FIXED)?;
-            sink.write_u64(byte_size)
-        }
+        Ok(None)
     }
-}
-
-fn schema_tree_range(
-    arena: &SchemaArena,
-    root: NodeId,
-) -> Result<SchemaTreeRange, DigestBuildError> {
-    let mut cursor = root.0;
-    let mut start = cursor;
-    arena
-        .nodes
-        .get(cursor)
-        .ok_or(DigestBuildError::LengthOverflow)?;
-
-    loop {
-        let node = &arena.nodes[cursor];
-        let children = arena
-            .edges
-            .get(node.children.clone())
-            .ok_or(DigestBuildError::LengthOverflow)?;
-        for child in children {
-            if child.0 >= cursor {
-                return Err(DigestBuildError::LengthOverflow);
-            }
-            start = start.min(child.0);
-        }
-        if cursor == start {
-            break;
-        }
-        cursor = cursor
-            .checked_sub(1)
-            .ok_or(DigestBuildError::LengthOverflow)?;
-    }
-
-    let end = root
-        .0
-        .checked_add(1)
-        .ok_or(DigestBuildError::LengthOverflow)?;
-    Ok(SchemaTreeRange { start, end })
-}
-
-#[derive(Clone, Copy)]
-struct SchemaTreeRange {
-    start: usize,
-    end: usize,
-}
-
-impl SchemaTreeRange {
-    fn len(self) -> usize {
-        self.end - self.start
-    }
-
-    fn local_id(self, node: NodeId) -> Result<u64, DigestBuildError> {
-        if node.0 < self.start || node.0 >= self.end {
-            return Err(DigestBuildError::LengthOverflow);
-        }
-        usize_to_digest_u64(node.0 - self.start)
-    }
-}
-
-trait SemanticDigestSink {
-    fn write_raw(&mut self, bytes: &[u8]) -> Result<(), DigestBuildError>;
-
-    fn write_framed(&mut self, bytes: &[u8]) -> Result<(), DigestBuildError>;
-
-    fn write_u8(&mut self, value: u8) -> Result<(), DigestBuildError> {
-        self.write_raw(&[value])
-    }
-
-    fn write_u64(&mut self, value: u64) -> Result<(), DigestBuildError> {
-        self.write_raw(&value.to_le_bytes())
-    }
-
-    fn write_count(&mut self, value: usize) -> Result<(), DigestBuildError> {
-        self.write_u64(usize_to_digest_u64(value)?)
-    }
-
-    fn write_node_id(
-        &mut self,
-        node: NodeId,
-        tree: SchemaTreeRange,
-    ) -> Result<(), DigestBuildError> {
-        self.write_u64(tree.local_id(node)?)
-    }
-
-    fn write_primitive(&mut self, primitive: PrimitiveKind) -> Result<(), DigestBuildError> {
-        self.write_u8(primitive_digest_tag(primitive))?;
-        self.write_u8(primitive.width())
-    }
-
-    fn write_optional_primitive(
-        &mut self,
-        primitive: Option<PrimitiveKind>,
-    ) -> Result<(), DigestBuildError> {
-        match primitive {
-            None => self.write_u8(digest_tag::OPTION_NONE),
-            Some(primitive) => {
-                self.write_u8(digest_tag::OPTION_SOME)?;
-                self.write_primitive(primitive)
-            }
-        }
-    }
-}
-
-#[derive(Default)]
-struct SemanticDigestLength {
-    encoded_length: u64,
-}
-
-impl SemanticDigestLength {
-    const fn encoded_length(&self) -> u64 {
-        self.encoded_length
-    }
-
-    fn add(&mut self, amount: u64) -> Result<(), DigestBuildError> {
-        self.encoded_length = self
-            .encoded_length
-            .checked_add(amount)
-            .ok_or(DigestBuildError::LengthOverflow)?;
+    #[cfg(feature = "write")]
+    pub fn encode(
+        &self,
+        w: &mut crate::BinaryWriter,
+        value: &V,
+        options: DecodeOptions,
+    ) -> Result<()> {
+        let mut walk = Walk::new(BinaryReader::new(&[], w.endian), options);
+        walk.w = Some(w);
+        walk.visit(self, 0, 0, Some(value), false, true)?;
         Ok(())
     }
 }
-
-impl SemanticDigestSink for SemanticDigestLength {
-    fn write_raw(&mut self, bytes: &[u8]) -> Result<(), DigestBuildError> {
-        self.add(usize_to_digest_u64(bytes.len())?)
-    }
-
-    fn write_framed(&mut self, bytes: &[u8]) -> Result<(), DigestBuildError> {
-        self.add(DigestV1Builder::framed_len(bytes)?)
-    }
-}
-
-struct SemanticDigestStream {
-    builder: DigestV1Builder,
-}
-
-impl SemanticDigestStream {
-    fn new(encoded_length: u64) -> Self {
+impl<'a, 'b> Walk<'a, 'b> {
+    fn new(r: BinaryReader<'a>, options: DecodeOptions<'b>) -> Self {
         Self {
-            builder: DigestV1Builder::new(encoded_length),
+            r,
+            options,
+            scan: false,
+            refs: vec![],
+            registry: false,
+            budget: options.limits.max_bytes,
+            #[cfg(feature = "write")]
+            w: None,
         }
     }
-
-    fn finalize(self) -> Result<DigestV1, DigestBuildError> {
-        self.builder.finalize()
+    fn charge(&mut self, n: usize) -> Result<()> {
+        check_limit("decode budget", n, self.budget)?;
+        self.budget -= n;
+        Ok(())
     }
-}
-
-impl SemanticDigestSink for SemanticDigestStream {
-    fn write_raw(&mut self, bytes: &[u8]) -> Result<(), DigestBuildError> {
-        self.builder.update(bytes)
+    fn align(&mut self) -> Result<()> {
+        #[cfg(feature = "write")]
+        if let Some(w) = &mut self.w {
+            return w.align(4);
+        }
+        self.r.align(4)
     }
-
-    fn write_framed(&mut self, bytes: &[u8]) -> Result<(), DigestBuildError> {
-        self.builder.update_framed(bytes)
-    }
-}
-
-fn primitive_digest_tag(primitive: PrimitiveKind) -> u8 {
-    match primitive {
-        PrimitiveKind::Bool => 0,
-        PrimitiveKind::I8 => 1,
-        PrimitiveKind::U8 => 2,
-        PrimitiveKind::I16 => 3,
-        PrimitiveKind::U16 => 4,
-        PrimitiveKind::I32 => 5,
-        PrimitiveKind::U32 => 6,
-        PrimitiveKind::I64 => 7,
-        PrimitiveKind::U64 => 8,
-        PrimitiveKind::F32 => 9,
-        PrimitiveKind::F64 => 10,
-    }
-}
-
-fn usize_to_digest_u64(value: usize) -> Result<u64, DigestBuildError> {
-    u64::try_from(value).map_err(|_| DigestBuildError::LengthOverflow)
-}
-
-mod digest_tag {
-    pub(super) const CATALOG_ABSENT: u8 = 0;
-    pub(super) const CATALOG_PRESENT: u8 = 1;
-    pub(super) const OPTION_NONE: u8 = 0;
-    pub(super) const OPTION_SOME: u8 = 1;
-    pub(super) const DYNAMIC_PAYLOAD: u8 = 0;
-    pub(super) const FALLBACK_PAYLOAD: u8 = 1;
-
-    pub(super) const SCALAR: u8 = 0;
-    pub(super) const STRING: u8 = 1;
-    pub(super) const TYPELESS_DATA: u8 = 2;
-    pub(super) const SEQUENCE: u8 = 3;
-    pub(super) const MAP: u8 = 4;
-    pub(super) const PAIR: u8 = 5;
-    pub(super) const PPTR: u8 = 6;
-    pub(super) const REFERENCED_OBJECT: u8 = 7;
-    pub(super) const MANAGED_PAYLOAD: u8 = 8;
-    pub(super) const MANAGED_REGISTRY: u8 = 9;
-    pub(super) const RECORD: u8 = 10;
-    pub(super) const OPAQUE_FIXED: u8 = 11;
-}
-
-/// A borrowed, read-only view into a compiled TypeTree schema.
-#[derive(Clone, Copy)]
-pub struct SchemaNode<'schema> {
-    arena: &'schema SchemaArena,
-    id: NodeId,
-}
-
-impl<'schema> SchemaNode<'schema> {
-    #[must_use]
-    pub fn name(self) -> &'schema str {
-        &self.compiled().name
-    }
-
-    #[must_use]
-    pub fn type_name(self) -> &'schema str {
-        &self.compiled().type_name
-    }
-
-    /// Returns a compatibility projection without storing parallel semantic state.
-    #[must_use]
-    pub fn kind(self) -> SemanticKind {
-        self.compiled().semantics.kind()
-    }
-
-    /// Returns the canonical semantic shape together with its precompiled typed layout.
-    #[must_use]
-    pub fn semantic_layout(self) -> SemanticLayout<'schema> {
-        match self.compiled().semantics {
-            CompiledSemantics::Scalar(kind) => SemanticLayout::Scalar(kind),
-            CompiledSemantics::String => SemanticLayout::String,
-            CompiledSemantics::TypelessData => SemanticLayout::TypelessData,
-            CompiledSemantics::Sequence(layout) => {
-                SemanticLayout::Sequence(self.sequence_view(layout))
+    fn visit(
+        &mut self,
+        t: &TypeTree,
+        i: usize,
+        depth: usize,
+        input: Option<&V>,
+        keep: bool,
+        tail: bool,
+    ) -> Result<V> {
+        check_limit("depth", depth, self.options.limits.max_depth.min(128))?;
+        let node = &t.nodes[i];
+        let op = t.ops[i];
+        let registry = node.type_name == "ManagedReferencesRegistry";
+        // The value scanner shares structure traversal and managed dispatch with
+        // the byte scanner, but skips primitive storage and byte alignment.
+        if self.scan
+            && let Some(value) = input
+        {
+            if registry && matches!(value, V::Bytes(_)) {
+                return Ok(V::Null);
             }
-            CompiledSemantics::Map(layout) => SemanticLayout::Map(self.sequence_view(layout)),
-            CompiledSemantics::Pair(layout) => SemanticLayout::Pair(self.pair_view(layout)),
-            CompiledSemantics::PPtr(layout) => SemanticLayout::PPtr(self.pptr_view(layout)),
-            CompiledSemantics::ReferencedObject(layout) => {
-                SemanticLayout::ReferencedObject(self.referenced_object_view(layout))
+            match op {
+                Op::Struct | Op::PPtr(_) => {
+                    let fields = value
+                        .as_object()
+                        .ok_or_else(|| Error::type_mismatch("object", value.kind_name()))?;
+                    self.structure(t, i, depth, Some(fields), false, tail)?;
+                    if let Op::PPtr(layout) = op {
+                        self.refs.push(pptr_from_value(t, layout, value)?);
+                    }
+                }
+                Op::Array(data) if !matches!(t.ops[data], Op::Primitive(_)) => {
+                    let items = value
+                        .as_array()
+                        .ok_or_else(|| Error::type_mismatch("array", value.kind_name()))?;
+                    check_limit(
+                        "array length",
+                        items.len(),
+                        self.options.limits.max_elements,
+                    )?;
+                    for item in items {
+                        self.visit(t, data, depth + 1, Some(item), false, false)?;
+                    }
+                }
+                _ => {}
             }
-            CompiledSemantics::ManagedPayload => SemanticLayout::ManagedPayload,
-            CompiledSemantics::ManagedRegistry => SemanticLayout::ManagedRegistry,
-            CompiledSemantics::Record => SemanticLayout::Record,
-            CompiledSemantics::OpaqueFixed { byte_size } => {
-                SemanticLayout::OpaqueFixed { byte_size }
+            return Ok(V::Null);
+        }
+        #[cfg(feature = "write")]
+        let registry_start = if registry
+            && node.byte_size >= 0
+            && let Some(w) = &mut self.w
+        {
+            Some(w.position()?)
+        } else {
+            None
+        };
+        let start = self.r.position();
+        let refs = self.refs.len();
+        let budget = self.budget;
+        let mut align = node.aligned();
+        let out = match op {
+            Op::Primitive(p) => {
+                #[cfg(feature = "write")]
+                if let (Some(w), Some(v)) = (&mut self.w, input) {
+                    p.write(w, v)?;
+                    if align {
+                        self.align()?
+                    }
+                    return Ok(V::Null);
+                }
+                p.read(&mut self.r)?
+            }
+            Op::String | Op::Bytes | Op::Opaque(_) => {
+                let string = matches!(op, Op::String);
+                align |= string;
+                let fixed = if let Op::Opaque(n) = op {
+                    Some(n)
+                } else {
+                    None
+                };
+                self.bytes(input, keep, string, fixed)?
+            }
+            Op::Array(data) => {
+                align |= t.nodes[data - 2].aligned();
+                self.array(t, data, depth, input, keep)?
+            }
+            Op::Struct | Op::PPtr(_) | Op::Unknown => {
+                #[cfg(feature = "write")]
+                if registry && let Some(V::Bytes(raw)) = input {
+                    let size = match usize::try_from(node.byte_size) {
+                        Ok(size) => size,
+                        Err(_) if tail => raw.len(),
+                        Err(_) => {
+                            return Err(Error::unsupported(
+                                "unbounded managed registry before sibling",
+                            ));
+                        }
+                    };
+                    self.bytes(input, false, false, Some(size))?;
+                    if align {
+                        self.align()?;
+                    }
+                    return Ok(V::Null);
+                }
+                let result = if matches!(op, Op::Unknown) {
+                    Err(Error::unsupported(format!(
+                        "unknown field type {}",
+                        node.type_name
+                    )))
+                } else {
+                    let map = input
+                        .map(|v| {
+                            v.as_object()
+                                .ok_or_else(|| Error::type_mismatch("object", v.kind_name()))
+                        })
+                        .transpose()?;
+                    self.structure(t, i, depth, map, keep, tail)
+                };
+                match result {
+                    Ok(v) => v,
+                    Err(e @ Error::LimitExceeded { .. }) => return Err(e),
+                    // Preserve unresolved registries only where the extent is known.
+                    Err(_)
+                        if registry
+                            && (tail || node.byte_size >= 0)
+                            && input.is_none()
+                            && self.r.remaining() + self.r.position() > start =>
+                    {
+                        self.refs.truncate(refs);
+                        self.budget = budget;
+                        self.r.seek(start)?;
+                        let n =
+                            usize::try_from(node.byte_size).unwrap_or_else(|_| self.r.remaining());
+                        self.bytes(None, keep, false, Some(n))?
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        };
+        #[cfg(feature = "write")]
+        if let (Some(start), Some(w)) = (registry_start, &mut self.w)
+            && w.position()? - start != node.byte_size as usize
+        {
+            return Err(Error::invalid_data("managed registry size mismatch"));
+        }
+        if align {
+            self.align()?
+        }
+        Ok(out)
+    }
+    fn bytes(
+        &mut self,
+        _input: Option<&V>,
+        keep: bool,
+        string: bool,
+        fixed: Option<usize>,
+    ) -> Result<V> {
+        #[cfg(feature = "write")]
+        if let (Some(w), Some(v)) = (&mut self.w, _input) {
+            if fixed.is_none() && !string {
+                if let V::Array(values) = v {
+                    w.u32(crate::narrow(values.len())?)?;
+                    for x in values {
+                        U8.write(w, x)?
+                    }
+                    return Ok(V::Null);
+                }
+                if let Some(A::I8(values)) = v.as_typed_array() {
+                    w.u32(crate::narrow(values.len())?)?;
+                    for &x in values {
+                        w.i8(x)?
+                    }
+                    return Ok(V::Null);
+                }
+            }
+            let b = v
+                .as_bytes()
+                .ok_or_else(|| Error::type_mismatch("bytes", v.kind_name()))?;
+            if let Some(n) = fixed {
+                if n != b.len() {
+                    return Err(Error::invalid_data("opaque size mismatch"));
+                }
+            } else {
+                w.u32(crate::narrow(b.len())?)?;
+            }
+            w.write(b)?;
+            return Ok(V::Null);
+        }
+        let n = match fixed {
+            Some(n) => n,
+            None => self.r.u32()? as usize,
+        };
+        check_limit("bytes", n, self.options.limits.max_bytes)?;
+        if !string && fixed.is_none() {
+            check_limit("elements", n, self.options.limits.max_elements)?;
+        }
+        let b = self.r.read_slice(n)?;
+        if !keep {
+            return Ok(V::Null);
+        }
+        self.charge(n)?;
+        if string && let Ok(s) = std::str::from_utf8(b) {
+            return Ok(s.into());
+        }
+        Ok(b.to_vec().into())
+    }
+    fn array(
+        &mut self,
+        t: &TypeTree,
+        data: usize,
+        depth: usize,
+        _input: Option<&V>,
+        keep: bool,
+    ) -> Result<V> {
+        #[cfg(feature = "write")]
+        if let Some(v) = _input {
+            return self.write_array(t, data, depth, v);
+        }
+        let n = check_limit(
+            "array length",
+            self.r.u32()? as usize,
+            self.options.limits.max_elements,
+        )?;
+        if let Op::Primitive(p) = t.ops[data] {
+            let bytes = n.saturating_mul(p.width());
+            check_limit("array bytes", bytes, self.options.limits.max_bytes)?;
+            if keep {
+                self.charge(bytes)?
+            }
+            return p.array(&mut self.r, n, keep, t.nodes[data].aligned());
+        }
+        if n > self.r.remaining() {
+            return Err(self.r.eof(n));
+        }
+        if keep {
+            self.charge(n.saturating_mul(size_of::<V>()))?
+        }
+        let mut a = Vec::new();
+        for _ in 0..n {
+            let x = self.visit(t, data, depth + 1, None, keep, false)?;
+            if keep {
+                a.push(x)
             }
         }
+        Ok(V::Array(a))
     }
-
-    #[must_use]
-    pub fn align_after(self) -> bool {
-        self.compiled().align_after
-    }
-
-    #[must_use]
-    pub fn child_count(self) -> usize {
-        self.compiled().children.len()
-    }
-
-    #[must_use]
-    pub fn child(self, index: usize) -> Option<Self> {
-        let edge = self
-            .arena
-            .edges
-            .get(self.compiled().children.clone())?
-            .get(index)?;
-        Some(self.with_id(*edge))
-    }
-
-    #[must_use]
-    pub fn children(self) -> SchemaChildren<'schema> {
-        let edges = self
-            .arena
-            .edges
-            .get(self.compiled().children.clone())
-            .unwrap_or(&[]);
-        SchemaChildren {
-            arena: self.arena,
-            edges: edges.iter(),
-        }
-    }
-
-    /// Returns the precompiled collection layout for a sequence or map node.
-    #[must_use]
-    pub fn sequence_layout(self) -> Option<SequenceLayout<'schema>> {
-        match self.compiled().semantics {
-            CompiledSemantics::Sequence(layout) | CompiledSemantics::Map(layout) => {
-                Some(self.sequence_view(layout))
+    #[cfg(feature = "write")]
+    fn write_array(&mut self, t: &TypeTree, data: usize, depth: usize, v: &V) -> Result<V> {
+        let w = self.w.as_mut().unwrap();
+        match v {
+            V::Array(a) => {
+                w.u32(crate::narrow(a.len())?)?;
+                for x in a {
+                    self.visit(t, data, depth + 1, Some(x), false, false)?;
+                }
             }
+            V::Bytes(b) if matches!(t.ops[data], Op::Primitive(I8 | U8)) => {
+                w.u32(crate::narrow(b.len())?)?;
+                if t.nodes[data].aligned() {
+                    for &x in b {
+                        w.u8(x)?;
+                        w.align(4)?
+                    }
+                } else {
+                    w.write(b)?
+                }
+            }
+            V::TypedArray(a) => {
+                w.u32(crate::narrow(a.len())?)?;
+                macro_rules! emit {
+                    ($xs:expr) => {
+                        for &x in $xs {
+                            self.visit(t, data, depth + 1, Some(&V::from(x)), false, false)?;
+                        }
+                    };
+                }
+                match a.as_ref() {
+                    A::Bool(a) => emit!(a),
+                    A::I8(a) => emit!(a),
+                    A::U8(a) => emit!(a),
+                    A::I16(a) => emit!(a),
+                    A::U16(a) => emit!(a),
+                    A::I32(a) => emit!(a),
+                    A::U32(a) => emit!(a),
+                    A::I64(a) => emit!(a),
+                    A::U64(a) => emit!(a),
+                    A::F32(a) => emit!(a),
+                    A::F64(a) => emit!(a),
+                }
+            }
+            _ => return Err(Error::type_mismatch("array", v.kind_name())),
+        }
+        Ok(V::Null)
+    }
+    fn structure(
+        &mut self,
+        t: &TypeTree,
+        i: usize,
+        depth: usize,
+        input: Option<&IndexMap<String, V>>,
+        keep: bool,
+        tail: bool,
+    ) -> Result<V> {
+        let node = &t.nodes[i];
+        let pointer_layout = match t.ops[i] {
+            Op::PPtr(layout) => Some(layout),
             _ => None,
-        }
-    }
-
-    /// Returns the precompiled children for a pair node.
-    #[must_use]
-    pub fn pair_layout(self) -> Option<PairLayout<'schema>> {
-        let CompiledSemantics::Pair(layout) = self.compiled().semantics else {
-            return None;
         };
-        Some(self.pair_view(layout))
-    }
-
-    /// Returns the precompiled pointer layout for a PPtr node.
-    #[must_use]
-    pub fn pptr_layout(self) -> Option<PPtrLayout<'schema>> {
-        let CompiledSemantics::PPtr(layout) = self.compiled().semantics else {
-            return None;
+        let pointer = self.scan && input.is_none() && pointer_layout.is_some();
+        let referenced = node.type_name == "ReferencedObject";
+        let mut fields = IndexMap::new();
+        let mut consumed = input.map(|map| vec![false; map.len()]).unwrap_or_default();
+        for j in t.children(i) {
+            let child = &t.nodes[j];
+            if child.type_name == "ManagedReferencesRegistry" {
+                if self.registry {
+                    continue;
+                }
+                self.registry = true;
+            }
+            let field = match input {
+                Some(x) => {
+                    let (index, _, value) = x
+                        .get_full(&child.name)
+                        .ok_or_else(|| Error::type_mismatch(&child.name, "missing field"))?;
+                    if std::mem::replace(&mut consumed[index], true) {
+                        return Err(Error::format(format!("duplicate field {}", child.name)));
+                    }
+                    Some(value)
+                }
+                None => None,
+            };
+            let normalized = pointer_layout
+                .and_then(|layout| {
+                    if j == layout.file_id {
+                        field.map(|value| normalize_pptr_field(value, layout.file))
+                    } else if j == layout.path_id {
+                        field.map(|value| normalize_pptr_field(value, layout.path))
+                    } else {
+                        None
+                    }
+                })
+                .transpose()?;
+            let field = normalized.as_ref().or(field);
+            let capture = keep || pointer || referenced && child.name == "type" && input.is_none();
+            let last = tail && child.subtree_end == node.subtree_end;
+            let result = if child.type_name == "ReferencedObjectData" {
+                let ty = input
+                    .and_then(|x| x.get("type"))
+                    .or_else(|| fields.get("type"))
+                    .ok_or_else(|| Error::format("missing managed type"))?;
+                let get = |a: &str, b: &str| {
+                    ty.get(a)
+                        .or_else(|| ty.get(b))
+                        .and_then(V::as_str)
+                        .map(str::to_owned)
+                        .ok_or_else(|| Error::format("invalid managed type"))
+                };
+                let key = (
+                    get("asm", "m_AssemblyName")?,
+                    get("ns", "m_NameSpace")?,
+                    get("class", "m_ClassName")?,
+                );
+                if key.2.is_empty() {
+                    if field.is_some_and(|v| !matches!(v,V::Bytes(bytes) if bytes.is_empty())) {
+                        return Err(Error::invalid_data(
+                            "unexpected data for empty managed type",
+                        ));
+                    }
+                    if child.aligned() && !(self.scan && input.is_some()) {
+                        self.align()?
+                    }
+                    Ok(V::Bytes(vec![]))
+                } else {
+                    let tree = self
+                        .options
+                        .ref_types
+                        .and_then(|m| m.get(&key))
+                        .ok_or_else(|| Error::not_found(format!("managed reference {key:?}")))?;
+                    let v = self.visit(tree, 0, depth + 1, field, capture, last)?;
+                    if child.aligned() && !(self.scan && input.is_some()) {
+                        self.align()?
+                    }
+                    Ok(v)
+                }
+            } else {
+                self.visit(t, j, depth + 1, field, capture, last)
+            };
+            let v = match result {
+                Err(Error::OutOfBounds { .. })
+                    if self.options.mode == DecodeMode::Lenient
+                        && input.is_none()
+                        && depth == 0 =>
+                {
+                    break;
+                }
+                x => x?,
+            };
+            if capture {
+                self.charge(64 + child.name.len())?;
+                if fields.insert(child.name.clone(), v).is_some() {
+                    return Err(Error::format(format!("duplicate field {}", child.name)));
+                }
+            }
+        }
+        if let Some(input) = input
+            && let Some(index) = consumed.iter().position(|used| !used)
+        {
+            return Err(Error::invalid_data(format!(
+                "unknown field {}.{}",
+                node.type_name,
+                input.get_index(index).unwrap().0
+            )));
+        }
+        let v = if keep || pointer {
+            V::object(fields)
+        } else {
+            V::Null
         };
-        Some(self.pptr_view(layout))
-    }
-
-    /// Returns the precompiled managed-reference layout for a ReferencedObject node.
-    #[must_use]
-    pub fn referenced_object_layout(self) -> Option<ReferencedObjectLayout<'schema>> {
-        let CompiledSemantics::ReferencedObject(layout) = self.compiled().semantics else {
-            return None;
-        };
-        Some(self.referenced_object_view(layout))
-    }
-
-    fn compiled(self) -> &'schema CompiledNode {
-        // NodeId values are created only after the backing node has been appended.
-        &self.arena.nodes[self.id.0]
-    }
-
-    fn with_id(self, id: NodeId) -> Self {
-        Self {
-            arena: self.arena,
-            id,
+        if pointer {
+            self.refs
+                .push(pptr_from_value(t, pointer_layout.unwrap(), &v)?);
         }
+        Ok(v)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[cfg(feature = "write")]
+    use crate::BinaryWriter;
+
+    fn pptr_tree(pointer_type: &str, file_type: &str, path_type: &str) -> Result<TypeTree> {
+        TypeTree::new(vec![
+            super::super::TypeNode::new(0, "Host", "Base"),
+            super::super::TypeNode::new(1, pointer_type, "reference"),
+            super::super::TypeNode::new(2, file_type, "m_FileID"),
+            super::super::TypeNode::new(2, path_type, "m_PathID"),
+        ])
     }
 
-    fn sequence_view(self, layout: SequenceNodeLayout) -> SequenceLayout<'schema> {
-        SequenceLayout {
-            element: self.with_id(layout.element),
-            bulk_primitive: layout.bulk_primitive,
+    #[test]
+    fn bare_and_generic_pptrs_decode_scan_and_skip_with_signed_path_ids() -> Result<()> {
+        for pointer_type in ["PPtr", "PPtr<GameObject>"] {
+            let tree = pptr_tree(pointer_type, "int", "SInt64")?;
+            let bytes = [3, 0, 0, 0, 0xf6, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
+            let mut reader = BinaryReader::new(&bytes, crate::Endian::Little);
+            let value = tree.decode(&mut reader, DecodeOptions::default())?;
+            assert_eq!(reader.remaining(), 0);
+            assert_eq!(
+                PPtr::from_unity_value(value.get("reference").unwrap()),
+                Some(PPtr::new(3, -10))
+            );
+
+            let mut scan_reader = BinaryReader::new(&bytes, crate::Endian::Little);
+            assert_eq!(
+                tree.scan_pptrs(&mut scan_reader, DecodeOptions::default())?,
+                [PPtr::new(3, -10)]
+            );
+            let mut skip_reader = BinaryReader::new(&bytes, crate::Endian::Little);
+            tree.skip(&mut skip_reader, DecodeOptions::default())?;
+            assert_eq!(skip_reader.remaining(), 0);
+
+            #[cfg(feature = "write")]
+            {
+                let mut writer = BinaryWriter::new(crate::Endian::Little);
+                tree.encode(&mut writer, &value, DecodeOptions::default())?;
+                assert_eq!(writer.into_bytes(), bytes);
+            }
         }
+        Ok(())
     }
 
-    fn pair_view(self, layout: PairNodeLayout) -> PairLayout<'schema> {
-        PairLayout {
-            first: self.with_id(layout.first),
-            second: self.with_id(layout.second),
+    #[test]
+    fn pptr_layout_preserves_unsigned_32_bit_path_ids() -> Result<()> {
+        let tree = pptr_tree("PPtr<Object>", "UInt32", "UInt32")?;
+        let bytes = [2, 0, 0, 0, 0xff, 0xff, 0xff, 0x7f];
+        let mut reader = BinaryReader::new(&bytes, crate::Endian::Little);
+        let value = tree.decode(&mut reader, DecodeOptions::default())?;
+        assert_eq!(
+            tree.scan_pptrs(
+                &mut BinaryReader::new(&bytes, crate::Endian::Little),
+                DecodeOptions::default()
+            )?,
+            [PPtr::new(2, i64::from(i32::MAX))]
+        );
+        assert_eq!(
+            value
+                .get("reference")
+                .unwrap()
+                .get("m_PathID")
+                .and_then(V::as_u64),
+            Some(i32::MAX as u64)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_pptr_layouts_are_rejected_at_compile_time() {
+        for (file_type, path_type, fields) in [
+            ("SInt64", "SInt64", vec!["m_FileID", "m_PathID"]),
+            ("int", "SInt64", vec!["m_FileID", "m_FileID"]),
+            ("bool", "SInt64", vec!["m_FileID", "m_PathID"]),
+            ("int", "SInt64", vec!["m_FileID"]),
+        ] {
+            let mut nodes = vec![
+                super::super::TypeNode::new(0, "Host", "Base"),
+                super::super::TypeNode::new(1, "PPtr", "reference"),
+            ];
+            for (index, name) in fields.into_iter().enumerate() {
+                let ty = if index == 0 { file_type } else { path_type };
+                nodes.push(super::super::TypeNode::new(2, ty, name));
+            }
+            assert!(TypeTree::new(nodes).is_err());
         }
-    }
-
-    fn pptr_view(self, layout: PPtrNodeLayout) -> PPtrLayout<'schema> {
-        PPtrLayout {
-            file_child: self.with_id(layout.file_child),
-            file_primitive: layout.file_integer.primitive,
-            path_child: self.with_id(layout.path_child),
-            path_primitive: layout.path_integer.primitive,
-        }
-    }
-
-    fn referenced_object_view(
-        self,
-        layout: ReferencedObjectNodeLayout,
-    ) -> ReferencedObjectLayout<'schema> {
-        let payload = match layout.payload {
-            ManagedPayloadNode::Dynamic(node) => ManagedPayload::Dynamic(self.with_id(node)),
-            ManagedPayloadNode::Fallback(node) => ManagedPayload::Fallback(self.with_id(node)),
-        };
-        ReferencedObjectLayout {
-            type_node: self.with_id(layout.type_node),
-            class_field: self.with_id(layout.class_field),
-            namespace_field: self.with_id(layout.namespace_field),
-            assembly_field: self.with_id(layout.assembly_field),
-            payload,
-        }
-    }
-}
-
-impl PartialEq for SchemaNode<'_> {
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self.arena, other.arena) && self.id == other.id
-    }
-}
-
-impl Eq for SchemaNode<'_> {}
-
-impl std::fmt::Debug for SchemaNode<'_> {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("SchemaNode")
-            .field("name", &self.name())
-            .field("type_name", &self.type_name())
-            .field("kind", &self.kind())
-            .field("align_after", &self.align_after())
-            .finish()
-    }
-}
-
-/// Iterator over the direct semantic children of a compiled node.
-pub struct SchemaChildren<'schema> {
-    arena: &'schema SchemaArena,
-    edges: std::slice::Iter<'schema, NodeId>,
-}
-
-impl<'schema> Iterator for SchemaChildren<'schema> {
-    type Item = SchemaNode<'schema>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        self.edges.next().copied().map(|id| SchemaNode {
-            arena: self.arena,
-            id,
-        })
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        self.edges.size_hint()
-    }
-}
-
-impl DoubleEndedIterator for SchemaChildren<'_> {
-    fn next_back(&mut self) -> Option<Self::Item> {
-        self.edges.next_back().copied().map(|id| SchemaNode {
-            arena: self.arena,
-            id,
-        })
-    }
-}
-
-impl ExactSizeIterator for SchemaChildren<'_> {}
-impl FusedIterator for SchemaChildren<'_> {}
-
-/// Read-only collection layout compiled from a sequence or map node.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SequenceLayout<'schema> {
-    element: SchemaNode<'schema>,
-    bulk_primitive: Option<PrimitiveKind>,
-}
-
-impl<'schema> SequenceLayout<'schema> {
-    /// Returns the element schema whose root alignment is represented by the collection.
-    #[must_use]
-    pub fn element(self) -> SchemaNode<'schema> {
-        self.element
-    }
-
-    /// Returns the primitive kind when the element payload can use a contiguous bulk codec.
-    #[must_use]
-    pub fn bulk_primitive(self) -> Option<PrimitiveKind> {
-        self.bulk_primitive
-    }
-}
-
-/// Read-only pair layout whose two children were validated during schema compilation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PairLayout<'schema> {
-    first: SchemaNode<'schema>,
-    second: SchemaNode<'schema>,
-}
-
-impl<'schema> PairLayout<'schema> {
-    #[must_use]
-    pub fn first(self) -> SchemaNode<'schema> {
-        self.first
-    }
-
-    #[must_use]
-    pub fn second(self) -> SchemaNode<'schema> {
-        self.second
-    }
-
-    #[must_use]
-    pub fn children(self) -> [SchemaNode<'schema>; 2] {
-        [self.first, self.second]
-    }
-}
-
-/// Read-only PPtr layout with prevalidated integer fields.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PPtrLayout<'schema> {
-    file_child: SchemaNode<'schema>,
-    file_primitive: PrimitiveKind,
-    path_child: SchemaNode<'schema>,
-    path_primitive: PrimitiveKind,
-}
-
-impl<'schema> PPtrLayout<'schema> {
-    #[must_use]
-    pub fn file_child(self) -> SchemaNode<'schema> {
-        self.file_child
-    }
-
-    #[must_use]
-    pub fn file_primitive(self) -> PrimitiveKind {
-        self.file_primitive
-    }
-
-    #[must_use]
-    pub fn path_child(self) -> SchemaNode<'schema> {
-        self.path_child
-    }
-
-    #[must_use]
-    pub fn path_primitive(self) -> PrimitiveKind {
-        self.path_primitive
-    }
-}
-
-/// Canonical semantic shape of a borrowed schema node.
-///
-/// Layout-bearing variants can only be created by successful schema compilation, so adapters do
-/// not need to reconstruct or revalidate structural contracts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SemanticLayout<'schema> {
-    Scalar(PrimitiveKind),
-    String,
-    TypelessData,
-    Sequence(SequenceLayout<'schema>),
-    Map(SequenceLayout<'schema>),
-    Pair(PairLayout<'schema>),
-    PPtr(PPtrLayout<'schema>),
-    ReferencedObject(ReferencedObjectLayout<'schema>),
-    ManagedPayload,
-    ManagedRegistry,
-    Record,
-    OpaqueFixed { byte_size: u64 },
-}
-
-impl SemanticLayout<'_> {
-    /// Returns the compatibility semantic kind projection.
-    #[must_use]
-    pub const fn kind(self) -> SemanticKind {
-        match self {
-            Self::Scalar(kind) => SemanticKind::Scalar(kind),
-            Self::String => SemanticKind::String,
-            Self::TypelessData => SemanticKind::TypelessData,
-            Self::Sequence(_) => SemanticKind::Sequence,
-            Self::Map(_) => SemanticKind::Map,
-            Self::Pair(_) => SemanticKind::Pair,
-            Self::PPtr(_) => SemanticKind::PPtr,
-            Self::ReferencedObject(_) => SemanticKind::ReferencedObject,
-            Self::ManagedPayload => SemanticKind::ManagedPayload,
-            Self::ManagedRegistry => SemanticKind::ManagedRegistry,
-            Self::Record => SemanticKind::Record,
-            Self::OpaqueFixed { byte_size } => SemanticKind::OpaqueFixed { byte_size },
-        }
-    }
-}
-
-/// Placeholder policy for a managed-reference payload.
-///
-/// A dynamic placeholder has no statically provable extent. A fallback node can be traversed when
-/// a non-empty managed type key does not resolve. Resolved payloads always use the managed root
-/// returned by [`TypeTreeSchema::resolve_managed_root`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ManagedPayload<'schema> {
-    Dynamic(SchemaNode<'schema>),
-    Fallback(SchemaNode<'schema>),
-}
-
-impl<'schema> ManagedPayload<'schema> {
-    /// Returns the ordered ReferencedObjectData child represented by this policy.
-    #[must_use]
-    pub fn node(self) -> SchemaNode<'schema> {
-        match self {
-            Self::Dynamic(node) | Self::Fallback(node) => node,
-        }
-    }
-
-    /// Returns a statically traversable unresolved-type fallback when one exists.
-    #[must_use]
-    pub fn fallback(self) -> Option<SchemaNode<'schema>> {
-        match self {
-            Self::Dynamic(_) => None,
-            Self::Fallback(node) => Some(node),
-        }
-    }
-}
-
-/// Read-only ReferencedObject layout with its type triplet and payload prevalidated.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ReferencedObjectLayout<'schema> {
-    type_node: SchemaNode<'schema>,
-    class_field: SchemaNode<'schema>,
-    namespace_field: SchemaNode<'schema>,
-    assembly_field: SchemaNode<'schema>,
-    payload: ManagedPayload<'schema>,
-}
-
-impl<'schema> ReferencedObjectLayout<'schema> {
-    #[must_use]
-    pub fn type_node(self) -> SchemaNode<'schema> {
-        self.type_node
-    }
-
-    #[must_use]
-    pub fn class_field(self) -> SchemaNode<'schema> {
-        self.class_field
-    }
-
-    #[must_use]
-    pub fn namespace_field(self) -> SchemaNode<'schema> {
-        self.namespace_field
-    }
-
-    #[must_use]
-    pub fn assembly_field(self) -> SchemaNode<'schema> {
-        self.assembly_field
-    }
-
-    #[must_use]
-    pub fn payload(self) -> ManagedPayload<'schema> {
-        self.payload
-    }
-
-    /// Identifies the ordered child that owns the managed type triplet.
-    #[must_use]
-    pub fn is_type_node(self, node: SchemaNode<'schema>) -> bool {
-        self.type_node == node
-    }
-
-    /// Identifies the ordered child whose wire layout is selected dynamically.
-    #[must_use]
-    pub fn is_payload(self, node: SchemaNode<'schema>) -> bool {
-        self.payload.node() == node
-    }
-}
-
-#[derive(Debug)]
-struct SchemaProgram {
-    arena: SchemaArena,
-    root: NodeId,
-}
-
-#[derive(Debug)]
-struct SchemaArena {
-    nodes: Vec<CompiledNode>,
-    edges: Vec<NodeId>,
-}
-
-#[derive(Debug)]
-pub(crate) struct ManagedReferenceCatalog {
-    arena: SchemaArena,
-    reference_index: Box<[ManagedReferenceEntry]>,
-}
-
-#[derive(Debug)]
-struct CompiledNode {
-    name: String,
-    type_name: String,
-    children: Range<usize>,
-    align_after: bool,
-    contains_managed_reference: bool,
-    semantics: CompiledSemantics,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CompiledSemantics {
-    Scalar(PrimitiveKind),
-    String,
-    TypelessData,
-    Sequence(SequenceNodeLayout),
-    Map(SequenceNodeLayout),
-    Pair(PairNodeLayout),
-    PPtr(PPtrNodeLayout),
-    ReferencedObject(ReferencedObjectNodeLayout),
-    ManagedPayload,
-    ManagedRegistry,
-    Record,
-    OpaqueFixed { byte_size: u64 },
-}
-
-impl CompiledSemantics {
-    const fn kind(self) -> SemanticKind {
-        match self {
-            Self::Scalar(kind) => SemanticKind::Scalar(kind),
-            Self::String => SemanticKind::String,
-            Self::TypelessData => SemanticKind::TypelessData,
-            Self::Sequence(_) => SemanticKind::Sequence,
-            Self::Map(_) => SemanticKind::Map,
-            Self::Pair(_) => SemanticKind::Pair,
-            Self::PPtr(_) => SemanticKind::PPtr,
-            Self::ReferencedObject(_) => SemanticKind::ReferencedObject,
-            Self::ManagedPayload => SemanticKind::ManagedPayload,
-            Self::ManagedRegistry => SemanticKind::ManagedRegistry,
-            Self::Record => SemanticKind::Record,
-            Self::OpaqueFixed { byte_size } => SemanticKind::OpaqueFixed { byte_size },
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct SequenceNodeLayout {
-    element: NodeId,
-    bulk_primitive: Option<PrimitiveKind>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct PairNodeLayout {
-    first: NodeId,
-    second: NodeId,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct PPtrNodeLayout {
-    file_child: NodeId,
-    file_integer: IntegerLayout,
-    path_child: NodeId,
-    path_integer: IntegerLayout,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ReferencedObjectNodeLayout {
-    type_node: NodeId,
-    class_field: NodeId,
-    namespace_field: NodeId,
-    assembly_field: NodeId,
-    payload: ManagedPayloadNode,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ManagedPayloadNode {
-    Dynamic(NodeId),
-    Fallback(NodeId),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct IntegerLayout {
-    primitive: PrimitiveKind,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct NodeId(usize);
-
-impl NodeId {
-    const INVALID: Self = Self(usize::MAX);
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct ManagedReferenceKey {
-    class_name: String,
-    namespace: String,
-    assembly_name: String,
-}
-
-impl ManagedReferenceKey {
-    const fn new(class_name: String, namespace: String, assembly_name: String) -> Self {
-        Self {
-            class_name,
-            namespace,
-            assembly_name,
-        }
-    }
-}
-
-#[derive(Debug)]
-struct ManagedReferenceEntry {
-    key: ManagedReferenceKey,
-    root: NodeId,
-}
-
-impl ManagedReferenceEntry {
-    fn compare(&self, class_name: &str, namespace: &str, assembly_name: &str) -> Ordering {
-        (
-            self.key.class_name.as_str(),
-            self.key.namespace.as_str(),
-            self.key.assembly_name.as_str(),
-        )
-            .cmp(&(class_name, namespace, assembly_name))
     }
 }

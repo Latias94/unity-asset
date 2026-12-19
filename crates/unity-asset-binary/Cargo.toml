@@ -4,12 +4,11 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
-description = "Unity binary format parsing and canonical TypeTree wire execution"
+description = "Unified Unity binary asset reader and writer (AssetBundle, SerializedFile, WebFile, TypeTree, TPK)"
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 documentation = "https://docs.rs/unity-asset-binary"
-keywords = ["unity", "binary", "assetbundle", "serialized", "parser"]
+keywords = ["unity", "binary", "assetbundle", "serialized", "typetree"]
 categories = ["parser-implementations", "game-development"]
 exclude = [
     "tests/samples/*",
@@ -22,36 +21,32 @@ exclude = [
 ]
 
 [dependencies]
-# Core dependencies
-unity-asset-core = { workspace = true }
-serde = { workspace = true }
-thiserror = { workspace = true }
-indexmap = { workspace = true }
-serde_json = { workspace = true }
-
-# Binary parsing
-byteorder = { workspace = true }
-
-# Compression support
-flate2 = { workspace = true }
-lz4_flex = { workspace = true }
-# The decoder scratch budget mirrors lzma-rs 0.3.0's allocation model.
-lzma-rs = "=0.3.0"
-brotli = { version = "8.0", default-features = false, features = ["std"] }
-memmap2 = { version = "0.9", optional = true }
-
-# Performance and utilities
-once_cell = { workspace = true }
+unity-asset-core = { path = "../unity-asset-core", version = "0.3.0" }
+indexmap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+flate2.workspace = true
+lz4_flex.workspace = true
+lzma-rust2.workspace = true
+brotli.workspace = true
+memmap2 = { workspace = true, optional = true }
+aes = { workspace = true, optional = true }
+clrmeta = { workspace = true, optional = true }
+object = { workspace = true, optional = true }
 
 [features]
-default = []
+default = ["write", "builtin-tpk", "unitycn", "typetree-gen"]
+write = []
 mmap = ["dep:memmap2"]
+builtin-tpk = []
+unitycn = ["dep:aes"]
+typetree-gen = ["dep:clrmeta", "dep:object"]
 
 [dev-dependencies]
-tempfile = { workspace = true }
+anyhow.workspace = true
+hex.workspace = true
+tempfile.workspace = true
 
 [package.metadata.docs.rs]
-no-default-features = true
-all-features = false
-features = []
+features = ["write", "mmap", "builtin-tpk", "unitycn", "typetree-gen"]
 rustdoc-args = ["--cfg", "docsrs"]
