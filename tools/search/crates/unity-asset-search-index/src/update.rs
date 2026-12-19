@@ -7,7 +7,6 @@ use crate::{
 use anyhow::{Context, Result};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
     path::{Path, PathBuf},
     sync::Arc,
     time::Instant,
@@ -24,16 +23,21 @@ struct WriterLease<'a> {
 
 impl Drop for WriterLease<'_> {
     fn drop(&mut self) {
-        let mut writers = self.writers.take().expect("active lease");
+        let Some(mut writers) = self.writers.take() else {
+            return;
+        };
         if !self.succeeded {
             // A failed second commit can leave a durable first commit. Keep the old
             // published readers and force both stores to be replaced on retry.
             writers.needs_rebuild = true;
             let _ = writers.writer.rollback();
             let _ = writers.refs_writer.rollback();
+            self.inner
+                .recovery_required
+                .store(true, std::sync::atomic::Ordering::Relaxed);
         }
         self.inner.progress.store(None);
-        *self.inner.slot.lock().unwrap() = Some(writers);
+        *self.inner.slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(writers);
         self.inner.ready.notify_one();
     }
 }
@@ -55,11 +59,11 @@ impl SearchIndex {
 
     fn update(&self, paths: &IndexPaths, changed: Option<&[PathBuf]>, full: bool) -> Result<()> {
         let inner = &self.inner;
-        let slot = inner.slot.lock().unwrap();
+        let slot = inner.slot.lock().unwrap_or_else(|e| e.into_inner());
         let writers = inner
             .ready
             .wait_while(slot, |s| s.is_none())
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .take();
         let mut lease = WriterLease {
             inner,
@@ -152,7 +156,14 @@ impl SearchIndex {
             next.files.remove(path);
         }
         progress.set_phase(2, false, 0);
-        refresh_scripts(paths, &mut next, &old.state, &mut files, &removed)?;
+        refresh_scripts(
+            paths,
+            &mut next,
+            &old.state,
+            &mut files,
+            &removed,
+            inner.options.extraction_limits,
+        )?;
         next.dependents.retain(|_, assets| {
             assets.retain(|p| !removed.contains(p) && !files.contains_key(p));
             !assets.is_empty()
@@ -186,18 +197,17 @@ impl SearchIndex {
             progress.set_phase(5, false, 0);
             w.reader.reload()?;
             w.refs_reader.reload()?;
-            let snapshot = Snapshot {
-                main: w.reader.searcher(),
-                refs: w.refs_reader.searcher(),
-                state: next,
-            };
+            let snapshot = Snapshot::new(w.reader.searcher(), w.refs_reader.searcher(), next);
             inner.published.store(Arc::new(snapshot));
             w.needs_rebuild = false;
+            inner
+                .recovery_required
+                .store(false, std::sync::atomic::Ordering::Relaxed);
         }
         progress.mark_updated();
         let present =
             scan::detect_project_ignore_files(&paths.project_root, &scan::supported_ignore_files());
-        let mut status = inner.status.lock().unwrap();
+        let mut status = inner.status.lock().unwrap_or_else(|e| e.into_inner());
         status.project_root.clone_from(&paths.project_root);
         status.scan_roots.clone_from(&paths.scan_roots);
         status.project_ignore_files_present = present;
@@ -218,6 +228,7 @@ fn refresh_scripts(
     old: &IndexState,
     files: &mut BTreeMap<String, ScannedFile>,
     removed: &BTreeSet<String>,
+    limits: crate::ExtractionLimits,
 ) -> Result<()> {
     // Remove old GUID mappings before inserting new ones, including both ends
     // of a rename. Unresolved script references stay in the dependency map.
@@ -225,10 +236,15 @@ fn refresh_scripts(
         .retain(|_, s| !removed.contains(&s.rel_path) && !files.contains_key(&s.rel_path));
     for file in files.values().filter(|f| f.kind == "Script") {
         if let Some(guid) = scan::guid(&file.abs_path) {
-            let source = fs::read(&file.abs_path)?;
+            let source = extract::read_bounded(&file.abs_path, limits.max_field_bytes)?;
             next.scripts.insert(
                 guid,
-                extract::csharp::script(file, &String::from_utf8_lossy(&source)),
+                extract::csharp::script(
+                    file,
+                    &String::from_utf8_lossy(&source),
+                    limits.max_symbols,
+                    limits.max_field_bytes,
+                ),
             );
         }
     }
@@ -269,11 +285,11 @@ fn index_file(
         doc.add_text(fields.hierarchy, &path);
         data.content.push(path);
     }
-    let mut symbols = BTreeSet::new();
+    let mut symbols = data.symbols.clone();
     for script in data.scripts {
         if let Some(entry) = next.scripts.get(&script) {
             data.content.push(entry.terms.clone());
-            symbols.extend(&entry.symbols);
+            symbols.extend(entry.symbols.iter().cloned());
         }
         next.dependents
             .entry(script)
@@ -307,6 +323,7 @@ fn index_file(
     }
     Ok(())
 }
+
 fn container_name_from_asset_path(asset_path: &str) -> String {
     let asset_path = asset_path.trim();
     let file_name = asset_path
@@ -349,4 +366,63 @@ fn build_bundle_container_doc(
     document.add_text(fields.content_terms, to_terms(bundle_rel_path));
     document.add_text(fields.container_source_path, bundle_rel_path);
     document
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn unwinding_writer_lease_returns_writers_and_recovers_from_poison() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(temp.path().join("Assets")).unwrap();
+        let paths = IndexPaths::for_project(temp.path().to_owned(), None, None).unwrap();
+        let index = SearchIndex::open_or_create(&paths).unwrap();
+        let asset = paths.project_root.join("Assets/Before.prefab");
+        std::fs::write(&asset, "").unwrap();
+        index.reindex(&paths).unwrap();
+        let generation = index.snapshot().state.generation;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let writers = index.inner.slot.lock().unwrap().take();
+            let _lease = WriterLease {
+                inner: &index.inner,
+                writers,
+                succeeded: false,
+            };
+            let _poisoned = index.inner.slot.lock().unwrap();
+            index
+                .inner
+                .progress
+                .store(Some(Arc::new(IndexProgressState::new(
+                    "injected",
+                    vec!["extract".into()],
+                ))));
+            panic!("injected extractor panic");
+        }));
+        assert!(result.is_err());
+        assert!(index.inner.slot.is_poisoned());
+        let slot = index.inner.slot.lock().err().unwrap().into_inner();
+        assert!(slot.as_ref().unwrap().needs_rebuild);
+        drop(slot);
+        assert!(index.inner.recovery_required.load(Ordering::Relaxed));
+        assert!(index.inner.progress.load().is_none());
+        assert_eq!(index.snapshot().state.generation, generation);
+        assert_eq!(index.search("Before", 10).unwrap().total_hits, 1);
+        std::fs::write(paths.project_root.join("Assets/After.prefab"), "").unwrap();
+        let (send, receive) = std::sync::mpsc::channel();
+        let worker_index = index.clone();
+        let worker = std::thread::spawn(move || {
+            send.send(worker_index.reindex_changed_paths(&paths, &[]))
+                .unwrap()
+        });
+        receive
+            .recv_timeout(std::time::Duration::from_secs(15))
+            .expect("writer lease did not release the writer slot")
+            .unwrap();
+        worker.join().unwrap();
+        assert_eq!(index.status().unwrap().indexed_docs, 2);
+        assert!(!index.inner.recovery_required.load(Ordering::Relaxed));
+        assert!(!index.status().unwrap().indexing);
+    }
 }

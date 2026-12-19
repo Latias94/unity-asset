@@ -36,7 +36,12 @@ async fn reindex_repeated_paths_and_signed_references() {
     let uri = "/v1/reindex?full=false&path=Assets/A.prefab&path=Assets/B.prefab";
     let unauthorized = app
         .clone()
-        .oneshot(Request::post(uri).body(Body::empty()).unwrap())
+        .oneshot(
+            Request::post(uri)
+                .header("Host", "127.0.0.1:9781")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
@@ -44,6 +49,7 @@ async fn reindex_repeated_paths_and_signed_references() {
         .clone()
         .oneshot(
             Request::post(uri)
+                .header("Host", "127.0.0.1:9781")
                 .header("Authorization", "Bearer test")
                 .body(Body::empty())
                 .unwrap(),
@@ -61,7 +67,8 @@ async fn reindex_repeated_paths_and_signed_references() {
             .clone()
             .oneshot(
                 Request::get(uri)
-                    .header("Origin", "https://example.org")
+                    .header("Host", "127.0.0.1:9781")
+                    .header("Authorization", "Bearer test")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -98,11 +105,14 @@ async fn reindex_repeated_paths_and_signed_references() {
         }
     }
     let response = app
+        .clone()
         .oneshot(
             Request::get(format!(
                 "/v1/references?guid={guid}&file_id={}&limit=1",
                 i64::MIN
             ))
+            .header("Host", "127.0.0.1:9781")
+            .header("Authorization", "Bearer test")
             .body(Body::empty())
             .unwrap(),
         )
@@ -117,6 +127,28 @@ async fn reindex_repeated_paths_and_signed_references() {
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0]["contexts"][0]["field_hint"], "target");
     assert_eq!(hits[0]["objects"][0]["location"]["file_id"], -17);
+    assert_eq!(body["truncated"], true);
+    let cursor = body["next_cursor"].as_str().unwrap();
+    let response = app
+        .oneshot(
+            Request::get(format!(
+                "/v1/references?guid={guid}&limit=1&cursor={cursor}"
+            ))
+            .header("Host", "127.0.0.1:9781")
+            .header("Authorization", "Bearer test")
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let next: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap();
+    assert_eq!(next["total_hits"], 2);
+    assert_eq!(next["truncated"], false);
+    assert!(next.get("next_cursor").is_none_or(|value| value.is_null()));
+    assert_ne!(body["hits"][0]["stable_id"], next["hits"][0]["stable_id"]);
+    assert_eq!(body["generation"], next["generation"]);
 }
 
 #[test]
@@ -311,6 +343,7 @@ async fn busy_async_requests_merge_paths_and_upgrade_the_follow_up_to_full() {
     let request = |query: &str| {
         let response = app.clone().oneshot(
             Request::post(format!("/v1/reindex?wait=false&{query}"))
+                .header("Host", "127.0.0.1:9781")
                 .header("Authorization", "Bearer test")
                 .body(Body::empty())
                 .unwrap(),
@@ -343,4 +376,243 @@ async fn busy_async_requests_merge_paths_and_upgrade_the_follow_up_to_full() {
     let status = state.index.status().unwrap();
     assert_eq!(status.indexed_docs, 4);
     assert_eq!(status.last_reindex_kind.as_deref(), Some("full_scan_full"));
+}
+
+#[tokio::test]
+async fn auth_middleware_protects_every_route_and_rejects_browser_requests() {
+    let (_temp, paths) = project();
+    let app = router(AppState::new(
+        SearchIndex::open_or_create(&paths).unwrap(),
+        "capability".into(),
+        paths,
+    ));
+    for (method, uri) in [
+        ("GET", "/v1/health"),
+        ("GET", "/v1/status"),
+        ("GET", "/v1/search?q=Button"),
+        ("GET", "/v1/suggest?prefix=But"),
+        (
+            "GET",
+            "/v1/references?guid=0123456789abcdef0123456789abcdef",
+        ),
+        ("POST", "/v1/reindex"),
+    ] {
+        for (token, origin, host, expected) in [
+            (None, None, "127.0.0.1:9781", StatusCode::UNAUTHORIZED),
+            (
+                Some("Bearer wrong"),
+                None,
+                "127.0.0.1:9781",
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                Some("Bearer capability-extra"),
+                None,
+                "127.0.0.1:9781",
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                Some("Bearer capability"),
+                Some("null"),
+                "127.0.0.1:9781",
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                Some("Bearer capability"),
+                Some("http://127.0.0.1:9781"),
+                "127.0.0.1:9781",
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                Some("Bearer capability"),
+                None,
+                "attacker.example:9781",
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                Some("Bearer capability"),
+                None,
+                "127.0.0.1:1234",
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                Some("Bearer capability"),
+                None,
+                "[::1]:9781",
+                StatusCode::OK,
+            ),
+        ] {
+            let mut request = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("Host", host);
+            if let Some(token) = token {
+                request = request.header("Authorization", token);
+            }
+            if let Some(origin) = origin {
+                request = request.header("Origin", origin);
+            }
+            let response = app
+                .clone()
+                .oneshot(request.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                expected,
+                "{method} {uri} {host} {origin:?}"
+            );
+            assert!(
+                !response
+                    .headers()
+                    .contains_key("access-control-allow-origin")
+            );
+        }
+    }
+}
+
+#[test]
+fn host_validation_requires_one_numeric_loopback_host_and_matching_port() {
+    assert!(!valid_loopback_host(&HeaderMap::new(), 9781));
+    for host in ["127.0.0.1", "127.0.0.2:9781", "[::1]", "[::1]:9781"] {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, host.parse().unwrap());
+        assert!(valid_loopback_host(&headers, 9781), "{host}");
+        headers.append(header::HOST, "127.0.0.1:9781".parse().unwrap());
+        assert!(!valid_loopback_host(&headers, 9781));
+    }
+    for host in [
+        "localhost:9781",
+        "example.org",
+        "192.0.2.1:9781",
+        "0.0.0.0:9781",
+        "[::]:9781",
+        "[::1]:1234",
+        "127.0.0.1:abc",
+        "user@127.0.0.1:9781",
+        "127.0.0.1:",
+    ] {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, host.parse().unwrap());
+        assert!(!valid_loopback_host(&headers, 9781), "{host}");
+    }
+}
+
+#[tokio::test]
+async fn references_rejects_non_hex_or_non_32_character_guids() {
+    let (_temp, paths) = project();
+    let app = router(AppState::new(
+        SearchIndex::open_or_create(&paths).unwrap(),
+        "test".into(),
+        paths,
+    ));
+    for guid in [
+        "",
+        "abc",
+        "0123456789abcdef0123456789abcde",
+        "0123456789abcdef0123456789abcdef0",
+        "g123456789abcdef0123456789abcdef",
+        "01234567-89ab-cdef-0123-456789abcdef",
+        "%200123456789abcdef0123456789abcdef",
+        "0123456789abcdef0123456789abcdef%20",
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/v1/references?guid={guid}"))
+                    .header("Host", "127.0.0.1:9781")
+                    .header("Authorization", "Bearer test")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{guid}");
+        let body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 1024).await.unwrap()).unwrap();
+        assert!(body["error"].as_str().unwrap().contains("32 hexadecimal"));
+    }
+}
+
+fn descriptor(instance_id: &str) -> EndpointDescriptor {
+    EndpointDescriptor {
+        version: 1,
+        project_root: PathBuf::from("."),
+        instance_id: instance_id.to_owned(),
+        listen_addr: "127.0.0.1:9781".into(),
+        token: format!("capability-{instance_id}"),
+    }
+}
+
+#[test]
+fn endpoint_publication_is_atomic_and_old_cleanup_preserves_replacement() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("endpoint.v1.json");
+    let mut guard = persist_endpoint(temp.path(), &descriptor("first")).unwrap();
+    let reader_path = path.clone();
+    let reader = std::thread::spawn(move || {
+        for _ in 0..1000 {
+            let bytes = fs::read(&reader_path).unwrap();
+            let value: EndpointDescriptor = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(value.token, format!("capability-{}", value.instance_id));
+        }
+    });
+    for number in 0..32 {
+        let value = descriptor(&format!("replacement-{number}"));
+        let next = persist_endpoint(temp.path(), &value).unwrap();
+        drop(guard);
+        let published: EndpointDescriptor =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(published.instance_id, value.instance_id);
+        guard = next;
+    }
+    reader.join().unwrap();
+    drop(guard);
+    assert!(!path.exists());
+    let remaining: Vec<_> = fs::read_dir(temp.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(remaining, ["endpoint.v1.lock"]);
+}
+
+#[test]
+fn failed_endpoint_publication_cleans_up_staged_file_without_removing_target() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("endpoint.v1.json");
+    fs::create_dir(&path).unwrap();
+    assert!(persist_endpoint(temp.path(), &descriptor("failed")).is_err());
+    assert!(path.is_dir());
+    assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 2);
+}
+
+#[test]
+fn poisoned_queue_and_watcher_status_remain_usable_during_cleanup() {
+    let (_temp, paths) = project();
+    let state = AppState::new(
+        SearchIndex::open_or_create(&paths).unwrap(),
+        "test".into(),
+        paths,
+    );
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut queue = state.queue.lock().unwrap();
+        queue.running = true;
+        let _watcher = state.last_watcher_error.lock().unwrap();
+        panic!("injected queue panic");
+    }));
+    assert!(result.is_err());
+    drop(WorkerRunGuard {
+        state: state.clone(),
+    });
+    assert!(!state.queue_guard().running);
+    state.set_watcher_state(false, Some("recoverable".into()));
+    assert_eq!(
+        state
+            .last_watcher_error
+            .lock()
+            .unwrap_err()
+            .into_inner()
+            .as_deref(),
+        Some("recoverable")
+    );
 }

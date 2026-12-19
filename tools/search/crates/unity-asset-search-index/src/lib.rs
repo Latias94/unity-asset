@@ -18,6 +18,7 @@ use scan::{detect_project_ignore_files, supported_ignore_files};
 use schema::*;
 use state::IndexState;
 use std::{
+    collections::BTreeSet,
     fs,
     sync::{
         Arc, Condvar, Mutex,
@@ -40,12 +41,40 @@ struct IndexHandle {
     status: Mutex<StatusResponse>,
     slot: Mutex<Option<Writers>>,
     ready: Condvar,
+    recovery_required: AtomicBool,
 }
 
 struct Snapshot {
     main: Searcher,
     refs: Searcher,
     state: IndexState,
+    directories: Vec<String>,
+}
+
+impl Snapshot {
+    fn new(main: Searcher, refs: Searcher, state: IndexState) -> Self {
+        Self {
+            main,
+            refs,
+            directories: directory_index(&state),
+            state,
+        }
+    }
+}
+
+fn directory_index(state: &IndexState) -> Vec<String> {
+    let mut directories = BTreeSet::new();
+    for path in state.files.keys() {
+        let mut current = path.as_str();
+        while let Some((parent, _)) = current.rsplit_once('/') {
+            if parent.is_empty() {
+                break;
+            }
+            directories.insert(format!("{parent}/"));
+            current = parent;
+        }
+    }
+    directories.into_iter().collect()
 }
 
 // The active updater takes ownership of the writers. No mutex guard survives
@@ -225,14 +254,13 @@ impl SearchIndex {
                 .unwrap_or(u64::MAX),
             respect_ignore_files: options.respect_ignore_files,
             respect_project_gitignore: options.respect_project_gitignore,
+            recovery_required: stale,
+            watcher_healthy: true,
+            last_watcher_error: None,
             progress: None,
         };
 
-        let snapshot = Snapshot {
-            main: reader.searcher(),
-            refs: refs_reader.searcher(),
-            state,
-        };
+        let snapshot = Snapshot::new(reader.searcher(), refs_reader.searcher(), state);
         let writers = Writers {
             reader,
             refs_reader,
@@ -251,6 +279,7 @@ impl SearchIndex {
                 status: Mutex::new(status),
                 slot: Mutex::new(Some(writers)),
                 ready: Condvar::new(),
+                recovery_required: AtomicBool::new(stale),
             }),
         };
         if stale {
@@ -262,7 +291,12 @@ impl SearchIndex {
         self.inner.published.load_full()
     }
     pub fn status(&self) -> Result<StatusResponse> {
-        let mut status = self.inner.status.lock().unwrap().clone();
+        let mut status = self
+            .inner
+            .status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let view = self.snapshot();
         status.indexed_files = view.state.files.len() as u64;
         status.indexed_docs = view.main.num_docs();
@@ -270,10 +304,11 @@ impl SearchIndex {
         status.indexed_ref_sources = view.refs.num_docs();
         status.progress = self.inner.progress.load().as_ref().map(|p| p.snapshot());
         status.indexing = status.progress.is_some();
+        status.recovery_required = self.inner.recovery_required.load(Ordering::Relaxed);
         Ok(status)
     }
     pub fn options_changed(&self) -> bool {
-        let status = self.inner.status.lock().unwrap();
+        let status = self.inner.status.lock().unwrap_or_else(|e| e.into_inner());
         self.snapshot().state.options_changed(
             self.inner.options,
             &status.project_root,
@@ -281,7 +316,7 @@ impl SearchIndex {
         )
     }
     pub fn note_fallback(&self, reason: &str) -> Result<()> {
-        let mut status = self.inner.status.lock().unwrap();
+        let mut status = self.inner.status.lock().unwrap_or_else(|e| e.into_inner());
         status.fallback_count = status.fallback_count.saturating_add(1);
         status.last_fallback_reason = Some(reason.to_string());
         status.last_fallback_unix_ms = Some(unix_ms_now());
@@ -289,7 +324,7 @@ impl SearchIndex {
     }
 
     pub fn note_reindex_summary(&self, kind: &str, changed_paths: Option<u64>) -> Result<()> {
-        let mut status = self.inner.status.lock().unwrap();
+        let mut status = self.inner.status.lock().unwrap_or_else(|e| e.into_inner());
         status.last_reindex_kind = Some(kind.to_string());
         status.last_changed_paths = changed_paths;
         Ok(())

@@ -1,10 +1,9 @@
 use super::{
-    IndexState, Location, SearchFields, SearchHit, SearchIndex, SearchResponse, Snapshot,
-    SuggestResponse,
+    Location, SearchFields, SearchHit, SearchIndex, SearchResponse, Snapshot, SuggestResponse,
 };
 use crate::{enrich, references::stable_id_for};
 use anyhow::Result;
-use std::{path::Path, time::Instant};
+use std::{cmp::Ordering, path::Path, time::Instant};
 use tantivy::{
     TantivyDocument, Term,
     collector::{Count, TopDocs},
@@ -14,12 +13,20 @@ use tantivy::{
     schema::{Field, Value as _},
 };
 use unity_asset_search_core::{
-    highlight_html, highlight_ranges, normalize_for_match, parse_query, rank_match, to_terms,
+    CandidateFacts as CoreCandidateFacts, MatchKind, SearchPolicy, canonical_kinds,
+    canonicalize_kind_filter, highlight_html, highlight_ranges, normalize_for_match,
 };
+
+struct Candidate {
+    facts: CoreCandidateFacts,
+    hit: SearchHit,
+}
+
 impl SearchIndex {
     pub fn search(&self, query: &str, limit: usize) -> Result<SearchResponse> {
         self.search_snapshot(&self.snapshot(), query, limit, false)
     }
+
     pub fn search_enriched(
         &self,
         _project_root: &Path,
@@ -28,6 +35,7 @@ impl SearchIndex {
     ) -> Result<SearchResponse> {
         self.search_snapshot(&self.snapshot(), query, limit, true)
     }
+
     pub(crate) fn search_snapshot(
         &self,
         view: &Snapshot,
@@ -38,153 +46,153 @@ impl SearchIndex {
         let inner = &self.inner;
         let searcher = &view.main;
         let start = Instant::now();
-        let query = query.trim();
-        let spec = parse_query(query);
-        if spec.raw.trim().is_empty() {
+        let policy = SearchPolicy::default();
+        let prepared = policy.prepare(query.trim());
+        if prepared.spec.raw.trim().is_empty() {
             return Ok(SearchResponse {
                 query: String::new(),
                 took_ms: 0,
                 total_hits: 0,
+                fallback_used: false,
+                diagnostics: prepared.diagnostics,
                 hits: Vec::new(),
             });
         }
 
-        let terms = to_terms(&spec.free_text);
-        let tokens: Vec<&str> = terms.split_whitespace().collect();
-        let mut base_query: Box<dyn Query> = build_retrieval_query(&inner.fields, &tokens);
+        let tokens: Vec<&str> = prepared.terms.iter().map(String::as_str).collect();
+        let mut diagnostics = prepared.diagnostics.clone();
+        let mut filters: Vec<Box<dyn Query>> = Vec::new();
 
-        if let Some(kind) = spec
-            .type_filter
-            .as_deref()
-            .and_then(canonicalize_kind_filter)
+        if let Some(raw_kind) = prepared.spec.type_filter.as_deref()
+            && let Some(kind) = canonicalize_kind_filter(raw_kind)
         {
             let term = Term::from_field_text(inner.fields.kind, &kind);
             let term_query = TermQuery::new(term, tantivy::schema::IndexRecordOption::Basic);
-            base_query = Box::new(BooleanQuery::intersection(vec![
-                base_query,
-                Box::new(term_query),
-            ]));
+            filters.push(Box::new(term_query));
+            if !canonical_kinds().contains(&kind.as_str()) {
+                diagnostics
+                    .filter_notes
+                    .push(format!("unknown type filter: {raw_kind}"));
+            }
         }
 
-        if let Some(prefix) = spec.path_prefix.as_deref() {
-            let pattern = format!("{}.*", regex::escape(&normalize_for_match(prefix)));
-            let filter = RegexQuery::from_pattern(&pattern, inner.fields.normalized_path)?;
-            base_query = Box::new(BooleanQuery::intersection(vec![
-                base_query,
-                Box::new(filter),
-            ]));
+        if let Some(prefix) = prepared.spec.path_prefix.as_deref() {
+            let normalized_prefix = normalize_for_match(prefix);
+            if !normalized_prefix.is_empty() {
+                let pattern = format!("{}.*", regex::escape(&normalized_prefix));
+                let filter = RegexQuery::from_pattern(&pattern, inner.fields.normalized_path)?;
+                filters.push(Box::new(filter));
+            }
         }
-        let fetch_limit = limit
-            .saturating_mul(5)
+
+        let with_filters = |query: Box<dyn Query>| -> Box<dyn Query> {
+            if filters.is_empty() {
+                return query;
+            }
+            Box::new(BooleanQuery::intersection(
+                std::iter::once(query)
+                    .chain(filters.iter().map(|filter| filter.box_clone()))
+                    .collect(),
+            ))
+        };
+        let strict_query = with_filters(build_retrieval_query(&inner.fields, &tokens));
+
+        let strict_limit = policy
+            .candidate_budget
             .min(searcher.num_docs() as usize)
             .max(1);
-        let (total_hits, top_docs) =
-            searcher.search(&base_query, &(Count, TopDocs::with_limit(fetch_limit)))?;
+        let (strict_total, strict_docs) =
+            searcher.search(&strict_query, &(Count, TopDocs::with_limit(strict_limit)))?;
+        diagnostics.candidate_budget_truncated = strict_total > strict_docs.len();
 
-        let mut hits = Vec::with_capacity(top_docs.len());
-        for (bm25, address) in top_docs {
+        let mut candidates = Vec::with_capacity(strict_docs.len() + policy.fuzzy_candidate_budget);
+        for (bm25, address) in strict_docs {
             let retrieved: TantivyDocument = searcher.doc(address)?;
-
-            let guid = retrieved
-                .get_first(inner.fields.guid)
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
-
-            let path = retrieved
-                .get_first(inner.fields.path)
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_string();
-
-            let name = retrieved
-                .get_first(inner.fields.name)
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_string();
-
-            let kind = retrieved
-                .get_first(inner.fields.kind)
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_string();
-
-            let container_source_path = retrieved
-                .get_first(inner.fields.container_source_path)
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
-
-            let rank_query = if spec.free_text.is_empty() {
-                spec.raw.as_str()
-            } else {
-                spec.free_text.as_str()
-            };
-            let rank = rank_match(rank_query, &name, &path);
-            let stable_id = if let Some(src) = container_source_path.as_deref() {
-                stable_id_for(None, &format!("container:{src}|{path}"), None)
-            } else {
-                stable_id_for(guid.as_deref(), &path, None)
-            };
-            let location = Location {
-                bundle_file_index: None,
-                path: container_source_path.unwrap_or_else(|| path.clone()),
-                guid: guid.clone(),
-                file_id: None,
-                class_id: None,
-            };
-
-            hits.push(SearchHit {
-                guid,
-                path,
-                name,
-                kind,
-                stable_id,
-                location,
-                score: bm25,
-                match_kind: rank.kind,
-                matched_hierarchy_paths: enrich::matches(
-                    &retrieved,
-                    inner.fields.hierarchy,
-                    &tokens,
-                    enriched,
-                    6,
-                ),
-                matched_script_symbols: enrich::matches(
-                    &retrieved,
-                    inner.fields.symbols,
-                    &tokens,
-                    enriched,
-                    12,
-                ),
-                highlight_path_ranges: Vec::new(),
-                highlight_name_ranges: Vec::new(),
-                highlight_path: None,
-                highlight_name: None,
-                rank_fuzzy_score: rank.fuzzy_score,
-            });
+            candidates.push(candidate_from_document(
+                &inner.fields,
+                &retrieved,
+                bm25,
+                0,
+                &tokens,
+                enriched,
+            ));
         }
 
-        hits.sort_by(|a, b| {
-            (a.match_kind as u8, -a.rank_fuzzy_score, -a.score)
-                .partial_cmp(&(b.match_kind as u8, -b.rank_fuzzy_score, -b.score))
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+        let strict_facts: Vec<_> = candidates
+            .iter()
+            .map(|candidate| candidate.facts.clone())
+            .collect();
+        let strict_execution = policy.execute(&prepared, &strict_facts);
+        let strict_confident = strict_execution
+            .scores
+            .iter()
+            .any(|score| score.match_kind as u8 <= MatchKind::Abbreviation as u8);
+        let fallback_used = !tokens.is_empty() && !strict_confident;
 
+        let execution = if fallback_used {
+            let mut existing: std::collections::BTreeSet<_> = candidates
+                .iter()
+                .map(|candidate| candidate.facts.stable_id.clone())
+                .collect();
+            let fuzzy_limit = policy
+                .fuzzy_candidate_budget
+                .min(searcher.num_docs() as usize)
+                .max(1);
+            let fallback_query = with_filters(Box::new(AllQuery));
+            let (fuzzy_total, fuzzy_docs) =
+                searcher.search(&fallback_query, &(Count, TopDocs::with_limit(fuzzy_limit)))?;
+            diagnostics.fuzzy_budget_truncated = fuzzy_total > fuzzy_docs.len();
+            for (bm25, address) in fuzzy_docs {
+                let retrieved: TantivyDocument = searcher.doc(address)?;
+                let candidate =
+                    candidate_from_document(&inner.fields, &retrieved, bm25, 1, &tokens, enriched);
+                if existing.insert(candidate.facts.stable_id.clone()) {
+                    candidates.push(candidate);
+                }
+            }
+            let facts: Vec<_> = candidates
+                .iter()
+                .map(|candidate| candidate.facts.clone())
+                .collect();
+            policy.execute(&prepared, &facts)
+        } else {
+            strict_execution
+        };
+        diagnostics.fuzzy_budget_truncated |= execution.fuzzy_budget_truncated;
+        let mut hits = Vec::with_capacity(candidates.len());
+        let mut fallback_added = 0usize;
+        for score in execution.scores {
+            let candidate = &mut candidates[score.candidate_index];
+            if score.stage == 1 {
+                if score.match_kind == MatchKind::None {
+                    continue;
+                }
+                fallback_added += 1;
+            }
+            candidate.hit.match_kind = score.match_kind;
+            candidate.hit.rank_fuzzy_score = score.fuzzy_score;
+            candidate.hit.rank_field_boost = score.field_boost;
+            candidate.hit.rank_stage = score.stage;
+            candidate.hit.rank_bm25 = score.bm25;
+            hits.push(candidate.hit.clone());
+        }
+
+        hits.sort_by(compare_hits);
         hits.truncate(limit);
-
-        let tokens = spec.tokens.clone();
+        let highlight_tokens = prepared.spec.tokens.clone();
         for hit in &mut hits {
-            hit.highlight_path_ranges = highlight_ranges(&hit.path, &tokens);
-            hit.highlight_name_ranges = highlight_ranges(&hit.name, &tokens);
-            hit.highlight_path = highlight_html(&hit.path, &tokens);
-            hit.highlight_name = highlight_html(&hit.name, &tokens);
+            hit.highlight_path_ranges = highlight_ranges(&hit.path, &highlight_tokens);
+            hit.highlight_name_ranges = highlight_ranges(&hit.name, &highlight_tokens);
+            hit.highlight_path = highlight_html(&hit.path, &highlight_tokens);
+            hit.highlight_name = highlight_html(&hit.name, &highlight_tokens);
         }
 
         Ok(SearchResponse {
-            query: query.to_string(),
+            query: query.trim().to_string(),
             took_ms: start.elapsed().as_millis(),
-            total_hits,
+            total_hits: strict_total.saturating_add(fallback_added),
+            fallback_used,
+            diagnostics,
             hits,
         })
     }
@@ -202,7 +210,6 @@ impl SearchIndex {
 
         let inner = self.snapshot();
         let mut out = Vec::new();
-
         let (want_kind, want_path, rest) = if let Some(rest) = prefix.strip_prefix("t:") {
             (true, false, rest)
         } else if let Some(rest) = prefix.strip_prefix("type:") {
@@ -215,25 +222,21 @@ impl SearchIndex {
 
         if want_kind {
             let lower = rest.to_lowercase();
-            for kind in [
-                "Prefab", "Scene", "Material", "Script", "Asset", "Shader", "Texture", "Audio",
-                "File",
-            ] {
+            for kind in canonical_kinds() {
                 if kind.to_lowercase().starts_with(&lower) {
                     out.push(format!("t:{kind}"));
                     if out.len() >= limit {
-                        return Ok(SuggestResponse {
-                            prefix: prefix.to_string(),
-                            took_ms: start.elapsed().as_millis(),
-                            suggestions: out,
-                        });
+                        break;
                     }
                 }
             }
         }
-
-        if want_path {
-            out.extend(suggest_in_paths(&inner.state, rest, limit - out.len()));
+        if out.len() < limit && want_path {
+            out.extend(suggest_in_paths(
+                &inner.directories,
+                rest,
+                limit - out.len(),
+            ));
         }
 
         Ok(SuggestResponse {
@@ -243,28 +246,139 @@ impl SearchIndex {
         })
     }
 }
-fn canonicalize_kind_filter(raw: &str) -> Option<String> {
-    let raw = raw.trim();
-    if raw.is_empty() {
-        return None;
-    }
-    let raw = raw.to_lowercase();
-    let out = match raw.as_str() {
-        "prefab" => "Prefab",
-        "scene" => "Scene",
-        "material" | "mat" => "Material",
-        "script" | "cs" => "Script",
-        "asset" => "Asset",
-        "animationclip" => "AnimationClip",
-        "animatorcontroller" => "AnimatorController",
-        "shader" => "Shader",
-        "texture" | "tex" => "Texture",
-        "audio" => "Audio",
-        "bundlecontainer" | "container" | "bundle-container" => "BundleContainer",
-        "file" => "File",
-        _ => return Some(raw),
+
+fn candidate_from_document(
+    fields: &SearchFields,
+    retrieved: &TantivyDocument,
+    bm25: f32,
+    stage: u8,
+    tokens: &[&str],
+    enriched: bool,
+) -> Candidate {
+    let guid = retrieved
+        .get_first(fields.guid)
+        .and_then(|value| value.as_str())
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    let path = retrieved
+        .get_first(fields.path)
+        .and_then(|value| value.as_str())
+        .unwrap_or_default()
+        .to_owned();
+    let name = retrieved
+        .get_first(fields.name)
+        .and_then(|value| value.as_str())
+        .unwrap_or_default()
+        .to_owned();
+    let kind = retrieved
+        .get_first(fields.kind)
+        .and_then(|value| value.as_str())
+        .unwrap_or_default()
+        .to_owned();
+    let container_source_path = retrieved
+        .get_first(fields.container_source_path)
+        .and_then(|value| value.as_str())
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    let symbols = retrieved
+        .get_all(fields.symbols)
+        .filter_map(|value| value.as_str())
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    let stable_id = if let Some(source) = container_source_path.as_deref() {
+        stable_id_for(None, &format!("container:{source}|{path}"), None)
+    } else {
+        stable_id_for(guid.as_deref(), &path, None)
     };
-    Some(out.to_string())
+    let location = Location {
+        bundle_file_index: None,
+        path: container_source_path.unwrap_or_else(|| path.clone()),
+        guid: guid.clone(),
+        file_id: None,
+        class_id: None,
+    };
+    let field_boost = field_boost(&name, &path, &kind, &symbols, tokens);
+    Candidate {
+        facts: CoreCandidateFacts {
+            stable_id: stable_id.clone(),
+            path: path.clone(),
+            name: name.clone(),
+            kind: kind.clone(),
+            symbols: symbols.clone(),
+            content: String::new(),
+            field_boost,
+            stage,
+            bm25,
+        },
+        hit: SearchHit {
+            guid,
+            path: path.clone(),
+            name: name.clone(),
+            kind,
+            stable_id,
+            location,
+            score: bm25,
+            match_kind: MatchKind::None,
+            matched_hierarchy_paths: enrich::matches(
+                retrieved,
+                fields.hierarchy,
+                tokens,
+                enriched,
+                6,
+            ),
+            matched_script_symbols: enrich::matches(
+                retrieved,
+                fields.symbols,
+                tokens,
+                enriched,
+                12,
+            ),
+            highlight_path_ranges: Vec::new(),
+            highlight_name_ranges: Vec::new(),
+            highlight_path: None,
+            highlight_name: None,
+            rank_fuzzy_score: 0,
+            rank_field_boost: field_boost,
+            rank_stage: stage,
+            rank_bm25: bm25,
+            rank_normalized_path: normalize_for_match(&path),
+            rank_normalized_name: normalize_for_match(&name),
+        },
+    }
+}
+
+fn field_boost(name: &str, path: &str, kind: &str, symbols: &[String], tokens: &[&str]) -> f32 {
+    let mut boost: f32 = 0.0;
+    for token in tokens {
+        if normalize_for_match(name).contains(token) {
+            boost = boost.max(4.0);
+        }
+        if normalize_for_match(path).contains(token) {
+            boost = boost.max(3.0);
+        }
+        if normalize_for_match(kind).contains(token) {
+            boost = boost.max(2.0);
+        }
+        if symbols
+            .iter()
+            .any(|symbol| normalize_for_match(symbol).contains(token))
+        {
+            boost = boost.max(2.5);
+        }
+    }
+    boost.max(1.0)
+}
+
+fn compare_hits(left: &SearchHit, right: &SearchHit) -> Ordering {
+    (left.match_kind as u8)
+        .cmp(&(right.match_kind as u8))
+        .then_with(|| right.rank_field_boost.total_cmp(&left.rank_field_boost))
+        .then_with(|| right.rank_fuzzy_score.cmp(&left.rank_fuzzy_score))
+        .then_with(|| left.rank_stage.cmp(&right.rank_stage))
+        .then_with(|| right.rank_bm25.total_cmp(&left.rank_bm25))
+        .then_with(|| left.rank_normalized_path.cmp(&right.rank_normalized_path))
+        .then_with(|| left.rank_normalized_name.cmp(&right.rank_normalized_name))
+        .then_with(|| left.stable_id.cmp(&right.stable_id))
 }
 
 fn build_retrieval_query(fields: &SearchFields, tokens: &[&str]) -> Box<dyn Query> {
@@ -275,12 +389,10 @@ fn build_retrieval_query(fields: &SearchFields, tokens: &[&str]) -> Box<dyn Quer
     let mut must = Vec::new();
     for token in tokens {
         let token = token.trim();
-        if token.is_empty() {
-            continue;
+        if !token.is_empty() {
+            must.push((Occur::Must, per_token_query(fields, token)));
         }
-        must.push((Occur::Must, per_token_query(fields, token)));
     }
-
     if must.is_empty() {
         Box::new(AllQuery)
     } else {
@@ -292,22 +404,25 @@ fn per_token_query(fields: &SearchFields, token: &str) -> Box<dyn Query> {
     let should = vec![
         (
             Occur::Should,
-            boosted_text_queries(fields.name_terms, token, 3.0, 2.0),
+            boosted_text_queries(fields.name_terms, token, 4.0, 2.5),
         ),
         (
             Occur::Should,
-            boosted_text_queries(fields.path_terms, token, 2.0, 1.5),
+            boosted_text_queries(fields.path_terms, token, 3.0, 2.0),
         ),
         (
             Occur::Should,
-            boosted_text_queries(fields.kind_terms, token, 1.0, 1.0),
+            boosted_text_queries(fields.kind_terms, token, 2.0, 1.5),
         ),
         (
             Occur::Should,
-            boosted_text_queries(fields.content_terms, token, 1.2, 1.0),
+            boosted_text_queries(fields.symbols, token, 2.5, 1.5),
+        ),
+        (
+            Occur::Should,
+            boosted_text_queries(fields.content_terms, token, 1.0, 0.75),
         ),
     ];
-
     Box::new(BooleanQuery::new(should))
 }
 
@@ -317,64 +432,32 @@ fn boosted_text_queries(
     exact_boost: f32,
     prefix_boost: f32,
 ) -> Box<dyn Query> {
-    let mut should = Vec::new();
-
     let term = Term::from_field_text(field, token);
     let exact = TermQuery::new(term.clone(), tantivy::schema::IndexRecordOption::Basic);
     let mut prefix = PhrasePrefixQuery::new(vec![term]);
-    prefix.set_max_expansions(u32::MAX);
-
-    should.push((
-        Occur::Should,
-        Box::new(BoostQuery::new(Box::new(exact), exact_boost)) as Box<dyn Query>,
-    ));
-    should.push((
-        Occur::Should,
-        Box::new(BoostQuery::new(Box::new(prefix), prefix_boost)) as Box<dyn Query>,
-    ));
-
-    Box::new(BooleanQuery::new(should))
+    prefix.set_max_expansions(512);
+    Box::new(BooleanQuery::new(vec![
+        (
+            Occur::Should,
+            Box::new(BoostQuery::new(Box::new(exact), exact_boost)) as Box<dyn Query>,
+        ),
+        (
+            Occur::Should,
+            Box::new(BoostQuery::new(Box::new(prefix), prefix_boost)) as Box<dyn Query>,
+        ),
+    ]))
 }
 
-fn suggest_in_paths(state: &IndexState, raw_prefix: &str, limit: usize) -> Vec<String> {
+fn suggest_in_paths(directories: &[String], raw_prefix: &str, limit: usize) -> Vec<String> {
     if limit == 0 {
         return Vec::new();
     }
-
-    let mut out = std::collections::BTreeSet::new();
-    let prefix = raw_prefix.trim();
-
-    if prefix.is_empty() {
-        for path in state.files.keys().take(2000) {
-            if let Some(seg) = path.split('/').next() {
-                out.insert(format!("in:{seg}/"));
-            }
-            if out.len() >= limit {
-                break;
-            }
-        }
-        return out.into_iter().take(limit).collect();
-    }
-
-    let start_key = prefix.to_string();
-    for (path, _) in state.files.range(start_key..).take(2000) {
-        if !path.starts_with(prefix) {
-            break;
-        }
-
-        let suffix = &path[prefix.len()..];
-        if let Some(pos) = suffix.find('/') {
-            out.insert(format!("in:{}{}", prefix, &suffix[..=pos]));
-        } else if let Some(pos) = path.rfind('/') {
-            out.insert(format!("in:{}/", &path[..pos]));
-        } else {
-            out.insert(format!("in:{path}"));
-        }
-
-        if out.len() >= limit {
-            break;
-        }
-    }
-
-    out.into_iter().take(limit).collect()
+    let prefix = raw_prefix.trim().replace('\\', "/");
+    let start = directories.partition_point(|directory| directory.as_str() < prefix.as_str());
+    directories[start..]
+        .iter()
+        .take_while(|directory| prefix.is_empty() || directory.starts_with(&prefix))
+        .take(limit)
+        .map(|directory| format!("in:{directory}"))
+        .collect()
 }

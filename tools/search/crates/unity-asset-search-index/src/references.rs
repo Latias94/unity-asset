@@ -1,15 +1,16 @@
 use crate::{
-    Location, ReferenceContext, ReferenceHit, ReferenceObject, ReferencesResponse, SearchIndex,
-    extract::Occurrence,
+    Location, ReferenceContext, ReferenceDirection, ReferenceHit, ReferenceObject,
+    ReferencesResponse, SearchIndex, extract::Occurrence,
 };
-use anyhow::Result;
-use std::{path::Path, time::Instant};
+use anyhow::{Result, ensure};
+use std::{collections::BTreeMap, collections::BTreeSet, path::Path, time::Instant};
 use tantivy::{
     TantivyDocument, Term,
     collector::{Count, TopDocs},
     query::TermQuery,
     schema::Value as _,
 };
+
 impl SearchIndex {
     pub fn references(
         &self,
@@ -17,8 +18,16 @@ impl SearchIndex {
         file_id: Option<i64>,
         limit: usize,
     ) -> Result<ReferencesResponse> {
-        self.lookup(guid, file_id, limit, false)
+        self.lookup(
+            guid,
+            file_id,
+            limit,
+            None,
+            ReferenceDirection::Incoming,
+            false,
+        )
     }
+
     pub fn references_enriched(
         &self,
         _project_root: &Path,
@@ -26,61 +35,76 @@ impl SearchIndex {
         file_id: Option<i64>,
         limit: usize,
     ) -> Result<ReferencesResponse> {
-        self.lookup(guid, file_id, limit, true)
+        self.lookup(
+            guid,
+            file_id,
+            limit,
+            None,
+            ReferenceDirection::Incoming,
+            true,
+        )
     }
-    fn lookup(
+
+    pub fn references_enriched_paginated(
         &self,
+        _project_root: &Path,
         guid: &str,
         file_id: Option<i64>,
         limit: usize,
+        cursor: Option<&str>,
+        direction: ReferenceDirection,
+    ) -> Result<ReferencesResponse> {
+        self.lookup(guid, file_id, limit, cursor, direction, true)
+    }
+
+    fn lookup(
+        &self,
+        raw_guid: &str,
+        file_id: Option<i64>,
+        limit: usize,
+        cursor: Option<&str>,
+        direction: ReferenceDirection,
         enrich: bool,
     ) -> Result<ReferencesResponse> {
-        let inner = &self.inner;
+        let guid = normalize_guid_string(raw_guid)?;
         let view = self.snapshot();
         let searcher = &view.refs;
+        let inner = &self.inner;
         let start = Instant::now();
-        let guid = normalize_guid_string(guid.trim());
-        if guid.is_empty() {
-            return Ok(ReferencesResponse {
-                guid: String::new(),
-                file_id,
-                took_ms: 0,
-                total_hits: 0,
-                hits: Vec::new(),
-            });
-        }
-
-        let (field, term_text) = if let Some(file_id) = file_id {
-            (
-                inner.refs_fields.ref_guid_fileid,
-                format!("{guid}:{file_id}"),
-            )
-        } else {
-            (inner.refs_fields.ref_guid, guid.clone())
+        let (field, term_text) = match direction {
+            ReferenceDirection::Incoming => {
+                if let Some(file_id) = file_id {
+                    (
+                        inner.refs_fields.ref_guid_fileid,
+                        format!("{guid}:{file_id}"),
+                    )
+                } else {
+                    (inner.refs_fields.ref_guid, guid.clone())
+                }
+            }
+            ReferenceDirection::Outgoing => (inner.refs_fields.source_guid, guid.clone()),
         };
-
         let term = Term::from_field_text(field, &term_text);
         let query = TermQuery::new(term, tantivy::schema::IndexRecordOption::Basic);
-
-        let (total_hits, top_docs) =
-            searcher.search(&query, &(Count, TopDocs::with_limit(limit.clamp(1, 500))))?;
+        let fetch_limit = limit.clamp(1, 500).saturating_add(1024).min(10_000);
+        let (_raw_total, top_docs) =
+            searcher.search(&query, &(Count, TopDocs::with_limit(fetch_limit)))?;
         let mut hits = Vec::with_capacity(top_docs.len());
         for (_score, address) in top_docs {
             let retrieved: TantivyDocument = searcher.doc(address)?;
             let source_path = retrieved
                 .get_first(inner.refs_fields.source_path)
-                .and_then(|v| v.as_str())
+                .and_then(|value| value.as_str())
                 .unwrap_or_default()
-                .to_string();
+                .to_owned();
             let source_kind = retrieved
                 .get_first(inner.refs_fields.source_kind)
-                .and_then(|v| v.as_str())
+                .and_then(|value| value.as_str())
                 .unwrap_or_default()
-                .to_string();
-
+                .to_owned();
             let source_guid = retrieved
                 .get_first(inner.refs_fields.source_guid)
-                .and_then(|v| v.as_str())
+                .and_then(|value| value.as_str())
                 .map(str::to_owned);
             let stable_id = stable_id_for(source_guid.as_deref(), &source_path, None);
             let mut contexts = Vec::new();
@@ -89,7 +113,13 @@ impl SearchIndex {
                 for value in retrieved.get_all(inner.refs_fields.occurrences) {
                     let item: Occurrence =
                         serde_json::from_str(value.as_str().unwrap_or_default())?;
-                    if item.guid == guid && file_id.is_none_or(|id| item.id == id) {
+                    let selected = match direction {
+                        ReferenceDirection::Incoming => {
+                            item.guid == guid && file_id.is_none_or(|id| item.id == id)
+                        }
+                        ReferenceDirection::Outgoing => file_id.is_none_or(|id| item.id == id),
+                    };
+                    if selected {
                         contexts.push(item.context);
                     }
                 }
@@ -116,35 +146,60 @@ impl SearchIndex {
                 objects,
             });
         }
-        hits.truncate(limit);
-        hits.sort_by(|a, b| {
-            (a.source_path.as_str(), a.source_kind.as_str())
-                .cmp(&(b.source_path.as_str(), b.source_kind.as_str()))
+        hits.sort_by(|left, right| {
+            (
+                left.stable_id.as_str(),
+                left.source_path.as_str(),
+                left.source_kind.as_str(),
+            )
+                .cmp(&(
+                    right.stable_id.as_str(),
+                    right.source_path.as_str(),
+                    right.source_kind.as_str(),
+                ))
         });
-        hits.dedup_by(|a, b| a.source_path == b.source_path);
-
+        hits.dedup_by(|left, right| left.source_path == right.source_path);
+        let total_hits = hits.len();
+        let cursor = cursor.unwrap_or_default();
+        let mut page = Vec::with_capacity(limit.clamp(1, 500));
+        let mut truncated = false;
+        for hit in hits
+            .into_iter()
+            .filter(|hit| hit.stable_id.as_str() > cursor)
+        {
+            if page.len() >= limit.clamp(1, 500) {
+                truncated = true;
+                break;
+            }
+            page.push(hit);
+        }
+        let next_cursor = truncated
+            .then(|| page.last().map(|hit| hit.stable_id.clone()))
+            .flatten();
         Ok(ReferencesResponse {
             guid,
             file_id,
             took_ms: start.elapsed().as_millis(),
             total_hits,
-            hits,
+            generation: view.state.generation,
+            truncated,
+            next_cursor,
+            hits: page,
         })
     }
 }
-fn normalize_guid_string(raw: &str) -> String {
-    raw.chars()
-        .filter(|c| c.is_ascii_hexdigit())
-        .flat_map(|c| c.to_lowercase())
-        .collect::<String>()
+
+fn normalize_guid_string(raw: &str) -> Result<String> {
+    ensure!(
+        raw.len() == 32 && raw.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        "guid must be exactly 32 hexadecimal characters"
+    );
+    Ok(raw.to_ascii_lowercase())
 }
 
 fn stable_id_base(guid: Option<&str>, path: &str) -> String {
-    if let Some(guid) = guid {
-        let guid = normalize_guid_string(guid);
-        if !guid.is_empty() {
-            return format!("guid:{guid}");
-        }
+    if let Some(guid) = guid.filter(|guid| !guid.is_empty()) {
+        return format!("guid:{}", guid.to_ascii_lowercase());
     }
     format!("path:{path}")
 }
@@ -172,26 +227,26 @@ pub(crate) fn group_reference_contexts_and_objects(
     source_path: &str,
     source_guid: Option<&str>,
 ) -> (Vec<ReferenceContext>, Vec<ReferenceObject>) {
-    use std::collections::{BTreeMap, BTreeSet};
     let mut grouped = BTreeMap::<ContextKey, BTreeSet<String>>::new();
     let mut locations = Vec::new();
-    for ctx in contexts {
+    for context in contexts {
         let key = ContextKey {
-            bundle_file_index: ctx.bundle_file_index,
-            doc_file_id: ctx.doc_file_id,
-            doc_class_id: ctx.doc_class_id,
-            object_name: ctx.object_name.clone(),
-            hierarchy_path: ctx.hierarchy_path.clone(),
+            bundle_file_index: context.bundle_file_index,
+            doc_file_id: context.doc_file_id,
+            doc_class_id: context.doc_class_id,
+            object_name: context.object_name.clone(),
+            hierarchy_path: context.hierarchy_path.clone(),
         };
-
         let hints = grouped.entry(key).or_default();
-        if let Some(hint) = ctx.field_hint.as_ref().filter(|s| !s.trim().is_empty()) {
+        if let Some(hint) = context
+            .field_hint
+            .as_ref()
+            .filter(|value| !value.trim().is_empty())
+        {
             hints.insert(hint.clone());
         }
-        // Keep each YAML field paired with its actual source line. Binary
-        // pointers have no line information and share an object summary.
-        if ctx.source_line.is_some() {
-            locations.push(ctx);
+        if context.source_line.is_some() {
+            locations.push(context);
         }
     }
     let binary = locations.is_empty();

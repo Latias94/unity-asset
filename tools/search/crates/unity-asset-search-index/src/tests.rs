@@ -96,7 +96,7 @@ MonoBehaviour:
   m_Script: {fileID: 11500000, guid: deadbeefdeadbeefdeadbeefdeadbeef, type: 3}
 "#;
 
-    let extracted = extract::yaml::scan(text, None).unwrap();
+    let extracted = extract::yaml::scan(text, None, ExtractionLimits::default()).unwrap();
     assert_eq!(extracted.primary_name.as_deref(), Some("Player"));
     let terms = to_terms(&extracted.content.join(" "));
     assert!(terms.contains("player"));
@@ -124,7 +124,9 @@ Transform:
   m_Father: {fileID: 20}
 "#;
 
-    let paths = extract::yaml::scan(text, None).unwrap().hierarchy;
+    let paths = extract::yaml::scan(text, None, ExtractionLimits::default())
+        .unwrap()
+        .hierarchy;
     assert!(paths.iter().any(|p| p == "Root/Child"));
 }
 
@@ -491,6 +493,18 @@ MonoBehaviour:
 "#
     );
     fs::write(paths.project_root.join("Assets/large.prefab"), &source).unwrap();
+    drop(index);
+    let index = SearchIndex::open_or_create_with_options(
+        &paths,
+        SearchIndexOptions {
+            extraction_limits: ExtractionLimits {
+                max_field_bytes: source.len(),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
     index.reindex(&paths).unwrap();
     let results = index
         .search_enriched(&paths.project_root, "Child", 2)
@@ -822,4 +836,353 @@ fn legacy_manifest_is_readable_until_first_update_rebuilds_both_stores() {
     assert_eq!(index.status().unwrap().indexed_docs, 0);
     assert_eq!(index.references(GUID, None, 10).unwrap().total_hits, 0);
     assert!(paths.state_path.is_file());
+}
+
+#[test]
+fn csharp_symbols_and_acronym_digit_terms_are_indexed_on_script_files() {
+    let (_temp, paths, index) = project();
+    fs::write(
+        paths.project_root.join("Assets/Generic.cs"),
+        "namespace Gameplay.UI; public class XMLHttpRequest42D {} public struct JSON2XML99Bottles {} public record Button2D;",
+    ).unwrap();
+    index.reindex(&paths).unwrap();
+    for symbol in ["XMLHttpRequest42D", "JSON2XML99Bottles", "Button2D"] {
+        let response = index
+            .search_enriched(&paths.project_root, &format!("t:Script {symbol}"), 10)
+            .unwrap();
+        assert!(!response.fallback_used, "{symbol}");
+        assert_eq!(response.total_hits, 1, "{symbol}");
+        assert_eq!(response.hits[0].path, "Assets/Generic.cs");
+        assert_eq!(
+            response.hits[0].match_kind,
+            unity_asset_search_core::MatchKind::Exact
+        );
+        assert!(
+            response.hits[0]
+                .matched_script_symbols
+                .iter()
+                .any(|value| value == symbol)
+        );
+    }
+}
+
+#[test]
+fn search_is_strict_first_and_fuzzy_fallback_preserves_filters_and_counts() {
+    let (_temp, paths, index) = project();
+    fs::create_dir_all(paths.project_root.join("Assets/UI")).unwrap();
+    fs::create_dir_all(paths.project_root.join("Assets/Other")).unwrap();
+    for path in [
+        "Assets/UI/Button.prefab",
+        "Assets/UI/Button2D.prefab",
+        "Assets/Other/Button.prefab",
+        "Assets/UI/Unrelated.prefab",
+        "Assets/UI/Button.cs",
+    ] {
+        fs::write(paths.project_root.join(path), "").unwrap();
+    }
+    index.reindex(&paths).unwrap();
+    let response = index.search("t:Prefab in:Assets/UI Button", 10).unwrap();
+    assert!(!response.fallback_used);
+    assert_eq!(response.total_hits, 2);
+    assert_eq!(response.hits[0].path, "Assets/UI/Button.prefab");
+    let fallback = index.search("t:Prefab in:Assets/UI bton", 10).unwrap();
+    assert!(fallback.fallback_used);
+    assert!(!fallback.diagnostics.fuzzy_budget_truncated);
+    assert_eq!(fallback.total_hits, 2);
+    assert_eq!(fallback.hits.len(), 2);
+    assert!(
+        fallback
+            .hits
+            .iter()
+            .all(|hit| hit.kind == "Prefab" && hit.path.starts_with("Assets/UI/Button"))
+    );
+    let missing = index.search("t:Unknown bton", 10).unwrap();
+    assert!(missing.hits.is_empty());
+    assert_eq!(missing.total_hits, 0);
+    assert!(!missing.diagnostics.filter_notes.is_empty());
+}
+
+#[test]
+fn fuzzy_and_strict_candidate_budgets_report_truncation() {
+    let (_temp, paths, index) = project();
+    let policy = unity_asset_search_core::SearchPolicy::default();
+    for number in 0..=policy.candidate_budget {
+        fs::write(
+            paths
+                .project_root
+                .join(format!("Assets/Button{number}.prefab")),
+            "",
+        )
+        .unwrap();
+    }
+    index.reindex(&paths).unwrap();
+    let strict = index.search("Button", policy.candidate_budget + 1).unwrap();
+    assert!(!strict.fallback_used);
+    assert_eq!(strict.total_hits, policy.candidate_budget + 1);
+    assert_eq!(strict.hits.len(), policy.candidate_budget);
+    assert!(strict.diagnostics.candidate_budget_truncated);
+    let fuzzy = index.search("bton", policy.candidate_budget + 1).unwrap();
+    assert!(fuzzy.fallback_used);
+    assert!(fuzzy.diagnostics.fuzzy_budget_truncated);
+    assert_eq!(fuzzy.hits.len(), policy.fuzzy_candidate_budget);
+    assert_eq!(fuzzy.total_hits, fuzzy.hits.len());
+}
+
+#[test]
+fn tied_results_use_normalized_path_before_stable_id_across_rebuilds() {
+    let (_temp, paths, index) = project();
+    for (name, guid) in [
+        ("Z", "00000000000000000000000000000000"),
+        ("A", "ffffffffffffffffffffffffffffffff"),
+    ] {
+        fs::write(
+            paths.project_root.join(format!("Assets/{name}.prefab")),
+            "--- !u!1 &1\nGameObject:\n  m_Name: Shared\n",
+        )
+        .unwrap();
+        fs::write(
+            paths
+                .project_root
+                .join(format!("Assets/{name}.prefab.meta")),
+            format!("guid: {guid}\n"),
+        )
+        .unwrap();
+    }
+    for _ in 0..3 {
+        index.reindex_full(&paths).unwrap();
+        let response = index.search("Shared", 10).unwrap();
+        assert!(!response.fallback_used);
+        assert_eq!(
+            response
+                .hits
+                .iter()
+                .map(|hit| hit.path.as_str())
+                .collect::<Vec<_>>(),
+            ["Assets/A.prefab", "Assets/Z.prefab"]
+        );
+    }
+}
+
+#[test]
+fn references_require_exact_hex_guid_and_paginate_without_duplicates() {
+    let (_temp, paths, index) = project();
+    for number in 0..5 {
+        let path = format!("Assets/Source{number}.prefab");
+        fs::write(
+            paths.project_root.join(&path),
+            format!("--- !u!114 &-7\nMonoBehaviour:\n  target: {{fileID: -17, guid: {GUID}}}\n"),
+        )
+        .unwrap();
+        if number % 2 == 0 {
+            fs::write(
+                paths.project_root.join(format!("{path}.meta")),
+                format!("guid: {number:032x}\n"),
+            )
+            .unwrap();
+        }
+    }
+    index.reindex(&paths).unwrap();
+    for invalid in [
+        "".to_owned(),
+        "x".repeat(32),
+        "f".repeat(31),
+        "f".repeat(33),
+        format!(" {GUID}"),
+        format!("{GUID} "),
+        "01234567-89ab-cdef-0123-456789abcdef".into(),
+    ] {
+        assert!(
+            index
+                .references(&invalid, None, 10)
+                .unwrap_err()
+                .to_string()
+                .contains("32 hexadecimal"),
+            "{invalid}"
+        );
+    }
+    let mut cursor = None;
+    let mut seen = Vec::new();
+    let mut generation = None;
+    loop {
+        let response = index
+            .references_enriched_paginated(
+                &paths.project_root,
+                &GUID.to_uppercase(),
+                Some(-17),
+                2,
+                cursor.as_deref(),
+                ReferenceDirection::Incoming,
+            )
+            .unwrap();
+        assert_eq!(response.guid, GUID);
+        assert_eq!(response.total_hits, 5);
+        assert_eq!(
+            *generation.get_or_insert(response.generation),
+            response.generation
+        );
+        assert_eq!(response.truncated, response.next_cursor.is_some());
+        seen.extend(response.hits.iter().map(|hit| hit.stable_id.clone()));
+        cursor = response.next_cursor;
+        if cursor.is_none() {
+            break;
+        }
+        assert!(seen.len() < 5);
+    }
+    assert_eq!(seen.len(), 5);
+    let mut expected = seen.clone();
+    expected.sort();
+    expected.dedup();
+    assert_eq!(seen, expected);
+}
+
+#[test]
+fn extraction_limits_bound_objects_references_symbols_and_utf8_fields() {
+    let source = format!(
+        "--- !u!1 &1\nGameObject:\n  m_Name: 世界Name\n  first: {{fileID: -1, guid: {GUID}}}\n  second: {{fileID: -2, guid: {GUID}}}\n--- !u!1 &2\nGameObject:\n  m_Name: Later\n"
+    );
+    let limits = ExtractionLimits {
+        max_objects: 1,
+        max_refs: 1,
+        max_field_bytes: 4,
+        ..Default::default()
+    };
+    let extracted = extract::yaml::scan(&source, None, limits).unwrap();
+    assert_eq!(extracted.primary_name.as_deref(), Some("世"));
+    assert_eq!(extracted.refs.len(), 1);
+    assert_eq!(extracted.refs[0].id, -1);
+    assert_eq!(
+        extracted
+            .hierarchy
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["世"]
+    );
+    assert!(
+        extracted
+            .content
+            .iter()
+            .all(|value| value.len() <= limits.max_field_bytes)
+    );
+    assert!(extracted.refs[0].context.field_hint.as_ref().unwrap().len() <= limits.max_field_bytes);
+    let empty = extract::yaml::scan(
+        &source,
+        None,
+        ExtractionLimits {
+            max_objects: 0,
+            ..limits
+        },
+    )
+    .unwrap();
+    assert!(empty.content.is_empty() && empty.refs.is_empty() && empty.hierarchy.is_empty());
+    let no_refs = extract::yaml::scan(
+        &source,
+        None,
+        ExtractionLimits {
+            max_refs: 0,
+            ..limits
+        },
+    )
+    .unwrap();
+    assert!(no_refs.refs.is_empty());
+    for max_bytes in 0..12 {
+        let value = extract::bounded_string("世界Name", max_bytes);
+        assert!(value.len() <= max_bytes);
+        assert!("世界Name".starts_with(&value));
+    }
+    let csharp = "class First {} class Second {} class Third {}";
+    assert_eq!(extract::csharp::symbols(csharp, 1, 100), ["First"]);
+    assert_eq!(extract::csharp::symbols(csharp, 10, 5), ["First"]);
+    assert!(extract::csharp::symbols(csharp, 0, 100).is_empty());
+    assert!(extract::csharp::symbols(csharp, 10, 0).is_empty());
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("text");
+    fs::write(&file, "abcdefgh").unwrap();
+    assert_eq!(extract::read_bounded(&file, 3).unwrap(), b"abc");
+    assert!(extract::read_bounded(&file, 0).unwrap().is_empty());
+}
+
+#[test]
+fn binary_extraction_limits_bound_bundle_nodes_objects_and_references() {
+    let (_temp, paths, _index) = project();
+    let sample = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../../tests/samples/char_118_yuki.ab");
+    fs::copy(sample, paths.project_root.join("Assets/sample.ab")).unwrap();
+    let file = scan::file_at(&paths, "Assets/sample.ab").unwrap();
+    let options = SearchIndexOptions {
+        index_bundle_container_entries: true,
+        ..Default::default()
+    };
+    let baseline = extract::extract(&file, Some(GUID), options).unwrap();
+    assert!(!baseline.containers.is_empty());
+    assert!(!baseline.refs.is_empty());
+    for extraction_limits in [
+        ExtractionLimits {
+            max_container_entries: 0,
+            ..Default::default()
+        },
+        ExtractionLimits {
+            max_objects: 0,
+            ..Default::default()
+        },
+    ] {
+        let limited = extract::extract(
+            &file,
+            Some(GUID),
+            SearchIndexOptions {
+                extraction_limits,
+                ..options
+            },
+        )
+        .unwrap();
+        assert!(limited.containers.is_empty());
+        assert!(limited.refs.is_empty());
+    }
+    let limited = extract::extract(
+        &file,
+        Some(GUID),
+        SearchIndexOptions {
+            extraction_limits: ExtractionLimits {
+                max_refs: 1,
+                ..Default::default()
+            },
+            ..options
+        },
+    )
+    .unwrap();
+    assert_eq!(limited.refs.len(), 1);
+}
+
+#[test]
+fn extraction_depth_bounds_hierarchy_and_reference_contexts() {
+    let source = format!(
+        "--- !u!1 &1\nGameObject:\n  m_Name: Root\n--- !u!4 &2\nTransform:\n  m_GameObject: {{fileID: 1}}\n  m_Father: {{fileID: 0}}\n--- !u!1 &3\nGameObject:\n  m_Name: Middle\n--- !u!4 &4\nTransform:\n  m_GameObject: {{fileID: 3}}\n  m_Father: {{fileID: 2}}\n--- !u!1 &5\nGameObject:\n  m_Name: Leaf\n--- !u!4 &6\nTransform:\n  m_GameObject: {{fileID: 5}}\n  m_Father: {{fileID: 4}}\n  target: {{fileID: -17, guid: {GUID}}}\n"
+    );
+    for (max_depth, expected) in [(0, "Leaf"), (1, "Middle/Leaf"), (2, "Root/Middle/Leaf")] {
+        let data = extract::yaml::scan(
+            &source,
+            None,
+            ExtractionLimits {
+                max_depth,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(data.hierarchy.contains(expected));
+        assert_eq!(
+            data.refs
+                .iter()
+                .find(|item| item.id == -17)
+                .unwrap()
+                .context
+                .hierarchy_path
+                .as_deref(),
+            Some(expected)
+        );
+        assert!(
+            data.hierarchy
+                .iter()
+                .all(|path| path.split('/').count() <= max_depth + 1)
+        );
+    }
 }

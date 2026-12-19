@@ -40,7 +40,7 @@ pub(crate) fn build_schema() -> Schema {
     builder.add_text_field("content_terms", TEXT);
     builder.add_text_field("normalized_path", STRING);
     builder.add_text_field("hierarchy", STORED);
-    builder.add_text_field("symbols", STORED);
+    builder.add_text_field("symbols", TEXT | STORED);
     builder.add_text_field("container_source_path", STRING | STORED);
     builder.build()
 }

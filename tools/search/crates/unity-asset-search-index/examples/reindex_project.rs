@@ -53,6 +53,7 @@ fn main() -> anyhow::Result<()> {
             max_bundle_container_entries_per_bundle,
             respect_ignore_files,
             respect_project_gitignore,
+            extraction_limits: Default::default(),
         },
     )?;
 
