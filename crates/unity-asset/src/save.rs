@@ -66,6 +66,20 @@ impl SavePlan {
 }
 impl Environment {
     pub fn plan_save(&self, changes: &ChangeSet, target: SaveTarget) -> Result<SavePlan> {
+        self.plan_save_with_packer(
+            changes,
+            target,
+            PackerOptions {
+                packer: UnityPyPacker::Original,
+            },
+        )
+    }
+    pub fn plan_save_with_packer(
+        &self,
+        changes: &ChangeSet,
+        target: SaveTarget,
+        packer: PackerOptions,
+    ) -> Result<SavePlan> {
         changes.validate(self)?;
         let affected: BTreeSet<_> = changes
             .changed_objects()
@@ -146,7 +160,10 @@ impl Environment {
         }
         let mut outputs = BTreeMap::new();
         for (path, id) in paths {
-            outputs.insert(path, (id, encode_source(self, self.source(id)?, changes)?));
+            outputs.insert(
+                path,
+                (id, encode_source(self, self.source(id)?, changes, packer)?),
+            );
         }
         Ok(SavePlan {
             outputs,
@@ -158,7 +175,8 @@ impl Environment {
         let mut ready = BTreeMap::new();
         for (id, data) in plan.outputs.values() {
             let old = self.source(*id)?;
-            let mut new = Source::parse(old.origin.clone(), data.clone().into())?;
+            let mut new =
+                Source::parse(old.origin.clone(), data.clone().into(), self.store.limits)?;
             new.id = *id;
             new.is_dependency = old.is_dependency;
             ready.insert(*id, new);
@@ -223,7 +241,12 @@ pub fn destination_key(path: &Path) -> Result<PathBuf> {
     Ok(key)
 }
 
-fn encode_source(env: &Environment, src: &Source, changes: &ChangeSet) -> Result<Vec<u8>> {
+fn encode_source(
+    env: &Environment,
+    src: &Source,
+    changes: &ChangeSet,
+    packer: PackerOptions,
+) -> Result<Vec<u8>> {
     let mut objects = changes
         .objects
         .iter()
@@ -300,9 +323,7 @@ fn encode_source(env: &Environment, src: &Source, changes: &ChangeSet) -> Result
     BundleWriter::save(
         src.bundle().ok_or_else(|| Error::not_found("bundle"))?,
         &edits,
-        PackerOptions {
-            packer: UnityPyPacker::Original,
-        },
+        packer,
     )
 }
 struct StagedFile(PathBuf);

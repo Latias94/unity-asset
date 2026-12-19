@@ -60,18 +60,21 @@ jobs:
                   raise SystemExit(f"{path} must declare rust-version 1.98")
       - name: Lint default and optional feature sets
         run: |
-          cargo check -p unity-asset --no-default-features --locked
-          cargo check -p unity-asset-cli --no-default-features --locked
-          cargo clippy -p unity-asset --features decode --all-targets --locked -- -D warnings
           cargo clippy --workspace --all-targets --locked -- -D warnings
-          cargo clippy -p unity-asset-binary --no-default-features --locked -- -D warnings
-          cargo clippy -p unity-asset-decode --all-features --all-targets --locked -- -D warnings
-          cargo clippy -p unity-asset-cli --features decode --all-targets --locked -- -D warnings
+          for package in unity-asset-binary unity-asset-decode unity-asset unity-asset-cli; do
+            cargo clippy -p "$package" --no-default-features --locked -- -D warnings
+            cargo clippy -p "$package" --all-features --all-targets --locked -- -D warnings
+          done
+      - name: Verify generated classes
+        run: |
+          cargo run --locked -p unity-asset --no-default-features --features builtin-tpk --example generate_typed_classes
+          git diff --exit-code -- crates/unity-asset/src/generated.rs
       - name: Test the workspace and optional codecs
         run: |
           cargo nextest run --workspace --locked
           cargo nextest run -p unity-asset-decode --all-features --locked
-          cargo nextest run -p unity-asset-cli --features decode --locked
+          cargo nextest run -p unity-asset --all-features --locked
+          cargo nextest run -p unity-asset-cli --all-features --locked
       - name: Build examples and documentation
         env:
           RUSTDOCFLAGS: -D warnings

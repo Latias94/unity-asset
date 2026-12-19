@@ -33,7 +33,7 @@ impl ObjectId {
             Self::Yaml { anchor, .. } => anchor,
         }
     }
-    pub(crate) fn file(self) -> Result<(SourceId, usize)> {
+    pub fn file(self) -> Result<(SourceId, usize)> {
         match self {
             Self::Binary {
                 source, file_index, ..

@@ -1,4 +1,4 @@
-# unity-asset 0.3.0
+# unity-asset
 
 Read Unity editor YAML, inspect compiled assets, export media and save edits from Rust or the `unity-asset` command. The SDK is synchronous. Directory operations in the CLI use Rayon.
 
@@ -76,17 +76,28 @@ fn main() -> Result<()> {
 }
 ```
 
+## v0.4 SDK workflows
+
+The default SDK enables the embedded `lzma.tpk` fallback, UnityCN bundle reading, pure Rust .NET and IL2CPP script generation, and `generated-classes`. The checked-in layer contains 389 classes with direct field accessors. Regenerate it with `cargo run --locked -p unity-asset --no-default-features --features builtin-tpk --example generate_typed_classes`. Each class uses its newest available TPK layout. Getters return `None` for fields absent from older objects.
+
+Use `env.get_typed::<generated::GameObjectRef>(id)?` to read a class and `session.edit_typed::<generated::GameObjectMut>(id, |object| object.set_m_name("Hero"))?` to stage a change. Handwritten views in `typed` use the same entry points. Resolve a `typed::TypedPPtr<T>` against the current snapshot or session view.
+
+Configure the environment before loading files. See [UnityCN keys](docs/UNITYCN_NOTES.md), [script schemas](docs/SCRIPT_TYPETREES.md) and [texture editing](docs/EXAMPLES.md).
+
 ## Media export
 
 `export` writes raw object bytes by default. With `--decode` the manifest distinguishes successful decoding, container extraction, classes without an adapter (`not_applicable`) and failures (`decode_error`). Streamed data can come from bundle nodes, WebFile entries or sibling files.
 
 | Class | CLI output | Coverage and limits |
 | --- | --- | --- |
-| Texture2D | PNG | Base mip to RGBA8, including common raw, half/float, BC, ETC/EAC, ASTC, PVRTC and Crunch variants. The SDK also encodes selected uncompressed formats. |
-| Sprite | PNG | Crops `m_RD.textureRect` or SpriteAtlas render data by key, applies packing rotation and separate alpha when present. |
-| Mesh | OBJ | Decodes VertexData and indices. CompressedMesh-only geometry is unsupported. |
-| AudioClip | PCM16 WAV | Supported streams include WAV, Ogg Vorbis, MP3, MP4/AAC and supported FSB5 PCM, IMA ADPCM and MPEG subsounds. |
-| AudioClip with unsupported FSB5 codec | FSB | FSB5 Vorbis needs external FMOD codebook tables for setup reconstruction. The CLI preserves the original bank as `.fsb` with `extracted_container` and the reason. |
+| Texture2D | PNG | 76/76 texture formats decode with the full feature set. Platform-aware reads handle Switch swizzling and Xbox byte order. The encoder supports raw formats and 26 compressed targets. |
+| Sprite | PNG | Packed atlas lookup, rotation, separate alpha and tight mesh masking. |
+| Mesh | OBJ | VertexData and CompressedMesh geometry. |
+| MeshRenderer and SkinnedMeshRenderer | OBJ, MTL, PNG | Resolves MeshFilter or direct mesh links, material slots and referenced textures. |
+| AudioClip | PCM16 WAV or OGG | Pure Rust FSB5 Vorbis reconstruction, PCM, IMA ADPCM and MPEG plus standard WAV, Vorbis, MP3 and MP4/AAC streams. Use --audio-format ogg for lossless FSB5 Vorbis extraction. Unsupported FSB5 codecs retain the bank with status extracted_container. |
+| Shader and Font | ShaderLab or embedded font | Shader source or reconstructed ShaderLab and TTF, OTF, TTC or web font data. |
+| VideoClip | MP4, WebM, OGV and other containers | Extracts embedded or streamed video. |
+| MonoBehaviour and GameObject | JSON | Decoded properties. Use --cascade with --class-id 1 to follow references. |
 | TextAsset | TXT or BYTES | Exports `m_Script` as `.txt` for valid UTF-8 and `.bytes` otherwise. |
 
 ## Workspace
@@ -96,7 +107,7 @@ fn main() -> Result<()> {
 | `unity-asset-core` | Values, typed arrays, class IDs, signed `PathId(i64)`, pointers and errors |
 | `unity-asset-yaml` | Event scanning, lossless documents and surgical edits |
 | `unity-asset-binary` | SerializedFile, AssetBundle and WebFile readers and writers, TypeTrees and TPK registries |
-| `unity-asset-decode` | Optional texture, sprite, mesh and audio codecs |
+| `unity-asset-decode` | Optional media codecs, ShaderLab and font extraction |
 | `unity-asset` | Project indexing, environments, object views, graphs and transactional editing |
 | `unity-asset-cli` | One `unity-asset` executable |
 

@@ -22,6 +22,58 @@ field!(
     set_stream_data,
     "m_StreamData"
 );
+#[cfg(feature = "decode")]
+impl Texture2DMut<'_> {
+    pub fn set_image(
+        &mut self,
+        image: &dyn std::any::Any,
+        target: unity_asset_decode::texture::TextureFormat,
+        options: &unity_asset_decode::texture::TextureEncodeOptions,
+    ) -> Result<unity_asset_decode::texture::TextureFormat> {
+        let image = image
+            .downcast_ref()
+            .ok_or_else(|| Error::invalid_data("expected image::RgbaImage"))?;
+        let (bytes, format) =
+            unity_asset_decode::texture::encode_texture_image(image, target, options)?;
+        let size =
+            u32::try_from(bytes.len()).map_err(|_| Error::invalid_data("texture exceeds u32"))?;
+        let data_key = if self.0.get("image data").is_some() {
+            "image data"
+        } else {
+            "m_ImageData"
+        };
+        for key in [data_key, "m_Width", "m_Height", "m_TextureFormat"] {
+            if self.0.get(key).is_none() {
+                return Err(Error::not_found(key));
+            }
+        }
+        if let Some(stream) = self.0.get_mut("m_StreamData") {
+            for key in ["offset", "size", "path"] {
+                if stream.get(key).is_none() {
+                    return Err(Error::not_found(key));
+                }
+            }
+            *stream.get_mut("offset").unwrap() = 0u64.into();
+            *stream.get_mut("size").unwrap() = 0u32.into();
+            *stream.get_mut("path").unwrap() = "".into();
+        }
+        for (key, value) in [
+            (data_key, V::Bytes(bytes)),
+            ("m_Width", image.width().into()),
+            ("m_Height", image.height().into()),
+            ("m_TextureFormat", (format as i32).into()),
+            ("m_CompleteImageSize", size.into()),
+            ("m_MipCount", 1.into()),
+            ("m_ImageCount", 1.into()),
+            ("m_MipMap", false.into()),
+        ] {
+            if let Some(dest) = self.0.get_mut(key) {
+                *dest = value;
+            }
+        }
+        Ok(format)
+    }
+}
 impl Texture2DRef<'_> {
     pub fn dimensions(&self) -> Option<(u32, u32)> {
         Some((

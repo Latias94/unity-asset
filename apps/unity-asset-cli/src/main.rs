@@ -13,11 +13,11 @@ fn main() -> Result<()> {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
     let cli = Cli::parse();
-    let resolver = registry::load(&cli.typetree_registry)?;
+    let resolver = registry::load(&cli)?;
     let jobs = cli.jobs;
     match cli.command {
         ParseYaml { input, format } => parse_yaml::run(input.path(), format, jobs),
-        ListBundle { input, json } => list_bundle::run(input.path(), json),
+        ListBundle { input, json } => list_bundle::run(input.path(), json, resolver.limits),
         ListObjects(a) => inspect::list(a, resolver),
         FindObject {
             input,
@@ -27,12 +27,18 @@ fn main() -> Result<()> {
         InspectObject(a) => inspect::inspect(a, resolver),
         ScanPptr(a) => graph::run(a, true, resolver),
         Deps(a) | ProjectGraph(a) => graph::run(a, false, resolver),
-        Stats(a) => stats::run(a, false, jobs),
-        StatsPathid(a) => stats::run(a, true, jobs),
-        DumpRegistry { input, output } => registry::dump(input.path(), &output),
+        Stats(a) => stats::run(a, false, jobs, resolver.limits),
+        StatsPathid(a) => stats::run(a, true, jobs, resolver.limits),
+        DumpRegistry {
+            path,
+            input,
+            output,
+        } => registry::dump(path.or(input).as_deref(), &output, resolver),
         Export(a) => export::run(a, jobs, resolver, &cli.typetree_registry),
-        Repack(a) => edit::repack(a),
+        Repack(a) => edit::repack(a, resolver.limits),
         EditYaml(a) => edit::yaml(a),
+        #[cfg(feature = "decode")]
+        EditTexture(a) => edit::texture(a, resolver),
         EditTextAsset(a) => edit::text(a, resolver),
     }
 }

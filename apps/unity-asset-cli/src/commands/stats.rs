@@ -66,7 +66,12 @@ impl Counts {
         }
         Ok(())
     }
-    fn read(p: &Path, args: &Stats, ids: bool) -> Result<Self> {
+    fn read(
+        p: &Path,
+        args: &Stats,
+        ids: bool,
+        limits: unity_asset_binary::BundleLimits,
+    ) -> Result<Self> {
         let mut c = Self {
             files: 1,
             path_ids: (ids || args.check_duplicates).then(|| Ids {
@@ -80,7 +85,9 @@ impl Counts {
             .context("unrecognized Unity file")?;
         ensure!(args.kind.accepts(k), "file does not match --kind");
         match k {
-            UnityFileKind::AssetBundle => c.bundle(AssetBundle::from_bytes(fs::read(p)?)?)?,
+            UnityFileKind::AssetBundle => {
+                c.bundle(AssetBundle::from_bytes_with_limits(fs::read(p)?, limits)?)?
+            }
             UnityFileKind::SerializedFile => {
                 // Modern standalone headers carry the complete size in the first 48 bytes.
                 let version = u32::from_be_bytes(prefix[8..12].try_into()?);
@@ -103,7 +110,7 @@ impl Counts {
                     match sniff_unity_file_kind_with_len(&view, view.len() as u64) {
                         Some(UnityFileKind::SerializedFile) => c.serialized(&view)?,
                         Some(UnityFileKind::AssetBundle) => {
-                            c.bundle(AssetBundle::from_view(view)?)?
+                            c.bundle(AssetBundle::parse(view, limits)?)?
                         }
                         _ => c.resources += 1,
                     }
@@ -138,12 +145,17 @@ impl Counts {
         }
     }
 }
-pub fn run(args: Stats, ids: bool, jobs: usize) -> Result<()> {
+pub fn run(
+    args: Stats,
+    ids: bool,
+    jobs: usize,
+    limits: unity_asset_binary::BundleLimits,
+) -> Result<()> {
     let paths = scan::binary(args.input.path(), args.kind)?;
     let counts = scan::pool(jobs)?.install(|| {
         paths
             .par_iter()
-            .map(|p| Counts::read(p, &args, ids).with_context(|| p.display().to_string()))
+            .map(|p| Counts::read(p, &args, ids, limits).with_context(|| p.display().to_string()))
             .collect::<Vec<_>>()
     });
     let mut total = Counts::default();

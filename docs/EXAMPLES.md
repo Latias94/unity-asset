@@ -1,4 +1,4 @@
-# Running the 0.3 examples
+# Running the v0.4 examples
 
 Run these commands from the repository root. Install the CLI with `cargo install --path apps/unity-asset-cli --locked --features decode` or replace `unity-asset` with `cargo run -p unity-asset-cli --features decode --`. Use fresh output paths for the first run.
 
@@ -41,9 +41,23 @@ unity-asset repack tests/samples/banner_1 --packer lz4hc --verify -o out/repacke
 
 Each JSON Lines record carries the source, content fingerprint, object key, class and path IDs when available, output path, status and diagnostic reason. The default report is `manifest.jsonl` under the output directory. `--resume` reuses successful records with matching input, mode and existing output. `--retry-failed-from` selects failed objects or a whole source that failed to load. A retry report covers the selected work. Use a distinct report path to retain prior history.
 
-Export returns a failure code for source, decode or write errors. `--continue-on-error` permits a partial batch and retains the diagnostics. `--dry-run` sends the report to stdout. Existing files require `--overwrite` or a matching resume record. The audio sample exports FSB5 Vorbis banks with status `extracted_container`.
+Export returns a failure code for source, decode or write errors. `--continue-on-error` permits a partial batch and retains the diagnostics. `--dry-run` sends the report to stdout. Existing files require `--overwrite` or a matching resume record. The 35 FSB5 Vorbis clips in the audio sample produce PCM16 WAV files with status `decoded`.
 
 For a file containing a TextAsset, use `list-objects --class-id 49` to find its signed ID. For example, `unity-asset edit-text-asset text.assets --path-id -42 --text 'new payload' -o edited.assets --verify` replaces the script. Supply `--from-file payload.bytes` for binary content. Bundle input also accepts `--packer none|lz4|lz4hc|lzma|original`.
+
+## Media and typed edits
+
+Build the CLI with the decode feature. Use list-objects to obtain the signed Texture2D ID and provide a non-interlaced 8-bit PNG.
+
+~~~sh
+unity-asset list-objects tests/samples/banner_1 --class-id 28 --json
+unity-asset edit-texture tests/samples/banner_1 --path-id "$TEXTURE_ID" --image replacement.png --format RGBA32 -o out/banner.ab --packer lz4 --verify
+unity-asset export tests/samples/char_118_yuki.ab --decode --audio-format ogg -o out/music
+unity-asset export game.assets --decode --class-id 1 --cascade -o out/objects
+unity-asset export game.assets --decode --class-id 23,137 -o out/renderers
+~~~
+
+The texture command uses the original format when encodable and defaults to RGBA32 otherwise. Format names such as BC7 and ASTC_RGBA_6x6 are case insensitive. Texture2DMut::set_image encodes one mip, resets streaming metadata and updates dimensions and byte count. Verification reloads the output bytes and decodes the texture. Each renderer directory contains renderer.obj, renderer.mtl and the referenced PNGs. Export resume checks decoder options, key fingerprint, schema inputs, dependencies and recorded streams.
 
 ## Rust examples
 

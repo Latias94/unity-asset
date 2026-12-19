@@ -1,0 +1,102 @@
+#![cfg(all(feature = "decode", feature = "write"))]
+use unity_asset::{
+    decode::texture::{Texture2D, TextureFormat, decode_texture2d},
+    *,
+};
+#[test]
+fn replace_streamed_banner() -> Result<()> {
+    let env = Environment::load(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/samples/banner_1"),
+    )?;
+    let id = env
+        .objects()?
+        .into_iter()
+        .find(|&id| env.get_typed::<typed::Texture2DRef>(id).is_ok())
+        .unwrap();
+    let pixels: Vec<u8> = (0..64).collect();
+    let image = decode_texture2d(&pixels, 4, 4, TextureFormat::RGBA32, false)?;
+    let mut edit = env.edit();
+    edit.edit_typed::<typed::Texture2DMut>(id, |texture| {
+        texture
+            .set_image(&image, TextureFormat::RGBA32, &Default::default())
+            .map(|_| ())
+    })?;
+    let dir = tempfile::tempdir()?;
+    let plan = env.plan_save(edit.changes(), SaveTarget::ExportDir(dir.path().into()))?;
+    plan.write()?;
+    let saved = Environment::load(plan.paths().next().unwrap())?;
+    let texture = Texture2D::from_class(saved.get_object(id)?)?;
+    assert_eq!(texture.stream_data.size, 0);
+    assert_eq!(texture.decode_to_image(None)?, image);
+    let ptr = typed::TypedPPtr::<typed::Texture2DRef>::from_pptr(PPtr::new(0, id.path_id().0));
+    assert_eq!(ptr.resolve(&saved, id)?, Some(id));
+    Ok(())
+}
+#[test]
+fn renderer_links() -> Result<()> {
+    let mut env = Environment::new();
+    let scene = r#"%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!1 &1
+GameObject:
+  m_Component:
+  - component: {fileID: 2}
+  - component: {fileID: 3}
+--- !u!23 &2
+MeshRenderer:
+  m_GameObject: {fileID: 1}
+  m_Materials: [{fileID: 5}]
+--- !u!33 &3
+MeshFilter:
+  m_Mesh: {fileID: 4}
+--- !u!43 &4
+Mesh:
+  m_Name: Triangle
+  m_VertexData:
+    m_VertexCount: 3
+    m_Channels: [{stream: 0, offset: 0, format: 0, dimension: 3}]
+    m_DataSize: [0,0,0,0,0,0,0,0,0,0,0,0,0,0,128,63,0,0,0,0,0,0,0,0,0,0,0,0,0,0,128,63,0,0,0,0]
+  m_IndexBuffer: [0,0,1,0,2,0]
+  m_SubMeshes: [{firstByte: 0, indexCount: 3, topology: 0, vertexCount: 3}]
+--- !u!21 &5
+Material:
+  m_Name: Red
+  m_SavedProperties:
+    m_TexEnvs:
+    - _MainTex: {m_Texture: {fileID: 6}}
+--- !u!28 &6
+Texture2D:
+  m_Width: 1
+  m_Height: 1
+  m_TextureFormat: 4
+  image data: [255,0,0,255]
+"#;
+    let source = env.load_bytes("scene.unity", scene.as_bytes().to_vec())?;
+    let dir = tempfile::tempdir()?;
+    let files = export_mesh_renderer(
+        &env,
+        ObjectId::Yaml {
+            source,
+            anchor: PathId(2),
+        },
+        dir.path(),
+    )?;
+    let obj = std::fs::read_to_string(files.obj)?;
+    let mtl = std::fs::read_to_string(files.mtl)?;
+    assert!(obj.contains("mtllib renderer.mtl\n") && obj.contains("f 3 2 1"));
+    let material = obj
+        .lines()
+        .find_map(|line| line.strip_prefix("usemtl "))
+        .unwrap();
+    assert!(mtl.contains(&format!("newmtl {material}\n")));
+    let png = mtl
+        .lines()
+        .find_map(|line| line.strip_prefix("map_Kd "))
+        .unwrap();
+    assert_eq!(files.textures, [dir.path().join(png)]);
+    assert_eq!(
+        read_png(&std::fs::read(&files.textures[0])?)?,
+        (1, 1, vec![255, 0, 0, 255])
+    );
+    Ok(())
+}

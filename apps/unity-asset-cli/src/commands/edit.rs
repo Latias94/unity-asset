@@ -63,7 +63,7 @@ fn verify_nodes(
     }
     Ok(())
 }
-pub fn repack(a: Repack) -> Result<()> {
+pub fn repack(a: Repack, limits: unity_asset_binary::BundleLimits) -> Result<()> {
     let input = a.input.path();
     let recursive = input.is_dir();
     if recursive && let Some(out) = &a.output {
@@ -107,7 +107,8 @@ pub fn repack(a: Repack) -> Result<()> {
         );
     }
     for (p, output) in plan {
-        let b = AssetBundle::from_bytes(fs::read(&p)?).with_context(|| p.display().to_string())?;
+        let b = AssetBundle::from_bytes_with_limits(fs::read(&p)?, limits)
+            .with_context(|| p.display().to_string())?;
         let bytes = BundleWriter::save(&b, &BundleEdits::new(), a.packer.into())?;
         println!(
             "{}: {} nodes, {} bytes",
@@ -116,7 +117,11 @@ pub fn repack(a: Repack) -> Result<()> {
             bytes.len()
         );
         if a.verify {
-            verify_nodes(&b, &AssetBundle::from_bytes(bytes.clone())?, None)?
+            verify_nodes(
+                &b,
+                &AssetBundle::from_bytes_with_limits(bytes.clone(), limits)?,
+                None,
+            )?
         }
         if !a.dry_run {
             write(&p, output.as_deref().context("missing output")?, &bytes)?;
@@ -178,7 +183,8 @@ pub fn text(a: TextEdit, resolver: Resolver) -> Result<()> {
     );
     let f = src.serialized_file(file_index)?;
     let opts = ReadOptions {
-        resolver: resolver.as_deref(),
+        resolver: resolver.schema.as_deref(),
+        use_builtin_tpk: resolver.builtin,
         ..Default::default()
     };
     let mut session = SerializedFileEditSession::with_options(f, opts);
@@ -210,7 +216,7 @@ pub fn text(a: TextEdit, resolver: Resolver) -> Result<()> {
         if a.verify {
             verify_nodes(
                 b,
-                &AssetBundle::from_bytes(out.clone())?,
+                &AssetBundle::from_bytes_with_limits(out.clone(), resolver.limits)?,
                 Some((file_index, &bytes)),
             )?
         }
@@ -219,4 +225,61 @@ pub fn text(a: TextEdit, resolver: Resolver) -> Result<()> {
         bytes
     };
     write(input, &a.output, &out)
+}
+#[cfg(feature = "decode")]
+pub fn texture(args: crate::cli::TextureEdit, resolver: Resolver) -> Result<()> {
+    use unity_asset::{ObjectView, SaveTarget, typed::Texture2DMut};
+    use unity_asset_decode::texture::{
+        Texture2D, TextureEncodeOptions, TextureFormat, decode_texture2d,
+    };
+    let input = args.input.path();
+    ensure!(input.is_file(), "expected a bundle or serialized file");
+    let env = environment(input, resolver.clone())?;
+    let id = unique(&env, args.path_id)?;
+    let (source, index) = id.file()?;
+    let file = env.source(source)?.serialized_file(index)?;
+    let original = Texture2D::from_class(env.get_object(id)?)?;
+    let target = match args.format {
+        Some(name) => TextureFormat::ALL
+            .iter()
+            .copied()
+            .find(|format| format!("{format:?}").eq_ignore_ascii_case(&name))
+            .context("unknown texture format")?,
+        None if original.format.can_encode() => original.format,
+        None => TextureFormat::RGBA32,
+    };
+    let options = TextureEncodeOptions {
+        platform: file.target_platform(),
+        platform_blob: original.platform_blob,
+        ..Default::default()
+    };
+    let (width, height, rgba) = unity_asset::read_png(&fs::read(&args.image)?)?;
+    let image = decode_texture2d(&rgba, width, height, TextureFormat::RGBA32, false)?;
+    let mut session = env.edit();
+    session.edit_typed::<Texture2DMut>(id, |texture| {
+        texture.set_image(&image, target, &options).map(|_| ())
+    })?;
+    let plan = env.plan_save_with_packer(
+        session.changes(),
+        SaveTarget::ExportDir(args.output.with_extension("stage")),
+        args.packer.into(),
+    )?;
+    let bytes = match plan.paths().next() {
+        Some(path) => plan.bytes(path).context("missing saved data")?,
+        None => return write(input, &args.output, &fs::read(input)?),
+    };
+    if args.verify {
+        let mut check = unity_asset::Environment::new();
+        check.set_schema_resolver(resolver.schema);
+        check.set_use_builtin_tpk(resolver.builtin);
+        check.set_unitycn_key(resolver.limits.unitycn_key);
+        check.load_bytes(&args.output, bytes.to_vec())?;
+        let updated = Texture2D::from_class(check.get_object(unique(&check, args.path_id)?)?)?
+            .with_platform(file.target_platform());
+        ensure!(
+            updated.decode_to_image(None)?.dimensions() == (width, height),
+            "texture verification failed"
+        );
+    }
+    write(input, &args.output, bytes)
 }
