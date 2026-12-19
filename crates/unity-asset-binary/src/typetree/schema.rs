@@ -2,7 +2,7 @@ use super::TypeTree;
 use crate::{BinaryReader, Error, Result, check_limit};
 use indexmap::IndexMap;
 use std::{collections::HashMap, sync::Arc};
-use unity_asset_core::{PPtr, TypedArray as A, UnityValue as V};
+use unity_asset_core::{PPtr, TypedArray as A, UnityClass, UnityValue as V};
 pub type RefTypes = HashMap<(String, String, String), Arc<TypeTree>>;
 #[derive(Debug, Clone, Copy)]
 pub struct DecodeLimits {
@@ -233,6 +233,21 @@ impl TypeTree {
     pub fn scan_pptrs(&self, r: &mut BinaryReader, options: DecodeOptions) -> Result<Vec<PPtr>> {
         Ok(self.run(r, options, false, true)?.1)
     }
+    /// Scan an edited projection without encoding it or guessing pointers by field names.
+    pub fn scan_pptrs_value(&self, class: &UnityClass) -> Result<Vec<PPtr>> {
+        self.scan_pptrs_value_with_options(class, DecodeOptions::default())
+    }
+    /// Supply the same managed reference types used to decode the object.
+    pub fn scan_pptrs_value_with_options(
+        &self,
+        class: &UnityClass,
+        options: DecodeOptions,
+    ) -> Result<Vec<PPtr>> {
+        let mut walk = Walk::new(BinaryReader::new(&[], crate::Endian::Little), options);
+        walk.scan = true;
+        walk.structure(self, 0, 0, Some(class.properties()), false, true)?;
+        Ok(walk.refs)
+    }
     fn run(
         &self,
         r: &mut BinaryReader,
@@ -315,6 +330,53 @@ impl<'a, 'b> Walk<'a, 'b> {
         let node = &t.nodes[i];
         let op = t.ops[i];
         let registry = node.type_name == "ManagedReferencesRegistry";
+        // The value scanner shares structure traversal and managed dispatch with
+        // the byte scanner, but skips primitive storage and byte alignment.
+        if self.scan
+            && let Some(value) = input
+        {
+            if registry && matches!(value, V::Bytes(_)) {
+                return Ok(V::Null);
+            }
+            match op {
+                Op::Struct => {
+                    let fields = value
+                        .as_object()
+                        .ok_or_else(|| Error::type_mismatch("object", value.kind_name()))?;
+                    self.structure(t, i, depth, Some(fields), false, tail)?;
+                    if node.type_name.starts_with("PPtr<") {
+                        self.refs.push(
+                            PPtr::from_unity_value(value)
+                                .ok_or_else(|| Error::format("invalid PPtr"))?,
+                        );
+                    }
+                }
+                Op::Array(data) if !matches!(t.ops[data], Op::Primitive(_)) => {
+                    let items = value
+                        .as_array()
+                        .ok_or_else(|| Error::type_mismatch("array", value.kind_name()))?;
+                    check_limit(
+                        "array length",
+                        items.len(),
+                        self.options.limits.max_elements,
+                    )?;
+                    for item in items {
+                        self.visit(t, data, depth + 1, Some(item), false, false)?;
+                    }
+                }
+                _ => {}
+            }
+            return Ok(V::Null);
+        }
+        #[cfg(feature = "write")]
+        let registry_start = if registry
+            && node.byte_size >= 0
+            && let Some(w) = &mut self.w
+        {
+            Some(w.position()?)
+        } else {
+            None
+        };
         let start = self.r.position();
         let refs = self.refs.len();
         let budget = self.budget;
@@ -347,14 +409,21 @@ impl<'a, 'b> Walk<'a, 'b> {
             }
             Op::Struct | Op::Unknown => {
                 #[cfg(feature = "write")]
-                if registry {
-                    if let (Some(w), Some(V::Bytes(raw))) = (&mut self.w, input) {
-                        w.write(raw)?;
-                        if align {
-                            self.align()?
+                if registry && let Some(V::Bytes(raw)) = input {
+                    let size = match usize::try_from(node.byte_size) {
+                        Ok(size) => size,
+                        Err(_) if tail => raw.len(),
+                        Err(_) => {
+                            return Err(Error::unsupported(
+                                "unbounded managed registry before sibling",
+                            ));
                         }
-                        return Ok(V::Null);
+                    };
+                    self.bytes(input, false, false, Some(size))?;
+                    if align {
+                        self.align()?;
                     }
+                    return Ok(V::Null);
                 }
                 let result = if matches!(op, Op::Unknown) {
                     Err(Error::unsupported(format!(
@@ -362,7 +431,13 @@ impl<'a, 'b> Walk<'a, 'b> {
                         node.type_name
                     )))
                 } else {
-                    self.structure(t, i, depth, input, keep, tail)
+                    let map = input
+                        .map(|v| {
+                            v.as_object()
+                                .ok_or_else(|| Error::type_mismatch("object", v.kind_name()))
+                        })
+                        .transpose()?;
+                    self.structure(t, i, depth, map, keep, tail)
                 };
                 match result {
                     Ok(v) => v,
@@ -385,6 +460,12 @@ impl<'a, 'b> Walk<'a, 'b> {
                 }
             }
         };
+        #[cfg(feature = "write")]
+        if let (Some(start), Some(w)) = (registry_start, &mut self.w)
+            && w.position()? - start != node.byte_size as usize
+        {
+            return Err(Error::invalid_data("managed registry size mismatch"));
+        }
         if align {
             self.align()?
         }
@@ -441,10 +522,8 @@ impl<'a, 'b> Walk<'a, 'b> {
             return Ok(V::Null);
         }
         self.charge(n)?;
-        if string {
-            if let Ok(s) = std::str::from_utf8(b) {
-                return Ok(s.into());
-            }
+        if string && let Ok(s) = std::str::from_utf8(b) {
+            return Ok(s.into());
         }
         Ok(b.to_vec().into())
     }
@@ -541,14 +620,15 @@ impl<'a, 'b> Walk<'a, 'b> {
         t: &TypeTree,
         i: usize,
         depth: usize,
-        input: Option<&V>,
+        input: Option<&IndexMap<String, V>>,
         keep: bool,
         tail: bool,
     ) -> Result<V> {
         let node = &t.nodes[i];
-        let pointer = self.scan && node.type_name.starts_with("PPtr<");
+        let pointer = self.scan && input.is_none() && node.type_name.starts_with("PPtr<");
         let referenced = node.type_name == "ReferencedObject";
         let mut fields = IndexMap::new();
+        let mut consumed = input.map(|map| vec![false; map.len()]).unwrap_or_default();
         for j in t.children(i) {
             let child = &t.nodes[j];
             if child.type_name == "ManagedReferencesRegistry" {
@@ -558,10 +638,15 @@ impl<'a, 'b> Walk<'a, 'b> {
                 self.registry = true;
             }
             let field = match input {
-                Some(x) => Some(
-                    x.get(&child.name)
-                        .ok_or_else(|| Error::type_mismatch(&child.name, "missing field"))?,
-                ),
+                Some(x) => {
+                    let (index, _, value) = x
+                        .get_full(&child.name)
+                        .ok_or_else(|| Error::type_mismatch(&child.name, "missing field"))?;
+                    if std::mem::replace(&mut consumed[index], true) {
+                        return Err(Error::format(format!("duplicate field {}", child.name)));
+                    }
+                    Some(value)
+                }
                 None => None,
             };
             let capture = keep || pointer || referenced && child.name == "type" && input.is_none();
@@ -584,7 +669,12 @@ impl<'a, 'b> Walk<'a, 'b> {
                     get("class", "m_ClassName")?,
                 );
                 if key.2.is_empty() {
-                    if child.aligned() {
+                    if field.is_some_and(|v| !matches!(v,V::Bytes(bytes) if bytes.is_empty())) {
+                        return Err(Error::invalid_data(
+                            "unexpected data for empty managed type",
+                        ));
+                    }
+                    if child.aligned() && !(self.scan && input.is_some()) {
                         self.align()?
                     }
                     Ok(V::Bytes(vec![]))
@@ -595,7 +685,7 @@ impl<'a, 'b> Walk<'a, 'b> {
                         .and_then(|m| m.get(&key))
                         .ok_or_else(|| Error::not_found(format!("managed reference {key:?}")))?;
                     let v = self.visit(tree, 0, depth + 1, field, capture, last)?;
-                    if child.aligned() {
+                    if child.aligned() && !(self.scan && input.is_some()) {
                         self.align()?
                     }
                     Ok(v)
@@ -619,6 +709,15 @@ impl<'a, 'b> Walk<'a, 'b> {
                     return Err(Error::format(format!("duplicate field {}", child.name)));
                 }
             }
+        }
+        if let Some(input) = input
+            && let Some(index) = consumed.iter().position(|used| !used)
+        {
+            return Err(Error::invalid_data(format!(
+                "unknown field {}.{}",
+                node.type_name,
+                input.get_index(index).unwrap().0
+            )));
         }
         let v = if keep || pointer {
             V::object(fields)

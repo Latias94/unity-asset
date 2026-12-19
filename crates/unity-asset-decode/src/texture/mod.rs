@@ -21,7 +21,20 @@ pub struct Texture2D {
 }
 impl Texture2D {
     pub fn from_class(c: &UnityClass) -> Result<Self> {
-        let format = if let Some(v) = c.get("m_TextureFormat").or_else(|| c.get("m_Format")) {
+        Self::parse(
+            c,
+            c.class_id.0 == 187 || c.class_name == "Texture2DArray",
+            None,
+        )
+    }
+    fn parse(c: &UnityClass, array: bool, version: Option<UnityVersion>) -> Result<Self> {
+        let modern_array = array
+            && version
+                .as_ref()
+                .is_none_or(|v| (v.major, v.minor) >= (2019, 1));
+        let format = if modern_array && c.get("m_Format").is_some() {
+            graphics_format(uint(c.get("m_Format"), "m_Format")?)?
+        } else if let Some(v) = c.get("m_TextureFormat").or_else(|| c.get("m_Format")) {
             TextureFormat::from(
                 v.as_i64()
                     .and_then(|n| i32::try_from(n).ok())
@@ -40,7 +53,7 @@ impl Texture2D {
                 .map_or(Ok(1), |v| uint(Some(v), "m_MipCount"))?,
             image_data: bytes(c.get("image data").or_else(|| c.get("m_ImageData")))?,
             stream_data: StreamingInfo::parse(c.get("m_StreamData"))?,
-            unity_version: None,
+            unity_version: version,
         })
     }
     pub fn with_version(mut self, version: &str) -> Result<Self> {
@@ -125,8 +138,16 @@ pub struct Texture2DArray {
 }
 impl Texture2DArray {
     pub fn from_class(c: &UnityClass) -> Result<Self> {
+        Self::parse(c, None)
+    }
+    /// Before Unity 2019.1, m_Format was a TextureFormat. Without a version,
+    /// from_class assumes the modern GraphicsFormat numbering.
+    pub fn from_class_with_version(c: &UnityClass, version: &str) -> Result<Self> {
+        Self::parse(c, Some(UnityVersion::parse(version)?))
+    }
+    fn parse(c: &UnityClass, version: Option<UnityVersion>) -> Result<Self> {
         Ok(Self {
-            texture: Texture2D::from_class(c)?,
+            texture: Texture2D::parse(c, true, version)?,
             depth: uint(c.get("m_Depth"), "m_Depth")?,
         })
     }

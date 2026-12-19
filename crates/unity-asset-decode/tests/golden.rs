@@ -173,7 +173,19 @@ fn standalone_sprite_crops_render_rect_instead_of_logical_size() {
     let img = t
         .decode_to_image(Some(&BundleResourceResolver::new(&b)))
         .unwrap();
-    let crop = s.decode_to_image(None, |_| Ok(&img)).unwrap();
+    let texture_id = f
+        .objects()
+        .iter()
+        .find(|o| o.class_id.0 == 28)
+        .unwrap()
+        .path_id;
+    let crop = s
+        .decode_to_image(None, |ptr| {
+            assert_eq!(ptr.file_id, 0);
+            assert_eq!(ptr.path_id, texture_id);
+            Ok(&img)
+        })
+        .unwrap();
     assert_eq!(crop.dimensions(), (2038, 976));
     assert_eq!(crop.get_pixel(420, 16).0, [23, 74, 159, 255]);
 }

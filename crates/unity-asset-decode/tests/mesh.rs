@@ -148,3 +148,35 @@ fn compressed_or_truncated_geometry_never_becomes_placeholders() {
         matches!(Mesh::from_class(&c,"2022.1.0",None),Err(UnityAssetError::Unsupported(msg)) if msg=="CompressedMesh unpacking not implemented")
     );
 }
+
+#[test]
+fn unity_four_uses_explicit_padded_streams_and_tangent_slot() {
+    let mut channels = vec![channel(0, 0, 0, 3)];
+    channels.resize(5, channel(0, 0, 0, 0));
+    channels.push(channel(1, 0, 0, 4));
+    let data = [
+        99f32, 1., 2., 3., 99., 4., 5., 6., 99., 99., 1., 0., 0., -1., 0., 1., 0., 1.,
+    ]
+    .into_iter()
+    .flat_map(f32::to_le_bytes)
+    .collect();
+    let mut c = mesh(2, channels, data);
+    let read = |c: &UnityClass| Mesh::from_class(c, "4.7.2f1", None);
+    assert!(matches!(read(&c), Err(UnityAssetError::Unsupported(_))));
+    let stream =
+        |offset, stride| object([("offset", V::UInt(offset)), ("stride", V::UInt(stride))]);
+    c.get_mut("m_VertexData")
+        .unwrap()
+        .as_object_mut()
+        .unwrap()
+        .insert(
+            "m_Streams".into(),
+            V::Array(vec![stream(4, 16), stream(40, 16)]),
+        );
+    let m = read(&c).unwrap();
+    assert_eq!(m.vertices, [[1., 2., 3.], [4., 5., 6.]]);
+    assert_eq!(m.tangents, [[1., 0., 0., -1.], [0., 1., 0., 1.]]);
+    assert!(m.uv[2].is_empty());
+    *c.get_path_mut("m_VertexData.m_Streams[1].stride").unwrap() = V::UInt(12);
+    assert!(matches!(read(&c), Err(UnityAssetError::Unsupported(_))));
+}

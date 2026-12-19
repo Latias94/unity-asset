@@ -96,6 +96,9 @@ mod tests {
     #[test]
     fn guid_hex_roundtrip() {
         let g = Guid::from_hex("41a50c7ec2e24c40a626328cd227b5b5").unwrap();
+        let null = YamlRef::external(0, g, 3);
+        assert!(null.is_null());
+        assert!(!null.is_external());
         assert_eq!(g.to_hex(), "41a50c7ec2e24c40a626328cd227b5b5");
         assert!(!g.is_zero());
     }

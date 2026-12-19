@@ -18,7 +18,10 @@ pub enum AudioContainer {
     Ogg,
     RiffWav,
     Mp3,
-    Mp4Aac,
+    /// ISO base media container. The track codec is determined by the demuxer.
+    Mp4,
+    /// ID3 metadata alone does not identify the following audio format.
+    Id3,
     Unknown,
 }
 pub fn sniff_audio_container(data: &[u8]) -> AudioContainer {
@@ -30,9 +33,10 @@ pub fn sniff_audio_container(data: &[u8]) -> AudioContainer {
     } else if data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WAVE") {
         RiffWav
     } else if data.get(4..8) == Some(b"ftyp") {
-        Mp4Aac
-    } else if data.starts_with(b"ID3")
-        || matches!(data,[0xff,b,..] if b&0xe0==0xe0 && b&6!=0 && b&0x18!=8)
+        Mp4
+    } else if data.starts_with(b"ID3") {
+        Id3
+    } else if matches!(data,[0xff,b,c,_,..] if b&0xe0==0xe0 && b&6==2 && b&0x18!=8 && c&0xf0!=0xf0 && c&0x0c!=0x0c)
     {
         Mp3
     } else {
@@ -86,7 +90,7 @@ impl DecodedAudio {
         if self.channels == 0
             || self.sample_rate == 0
             || self.samples.is_empty()
-            || self.samples.len() % self.channels as usize != 0
+            || !self.samples.len().is_multiple_of(self.channels as usize)
         {
             return Err(Error::invalid_data("invalid audio frames"));
         }
@@ -147,13 +151,17 @@ fn decode_stream(data: &[u8]) -> Result<DecodedAudio> {
         )
         .map_err(err)?
         .format;
-    let track = format
-        .default_track()
-        .ok_or_else(|| Error::invalid_data("no audio track"))?;
-    let id = track.id;
-    let mut decoder = symphonia::default::get_codecs()
-        .make(&track.codec_params, &Default::default())
-        .map_err(|e| Error::unsupported(e.to_string()))?;
+    let codecs = symphonia::default::get_codecs();
+    let (id, mut decoder) = format
+        .tracks()
+        .iter()
+        .find_map(|track| {
+            codecs
+                .make(&track.codec_params, &Default::default())
+                .ok()
+                .map(|decoder| (track.id, decoder))
+        })
+        .ok_or_else(|| Error::unsupported("no decodable audio track"))?;
     let mut spec = None;
     let mut samples = Vec::new();
     loop {

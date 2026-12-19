@@ -201,17 +201,7 @@ impl YamlDocument {
         value: impl Into<UnityValue>,
     ) -> Result<()> {
         let entry = self.entry_mut(id.into())?;
-        let mut parts = path.split('.');
-        let mut field = entry.class.get_path_mut(parts.next().unwrap_or_default());
-        for part in parts {
-            field = field.and_then(|v| {
-                if part.is_empty() {
-                    v.get_mut("")
-                } else {
-                    v.get_path_mut(part)
-                }
-            });
-        }
+        let field = entry.class.get_path_mut(path);
         *field.ok_or_else(|| UnityAssetError::not_found(path))? = value.into();
         entry.dirty = true;
         Ok(())
@@ -224,8 +214,26 @@ impl YamlDocument {
         edit: impl FnOnce(&mut UnityClass),
     ) -> Result<()> {
         let entry = self.entry_mut(id.into())?;
+        if entry.root.is_some() && entry.header.is_none() {
+            // An untagged wrapper derives its ID from its name. A bare map has neither.
+            let mut edited = entry.class.clone();
+            edit(&mut edited);
+            let representable = if entry.wrapped {
+                unity_asset_core::class_id_by_name(&edited.class_name) == Some(edited.class_id.0)
+            } else {
+                edited.class_id == entry.class.class_id
+                    && edited.class_name == entry.class.class_name
+            };
+            if !representable {
+                return Err(UnityAssetError::unsupported(
+                    "cannot represent class identity in untagged YAML",
+                ));
+            }
+            entry.class = edited;
+        } else {
+            edit(&mut entry.class);
+        }
         entry.dirty = true;
-        edit(&mut entry.class);
         Ok(())
     }
     pub fn add_entry(&mut self, mut entry: YamlEntry) -> Result<()> {

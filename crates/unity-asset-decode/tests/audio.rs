@@ -31,9 +31,9 @@ fn sniffer_requires_container_signatures() {
         (b"OggS", Ogg),
         (b"RIFF1234WAVE", RiffWav),
         (b"RIFF1234WEBP", Unknown),
-        (b"ID3", Mp3),
-        (&[0xff, 0xfb], Mp3),
-        (b"1234ftypM4A ", Mp4Aac),
+        (b"ID3", Id3),
+        (&[0xff, 0xfb, 0x90, 0], Mp3),
+        (b"1234ftypM4A ", Mp4),
         (b"", Unknown),
     ] {
         assert_eq!(sniff_audio_container(data), expected);
@@ -140,4 +140,32 @@ fn mpeg_layer_three_frames_in_bank() {
     );
     assert!(audio.samples.iter().all(|&s| s == 0.));
     assert!(decode_audio(&single(11, true, 3456, &[0; 16]), 0).is_err());
+}
+
+#[test]
+fn iso_media_brand_does_not_imply_aac() {
+    for data in [
+        b"\0\0\0\x14ftypM4A \0\0\0\0alac",
+        b"\0\0\0\x14ftypisom\0\0\0\0avc1",
+    ] {
+        assert_eq!(sniff_audio_container(data), AudioContainer::Mp4);
+        assert!(decode_audio(data, 0).is_err());
+    }
+}
+
+#[test]
+fn silent_layer_three_frames_with_and_without_id3() {
+    // MPEG-1 Layer III, 128 kbps, 44.1 kHz, no padding, zero granule lengths.
+    let mut frame = vec![0; 417];
+    frame[..4].copy_from_slice(&[0xff, 0xfb, 0x90, 0]);
+    for mut data in [
+        Vec::new(),
+        b"ID3\x04\0\0\0\0\0\x0cTIT2\0\0\0\x02\0\0\x03X".to_vec(),
+    ] {
+        data.extend(frame.repeat(4));
+        let audio = decode_audio(&data, 0).unwrap();
+        assert_eq!((audio.channels, audio.sample_rate), (2, 44100));
+        assert!(!audio.samples.is_empty());
+        assert!(audio.samples.iter().all(|&s| s == 0.));
+    }
 }

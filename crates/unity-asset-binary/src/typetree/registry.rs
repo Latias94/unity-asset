@@ -69,10 +69,10 @@ impl SchemaResolver for ScriptTypeTreeGeneratorRegistry {
             return Ok(None);
         }
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        if !cache.contains_key(key) {
-            if let Some(t) = self.generator.generate(key)? {
-                cache.insert(key.clone(), Arc::new(t));
-            }
+        if !cache.contains_key(key)
+            && let Some(t) = self.generator.generate(key)?
+        {
+            cache.insert(key.clone(), Arc::new(t));
         }
         Ok(cache.get(key).map(|t| ResolvedSchema {
             tree: t.clone(),
@@ -138,9 +138,15 @@ impl Nodes {
         TypeTree::new(nodes)
     }
 }
+struct JsonKey {
+    unity_version: String,
+    class_id: ClassId,
+    script_id: Option<ScriptId>,
+    mode: Option<SchemaMode>,
+}
 #[derive(Default)]
 pub struct JsonTypeTreeRegistry {
-    entries: Vec<(SchemaKey, Arc<TypeTree>)>,
+    entries: Vec<(JsonKey, Arc<TypeTree>)>,
 }
 impl JsonTypeTreeRegistry {
     pub fn from_path(path: impl AsRef<Path>) -> Result<Self> {
@@ -154,11 +160,14 @@ impl JsonTypeTreeRegistry {
         }
         let mut entries = vec![];
         for e in file.entries {
-            let key = SchemaKey {
-                unity_version: e.unity_version.unwrap_or_else(|| "*".into()),
+            let key = JsonKey {
+                unity_version: e
+                    .unity_version
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or_else(|| "*".into()),
                 class_id: ClassId(e.class_id),
                 script_id: e.script_id.as_deref().map(ScriptId::from_hex).transpose()?,
-                mode: e.mode.unwrap_or_default(),
+                mode: e.mode,
             };
             entries.push((key, Arc::new(e.type_tree.compile()?)))
         }
@@ -172,7 +181,7 @@ impl SchemaResolver for JsonTypeTreeRegistry {
             .iter()
             .filter(|(e, _)| {
                 e.class_id == k.class_id
-                    && e.mode == k.mode
+                    && e.mode.is_none_or(|mode| mode == k.mode)
                     && (e.script_id.is_none() || e.script_id == k.script_id)
                     && (e.unity_version == k.unity_version
                         || e.unity_version
@@ -184,6 +193,7 @@ impl SchemaResolver for JsonTypeTreeRegistry {
                     e.script_id.is_some(),
                     e.unity_version == k.unity_version,
                     e.unity_version.len(),
+                    e.mode.is_some(),
                 )
             })
             .map(|(e, t)| {

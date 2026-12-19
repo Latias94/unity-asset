@@ -84,22 +84,11 @@ impl<'a> BundleResourceResolver<'a> {
 }
 impl ResourceResolver for BundleResourceResolver<'_> {
     fn resolve(&self, info: &StreamingInfo) -> Result<Vec<u8>> {
-        let path = info.path.strip_prefix("archive:/").unwrap_or(&info.path);
-        let nodes = self.bundle.nodes();
-        let i = if let Some(i) = nodes.iter().position(|n| n.name == path) {
-            i
-        } else {
-            let mut matches = nodes
-                .iter()
-                .enumerate()
-                .filter(|(_, n)| basename(&n.name).eq_ignore_ascii_case(basename(path)));
-            let (i, _) = matches.next().ok_or_else(|| Error::not_found(&info.path))?;
-            if matches.next().is_some() {
-                return Err(Error::conflict("ambiguous bundle resource"));
-            }
-            i
-        };
-        info.check(nodes[i].size as u64)?;
+        let i = self
+            .bundle
+            .find_resource_node(&info.path)?
+            .ok_or_else(|| Error::not_found(&info.path))?;
+        info.check(self.bundle.nodes()[i].size as u64)?;
         let bytes = self.bundle.node_bytes(i)?;
         let start = info.offset as usize;
         Ok(bytes[start..start + info.size as usize].to_vec())

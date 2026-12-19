@@ -49,7 +49,12 @@ impl AssetBundle {
             r.align(16)?
         }
         let body = data.subview(r.position()..end)?;
-        let bytes = Codec::from_flags(header.flags)?.decompress(info, raw)?;
+        let bytes = Codec::from_flags(header.flags)?.decode(
+            info,
+            Some(raw),
+            limits.max_block_size,
+            false,
+        )?;
         let mut info = BinaryReader::new(&bytes, Endian::Big);
         header.hash = info.array()?;
         let explicit = header.version >= 9;

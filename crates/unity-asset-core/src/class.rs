@@ -1,7 +1,7 @@
 //! Format-agnostic Unity object property container.
 
 use crate::identity::ClassId;
-use crate::value::UnityValue;
+use crate::value::{PathSeg, UnityValue, parse_path_segments};
 use indexmap::IndexMap;
 use std::fmt;
 
@@ -78,36 +78,19 @@ impl UnityClass {
 
     /// Read a nested value by dot/index path (e.g. `"m_StreamData.path"` or `"m_Component[0].component.fileID"`).
     pub fn get_path(&self, path: &str) -> Option<&UnityValue> {
-        let mut parts = path.splitn(2, '.');
-        let head = parts.next()?;
-        let (root_key, tail_bracket) = match head.find('[') {
-            Some(idx) => (&head[..idx], Some(&head[idx..])),
-            None => (head, None),
+        let segments = parse_path_segments(path)?;
+        let (PathSeg::Key(key), rest) = segments.split_first()? else {
+            return None;
         };
-        let root_val = self.properties.get(root_key)?;
-        match (tail_bracket, parts.next()) {
-            (None, None) => Some(root_val),
-            (None, Some(rest)) => root_val.get_path(rest),
-            (Some(br), None) => root_val.get_path(br),
-            (Some(br), Some(rest)) => root_val.get_path(&format!("{br}.{rest}")),
-        }
+        self.properties.get(*key)?.walk(rest)
     }
-
     /// Mutable reference to a nested value by dot/index path.
     pub fn get_path_mut(&mut self, path: &str) -> Option<&mut UnityValue> {
-        let mut parts = path.splitn(2, '.');
-        let head = parts.next()?;
-        let (root_key, tail_bracket) = match head.find('[') {
-            Some(idx) => (&head[..idx], Some(&head[idx..])),
-            None => (head, None),
+        let segments = parse_path_segments(path)?;
+        let (PathSeg::Key(key), rest) = segments.split_first()? else {
+            return None;
         };
-        let root_val = self.properties.get_mut(root_key)?;
-        match (tail_bracket, parts.next()) {
-            (None, None) => Some(root_val),
-            (None, Some(rest)) => root_val.get_path_mut(rest),
-            (Some(br), None) => root_val.get_path_mut(br),
-            (Some(br), Some(rest)) => root_val.get_path_mut(&format!("{br}.{rest}")),
-        }
+        self.properties.get_mut(*key)?.walk_mut(rest)
     }
 }
 

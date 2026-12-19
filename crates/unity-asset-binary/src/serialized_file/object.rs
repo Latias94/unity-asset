@@ -64,10 +64,10 @@ impl<'a> ObjectHandle<'a> {
                 SchemaMode::Release
             }),
         };
-        if let Some(resolver) = options.resolver {
-            if let Some(s) = resolver.resolve(&key)? {
-                return Ok(s);
-            }
+        if let Some(resolver) = options.resolver
+            && let Some(s) = resolver.resolve(&key)?
+        {
+            return Ok(s);
         }
         Err(Error::not_found(format!("schema for {key:?}")))
     }

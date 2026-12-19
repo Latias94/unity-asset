@@ -238,8 +238,14 @@ impl UnityValue {
 
     /// Read a nested value using a dot/index path such as `"m_RD.texture.m_PathID"` or `"m_Items[0].name"`.
     pub fn get_path(&self, path: &str) -> Option<&UnityValue> {
+        if path.is_empty() {
+            return Some(self);
+        }
+        self.walk(&parse_path_segments(path)?)
+    }
+    pub(crate) fn walk(&self, segments: &[PathSeg<'_>]) -> Option<&UnityValue> {
         let mut cur = self;
-        for seg in parse_path_segments(path)? {
+        for &seg in segments {
             cur = match seg {
                 PathSeg::Key(k) => cur.as_object()?.get(k)?,
                 PathSeg::Index(idx) => cur.as_array()?.get(idx)?,
@@ -250,8 +256,14 @@ impl UnityValue {
 
     /// Mutable reference to a nested value using a dot/index path.
     pub fn get_path_mut(&mut self, path: &str) -> Option<&mut UnityValue> {
+        if path.is_empty() {
+            return Some(self);
+        }
+        self.walk_mut(&parse_path_segments(path)?)
+    }
+    pub(crate) fn walk_mut(&mut self, segments: &[PathSeg<'_>]) -> Option<&mut UnityValue> {
         let mut cur = self;
-        for seg in parse_path_segments(path)? {
+        for &seg in segments {
             cur = match seg {
                 PathSeg::Key(k) => cur.as_object_mut()?.get_mut(k)?,
                 PathSeg::Index(idx) => cur.as_array_mut()?.get_mut(idx)?,
@@ -262,20 +274,14 @@ impl UnityValue {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PathSeg<'a> {
+pub(crate) enum PathSeg<'a> {
     Key(&'a str),
     Index(usize),
 }
 
-fn parse_path_segments(path: &str) -> Option<Vec<PathSeg<'_>>> {
-    if path.is_empty() {
-        return Some(Vec::new());
-    }
+pub(crate) fn parse_path_segments(path: &str) -> Option<Vec<PathSeg<'_>>> {
     let mut out = Vec::new();
     for part in path.split('.') {
-        if part.is_empty() {
-            return None;
-        }
         let mut rest = part;
         if let Some(bracket) = rest.find('[') {
             if bracket > 0 {

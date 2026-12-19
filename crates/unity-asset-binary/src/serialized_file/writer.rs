@@ -80,6 +80,13 @@ impl<'a> SerializedFileEditSession<'a> {
             return Err(Error::unsupported("cannot overwrite partial schema"));
         }
         edit(&mut obj.class)?;
+        if obj.class.class_id != h.info().class_id
+            || obj.class.class_name != schema.tree.nodes()[0].type_name
+        {
+            return Err(Error::unsupported(
+                "cannot change serialized object class identity",
+            ));
+        }
         let mut w = BinaryWriter::new(self.file.header.endian);
         schema.tree.encode(
             &mut w,

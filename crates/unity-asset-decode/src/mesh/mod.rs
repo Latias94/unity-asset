@@ -63,7 +63,7 @@ impl SubMesh {
                 sub.topology
             )));
         }
-        if sub.index_count % 3 != 0 || sub.first_byte as usize % width != 0 {
+        if !sub.index_count.is_multiple_of(3) || !(sub.first_byte as usize).is_multiple_of(width) {
             return Err(Error::invalid_data("misaligned triangle list"));
         }
         let data = buffer
@@ -147,7 +147,16 @@ impl Mesh {
             stream_data: stream_data.clone(),
             ..Default::default()
         };
-        mesh.unpack(channels, &data, year, count)?;
+        let legacy_streams = match year {
+            ..4 => return Err(Error::unsupported("pre-Unity 4 vertex streams")),
+            4 => Some(
+                c.get_path("m_VertexData.m_Streams")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| Error::unsupported("missing Unity 4 vertex streams"))?,
+            ),
+            _ => None,
+        };
+        mesh.unpack(channels, &data, year, count, legacy_streams)?;
         let indices = bytes(c.get("m_IndexBuffer"))?;
         let subs = c
             .get("m_SubMeshes")
