@@ -1,81 +1,41 @@
-# Releasing
+# Releasing unity-asset 0.3
 
-This repository uses a tag-driven release workflow.
+## Prepare the release
 
-## Prerequisites
+1. Set `workspace.package.version` in the root manifest and update the corresponding local dependency requirements. The six packages inherit the workspace version. Refresh the root lockfile and review the changes.
+2. Update `CHANGELOG.md` and the public examples. Check format claims against [workflow coverage](UNITYPY_PARITY.md), including TPK v2, SerializedFile v23/v26, UnityFS v9, UnityWeb v6 and lossless `granit-parser` YAML editing.
+3. Confirm the repository has a `CARGO_REGISTRY_TOKEN` secret with publishing access to the six crates. Check that the release workflow can create GitHub releases.
+4. Merge a green revision. Tag that revision with the exact version, for example `v0.3.0`, and push the tag to start [Release](../.github/workflows/release.yml).
 
-- GitHub Actions `release.yml` enabled.
-- `CARGO_REGISTRY_TOKEN` secret configured in the GitHub repo.
+## Preflight
 
-## Release steps
+[CI](../.github/workflows/ci.yml) runs the following checks on pull requests. Its Python preflight compares `cargo metadata --no-deps` with the actual publish commands and checks local dependency order.
 
-1. Decide the version (e.g. `0.2.1`).
-2. Update versions in all workspace crates:
-   - `crates/unity-asset-core/Cargo.toml`
-   - `crates/unity-asset-yaml/Cargo.toml`
-   - `crates/unity-asset-binary/Cargo.toml`
-   - `crates/unity-asset-decode/Cargo.toml`
-   - `crates/unity-asset/Cargo.toml` (published as `unity-asset`)
-   - `apps/unity-asset-cli/Cargo.toml`
-   - `crates/unity-asset-search-core/Cargo.toml`
-   - `crates/unity-asset-search-index/Cargo.toml`
-   - `apps/unity-asset-search-daemon/Cargo.toml`
-   - `apps/unity-asset-search-cli/Cargo.toml`
-3. Ensure path dependency versions match the same version (the release workflow validates this).
-4. Update `CHANGELOG.md`.
-5. Run locally:
-   - `cargo fmt --all`
-   - `cargo clippy --workspace --all-targets -- -D warnings -A clippy::collapsible_if`
-   - `cargo nextest run --workspace`
-6. Commit changes.
-7. Create and push a tag:
-   - `git tag v0.2.1`
-   - `git push origin v0.2.1`
+```sh
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy -p unity-asset-binary --no-default-features -- -D warnings
+cargo clippy -p unity-asset-decode --all-features --all-targets -- -D warnings
+cargo clippy -p unity-asset-cli --features decode --all-targets -- -D warnings
+cargo nextest run --workspace
+cargo nextest run -p unity-asset-decode --all-features
+cargo nextest run -p unity-asset-cli --features decode
+cargo build -p unity-asset --examples
+cargo build -p unity-asset-binary --examples
+cargo build -p unity-asset-decode --examples --all-features
+cargo doc --workspace --no-deps
+cargo test --workspace --doc
+```
 
-## What CI does
+The `search-workspace` job runs formatting, Clippy and nextest with `--manifest-path tools/search/Cargo.toml`. That workspace has its own lockfile and release cycle.
 
-On tag push (`vMAJOR.MINOR.PATCH`), GitHub Actions:
+## Tag workflow
 
-1. Validates that the tag version matches all crate versions and workspace path dependency versions.
-2. Runs formatting, clippy, and tests.
-3. Publishes crates to crates.io in dependency order:
-   1) `unity-asset-core`
-   2) `unity-asset-yaml`
-   3) `unity-asset-binary`
-   4) `unity-asset-search-core`
-   5) `unity-asset-search-index`
-   6) `unity-asset-decode`
-   7) `unity-asset`
-   8) `unity-asset-cli`
-   9) `unity-asset-search-daemon`
-   10) `unity-asset-search-cli`
-4. Builds and uploads multi-platform binaries using `cargo-dist`:
-   - `unity-asset-search-daemon` (for the Unity Editor plugin)
-   - `unity-asset-search-cli` (debug/ops utility)
-5. Creates a GitHub Release using release notes extracted from `CHANGELOG.md` and attaches the built binaries.
+The workflow validates the resolved versions and dependency requirements against the tag. Formatting, workspace Clippy, all three nextest suites and a core package check gate publication. Cargo publishes in this order, waiting for registry availability between packages.
 
-## Backfill missing dist assets (existing tag)
+1. `unity-asset-core`
+2. `unity-asset-yaml` and `unity-asset-binary`, which includes the binary writers
+3. `unity-asset-decode` and `unity-asset`
+4. `unity-asset-cli`
 
-If a tag already exists and the GitHub Release was created without dist assets (e.g. early release workflow),
-use the manual workflow:
-
-- GitHub Actions → `Upload cargo-dist assets to an existing tag`
-
-Inputs:
-
-- `tag`: the existing tag (e.g. `v0.2.0`)
-- `ref`: the git ref to build from
-  - use `main` to backfill old tags (note: this trades exact reproducibility for a practical repair)
-
-## Unity Editor plugin packaging (scheme B)
-
-The Unity Editor UPM plugin vendors the daemon binaries into:
-
-- `Packages/<package-id>/Tools/<platform>/`
-
-The Unity plugin release workflow should:
-
-1. Download `unity-asset-search-daemon` archives from this repo's GitHub Release.
-2. Extract and place them into `Tools/win-x64/`, `Tools/linux-x64/`, and `Tools/mac-universal/`.
-3. For macOS, merge `x86_64` + `aarch64` into a universal binary (e.g. `lipo -create`).
-4. Ensure macOS/Linux binaries are executable (`chmod +x`).
+After tests, cargo-dist builds archives for Linux x86-64 musl, Windows x86-64 MSVC, and macOS on Intel and Apple Silicon. The GitHub release waits for both publication and archive builds. Check the release notes, downloadable archives, CLI version and all six registry entries. The default CLI feature set includes `mmap`. Enable `decode` explicitly when installing from source for media export.

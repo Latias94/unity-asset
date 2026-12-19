@@ -1,29 +1,38 @@
-//! Unity Asset Parser CLI
-//!
-//! Command-line interface for parsing and manipulating Unity assets.
-
-use anyhow::Result;
-use clap::Parser;
-
 mod cli;
 mod commands;
-mod fast_path;
-mod pattern;
-mod shared;
-
-fn init_tracing() {
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("error"));
-    let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
-}
+mod export;
+mod scan;
+use anyhow::Result;
+use clap::Parser;
+use cli::{Cli, Command::*};
+use commands::*;
 
 fn main() -> Result<()> {
-    init_tracing();
-    let args = cli::Cli::parse();
-    let ctx = shared::AppContext {
-        strict: args.strict,
-        show_warnings: args.show_warnings,
-        typetree_registries: args.typetree_registry,
-    };
-    commands::run(args.command, &ctx)
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .init();
+    let cli = Cli::parse();
+    let resolver = registry::load(&cli.typetree_registry)?;
+    let jobs = cli.jobs;
+    match cli.command {
+        ParseYaml { input, format } => parse_yaml::run(input.path(), format, jobs),
+        ListBundle { input, json } => list_bundle::run(input.path(), json),
+        ListObjects(a) => inspect::list(a, resolver),
+        FindObject {
+            input,
+            pattern,
+            json,
+        } => inspect::find(input.path(), &pattern, json, resolver),
+        InspectObject(a) => inspect::inspect(a, resolver),
+        ScanPptr(a) => graph::run(a, true, resolver),
+        Deps(a) | ProjectGraph(a) => graph::run(a, false, resolver),
+        Stats(a) => stats::run(a, false, jobs),
+        StatsPathid(a) => stats::run(a, true, jobs),
+        DumpRegistry { input, output } => registry::dump(input.path(), &output),
+        Export(a) => export::run(a, jobs, resolver),
+        Repack(a) => edit::repack(a),
+        EditYaml(a) => edit::yaml(a),
+        EditTextAsset(a) => edit::text(a, resolver),
+    }
 }

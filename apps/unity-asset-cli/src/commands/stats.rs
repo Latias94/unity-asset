@@ -1,402 +1,193 @@
-use crate::shared::{AppContext, build_environment, load_environment_input, resolve_loaded_source};
-use anyhow::Result;
+use crate::{cli::Stats, scan};
+use anyhow::{Context, Result, ensure};
+use rayon::prelude::*;
 use serde::Serialize;
-use std::collections::BTreeMap;
-use std::path::PathBuf;
-use unity_asset::environment::{BinarySource, BinarySourceKind, Environment};
+use std::{collections::BTreeMap, fs, path::Path};
+use unity_asset_binary::{
+    AssetBundle, SerializedFile, SerializedFileHeader, UnityFileKind, WebFile,
+    sniff_unity_file_kind_prefix,
+};
 
-#[derive(Debug, Serialize)]
-struct StatsRecord {
-    source: String,
-    source_kind: String,
-
-    bundle_signature: Option<String>,
-    bundle_version: Option<u32>,
-    bundle_unity_version: Option<String>,
-    bundle_unity_revision: Option<String>,
-    bundle_flags: Option<u32>,
-    asset_index: Option<usize>,
-    name: Option<String>,
-
-    serialized_version: u32,
-    unity_version: String,
-    target_platform: i32,
-    enable_type_tree: bool,
-    big_id_enabled: bool,
-
-    object_count: usize,
-    type_count: usize,
-    script_type_count: usize,
-    external_count: usize,
-    ref_type_count: usize,
+#[derive(Default, Serialize)]
+struct Counts {
+    files: usize,
+    bundles: usize,
+    web_files: usize,
+    serialized_files: usize,
+    resources: usize,
+    bundle_versions: BTreeMap<u32, usize>,
+    serialized_versions: BTreeMap<u32, usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path_ids: Option<Ids>,
 }
-
-pub(crate) fn run(
-    input: &PathBuf,
-    kind: &str,
-    limit: &Option<usize>,
-    summary: &bool,
-    json: &bool,
-    ctx: &AppContext,
-) -> Result<()> {
-    let mut env = build_environment(ctx.strict, ctx.show_warnings, ctx.typetree_registries())?;
-    load_environment_input(&mut env, input)?;
-
-    let k = kind.to_ascii_lowercase();
-    let limit = limit.unwrap_or(usize::MAX);
-    let summary = *summary;
-
-    let mut scanned = 0usize;
-    if summary {
-        let mut agg = StatsSummary::default();
-
-        if k == "all" || k == "serialized" {
-            scanned += visit_serialized_files(&env, None, limit.saturating_sub(scanned), |r| {
-                agg.add(&r);
-                Ok(())
-            })?;
-        }
-
-        if scanned < limit && (k == "all" || k == "bundle") {
-            scanned += visit_bundles(&env, None, limit.saturating_sub(scanned), |r| {
-                agg.add(&r);
-                Ok(())
-            })?;
-        }
-
-        if scanned == 0 && !json {
-            println!("No binary sources found in {:?}", input);
-        } else {
-            agg.print(*json)?;
-        }
-
-        return Ok(());
-    }
-
-    if k == "all" || k == "serialized" {
-        scanned += stats_serialized_files(&env, None, limit.saturating_sub(scanned), *json)?;
-    }
-
-    if scanned < limit && (k == "all" || k == "bundle") {
-        scanned += stats_bundles(&env, None, limit.saturating_sub(scanned), *json)?;
-    }
-
-    if scanned == 0 && !json {
-        println!("No binary sources found in {:?}", input);
-    }
-
-    Ok(())
-}
-
-#[derive(Default)]
-struct StatsSummary {
+#[derive(Default, Serialize)]
+struct Ids {
     total: usize,
-    by_source_kind: BTreeMap<String, usize>,
-    by_bundle_signature: BTreeMap<String, usize>,
-    by_bundle_flags: BTreeMap<String, usize>,
-    by_serialized_version: BTreeMap<String, usize>,
+    negative: usize,
+    zero: usize,
+    positive: usize,
+    min: Option<i64>,
+    max: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    files_checked_for_duplicates: Option<usize>,
 }
-
-#[derive(Debug, Serialize)]
-struct StatsSummaryLine {
-    group: String,
-    key: String,
-    count: usize,
-}
-
-impl StatsSummary {
-    fn add(&mut self, record: &StatsRecord) {
-        self.total += 1;
-
-        *self
-            .by_source_kind
-            .entry(record.source_kind.clone())
-            .or_insert(0) += 1;
-
-        if let Some(sig) = record.bundle_signature.as_ref() {
-            *self.by_bundle_signature.entry(sig.clone()).or_insert(0) += 1;
-        }
-
-        if let Some(flags) = record.bundle_flags {
-            let sig = record.bundle_signature.as_deref().unwrap_or("<unknown>");
-            let key = format!("{sig} flags=0x{flags:08X}");
-            *self.by_bundle_flags.entry(key).or_insert(0) += 1;
-        }
-
-        let v_key = format!("{} v{}", record.source_kind, record.serialized_version);
-        *self.by_serialized_version.entry(v_key).or_insert(0) += 1;
-    }
-
-    fn print(&self, json: bool) -> Result<()> {
-        if json {
-            println!(
-                "{}",
-                serde_json::to_string(&StatsSummaryLine {
-                    group: "total".to_string(),
-                    key: "all".to_string(),
-                    count: self.total,
-                })?
-            );
-
-            for (k, v) in &self.by_source_kind {
-                println!(
-                    "{}",
-                    serde_json::to_string(&StatsSummaryLine {
-                        group: "source_kind".to_string(),
-                        key: k.clone(),
-                        count: *v,
-                    })?
-                );
+impl Counts {
+    fn serialized(&mut self, bytes: &[u8]) -> Result<()> {
+        let header = SerializedFileHeader::parse(bytes)?;
+        self.serialized_files += 1;
+        *self.serialized_versions.entry(header.version).or_default() += 1;
+        if let Some(ids) = &mut self.path_ids {
+            // The SDK rejects duplicate IDs within a file while indexing. IDs may repeat across files.
+            let f = SerializedFile::from_bytes(bytes.to_vec())?;
+            if let Some(files) = &mut ids.files_checked_for_duplicates {
+                *files += 1;
             }
-
-            for (k, v) in &self.by_bundle_signature {
-                println!(
-                    "{}",
-                    serde_json::to_string(&StatsSummaryLine {
-                        group: "bundle_signature".to_string(),
-                        key: k.clone(),
-                        count: *v,
-                    })?
-                );
-            }
-
-            for (k, v) in &self.by_bundle_flags {
-                println!(
-                    "{}",
-                    serde_json::to_string(&StatsSummaryLine {
-                        group: "bundle_flags".to_string(),
-                        key: k.clone(),
-                        count: *v,
-                    })?
-                );
-            }
-
-            for (k, v) in &self.by_serialized_version {
-                println!(
-                    "{}",
-                    serde_json::to_string(&StatsSummaryLine {
-                        group: "serialized_version".to_string(),
-                        key: k.clone(),
-                        count: *v,
-                    })?
-                );
-            }
-
-            return Ok(());
-        }
-
-        println!("total={}", self.total);
-        if !self.by_source_kind.is_empty() {
-            println!("by_source_kind:");
-            for (k, v) in &self.by_source_kind {
-                println!("  {}: {}", k, v);
+            for o in f.objects() {
+                let n = o.path_id.0;
+                ids.total += 1;
+                ids.negative += usize::from(n < 0);
+                ids.positive += usize::from(n > 0);
+                ids.zero += usize::from(n == 0);
+                ids.min = Some(ids.min.map_or(n, |x| x.min(n)));
+                ids.max = Some(ids.max.map_or(n, |x| x.max(n)));
             }
         }
-        if !self.by_bundle_signature.is_empty() {
-            println!("by_bundle_signature:");
-            for (k, v) in &self.by_bundle_signature {
-                println!("  {}: {}", k, v);
-            }
-        }
-        if !self.by_bundle_flags.is_empty() {
-            println!("by_bundle_flags:");
-            for (k, v) in &self.by_bundle_flags {
-                println!("  {}: {}", k, v);
-            }
-        }
-        if !self.by_serialized_version.is_empty() {
-            println!("by_serialized_version:");
-            for (k, v) in &self.by_serialized_version {
-                println!("  {}: {}", k, v);
-            }
-        }
-
         Ok(())
     }
+    fn bundle(&mut self, b: AssetBundle) -> Result<()> {
+        self.bundles += 1;
+        *self.bundle_versions.entry(b.header.version).or_default() += 1;
+        for (i, n) in b.nodes().iter().enumerate() {
+            if n.is_serialized_file() {
+                self.serialized(&b.node_bytes(i)?)?
+            } else {
+                self.resources += 1
+            }
+        }
+        Ok(())
+    }
+    fn read(p: &Path, args: &Stats, ids: bool) -> Result<Self> {
+        let mut c = Self {
+            files: 1,
+            path_ids: (ids || args.check_duplicates).then(|| Ids {
+                files_checked_for_duplicates: args.check_duplicates.then_some(0),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let prefix = scan::prefix(p)?;
+        let k = sniff_unity_file_kind_prefix(&prefix).context("unrecognized Unity file")?;
+        ensure!(args.kind.accepts(k), "file does not match --kind");
+        match k {
+            UnityFileKind::AssetBundle => c.bundle(AssetBundle::from_bytes(fs::read(p)?)?)?,
+            UnityFileKind::SerializedFile => {
+                // Modern standalone headers carry the complete size in the first 48 bytes.
+                let version = u32::from_be_bytes(prefix[8..12].try_into()?);
+                if c.path_ids.is_none() && version >= 9 {
+                    let word = |i| -> Result<u32> {
+                        Ok(u32::from_be_bytes(
+                            prefix.get(i..i + 4).context("short header")?.try_into()?,
+                        ))
+                    };
+                    let wide = |i| -> Result<u64> {
+                        Ok(u64::from_be_bytes(
+                            prefix.get(i..i + 8).context("short header")?.try_into()?,
+                        ))
+                    };
+                    let (meta, size, offset) = if version >= 22 {
+                        (48 + u64::from(word(20)?), wide(24)?, wide(32)?)
+                    } else {
+                        (20 + u64::from(word(0)?), word(4)?.into(), word(12)?.into())
+                    };
+                    ensure!(
+                        prefix.len() >= 20
+                            && prefix[16] <= 1
+                            && size == fs::metadata(p)?.len()
+                            && meta <= offset
+                            && offset <= size,
+                        "invalid serialized header"
+                    );
+                    c.serialized_files = 1;
+                    c.serialized_versions.insert(version, 1);
+                } else {
+                    c.serialized(&fs::read(p)?)?
+                }
+            }
+            UnityFileKind::WebFile => {
+                c.web_files += 1;
+                let web = WebFile::from_bytes(fs::read(p)?)?;
+                for (i, n) in web.files().iter().enumerate() {
+                    let view = web.entry(i)?;
+                    if n.name.ends_with(".resS") || n.name.ends_with(".resource") {
+                        c.resources += 1;
+                        continue;
+                    }
+                    match sniff_unity_file_kind_prefix(&view) {
+                        Some(UnityFileKind::SerializedFile) => c.serialized(&view)?,
+                        Some(UnityFileKind::AssetBundle) => {
+                            c.bundle(AssetBundle::from_view(view)?)?
+                        }
+                        _ => c.resources += 1,
+                    }
+                }
+            }
+        }
+        Ok(c)
+    }
+    fn merge(&mut self, c: Self) {
+        self.files += c.files;
+        self.bundles += c.bundles;
+        self.web_files += c.web_files;
+        self.serialized_files += c.serialized_files;
+        self.resources += c.resources;
+        for (v, n) in c.bundle_versions {
+            *self.bundle_versions.entry(v).or_default() += n
+        }
+        for (v, n) in c.serialized_versions {
+            *self.serialized_versions.entry(v).or_default() += n
+        }
+        if let Some(i) = c.path_ids {
+            let a = self.path_ids.get_or_insert_default();
+            a.total += i.total;
+            a.negative += i.negative;
+            a.positive += i.positive;
+            a.zero += i.zero;
+            a.min = a.min.into_iter().chain(i.min).min();
+            a.max = a.max.max(i.max);
+            if let Some(files) = i.files_checked_for_duplicates {
+                *a.files_checked_for_duplicates.get_or_insert(0) += files;
+            }
+        }
+    }
 }
-
-fn visit_serialized_files(
-    env: &Environment,
-    source: Option<&PathBuf>,
-    limit: usize,
-    mut on_record: impl FnMut(StatsRecord) -> Result<()>,
-) -> Result<usize> {
-    let sources: Vec<BinarySource> = if let Some(source) = source {
-        let resolved = resolve_loaded_source(
-            env,
-            BinarySourceKind::SerializedFile,
-            &BinarySource::path(source),
-        )?;
-        vec![resolved]
+pub fn run(args: Stats, ids: bool, jobs: usize) -> Result<()> {
+    let paths = scan::binary(args.input.path(), args.kind)?;
+    let counts = scan::pool(jobs)?.install(|| {
+        paths
+            .par_iter()
+            .map(|p| Counts::read(p, &args, ids).with_context(|| p.display().to_string()))
+            .collect::<Result<Vec<_>>>()
+    })?;
+    let mut total = Counts::default();
+    for c in counts {
+        total.merge(c)
+    }
+    if args.json {
+        println!("{}", serde_json::to_string(&total)?)
     } else {
-        env.binary_assets().keys().cloned().collect()
-    };
-
-    let mut printed = 0usize;
-    for src in sources {
-        if printed >= limit {
-            return Ok(printed);
-        }
-        let Some(file) = env.binary_assets().get(&src) else {
-            continue;
-        };
-
-        let record = StatsRecord {
-            source: src.to_string(),
-            source_kind: "serialized".to_string(),
-            bundle_signature: None,
-            bundle_version: None,
-            bundle_unity_version: None,
-            bundle_unity_revision: None,
-            bundle_flags: None,
-            asset_index: None,
-            name: None,
-            serialized_version: file.header.version,
-            unity_version: file.unity_version.clone(),
-            target_platform: file.target_platform,
-            enable_type_tree: file.enable_type_tree,
-            big_id_enabled: file.big_id_enabled,
-            object_count: file.objects.len(),
-            type_count: file.types.len(),
-            script_type_count: file.script_types.len(),
-            external_count: file.externals.len(),
-            ref_type_count: file.ref_types.len(),
-        };
-
-        on_record(record)?;
-        printed += 1;
-    }
-
-    Ok(printed)
-}
-
-fn visit_bundles(
-    env: &Environment,
-    source: Option<&PathBuf>,
-    limit: usize,
-    mut on_record: impl FnMut(StatsRecord) -> Result<()>,
-) -> Result<usize> {
-    let sources: Vec<BinarySource> = if let Some(source) = source {
-        let resolved = resolve_loaded_source(
-            env,
-            BinarySourceKind::AssetBundle,
-            &BinarySource::path(source),
-        )?;
-        vec![resolved]
-    } else {
-        env.bundles().keys().cloned().collect()
-    };
-
-    let mut printed = 0usize;
-    for src in sources {
-        let Some(bundle) = env.bundles().get(&src) else {
-            continue;
-        };
-
-        let bundle_signature = bundle.header.signature.clone();
-        let bundle_version = bundle.header.version;
-        let bundle_unity_version = Some(bundle.header.unity_version.clone());
-        let bundle_unity_revision = Some(bundle.header.unity_revision.clone());
-        let bundle_flags = Some(bundle.header.flags);
-
-        for (asset_index, file) in bundle.assets.iter().enumerate() {
-            if printed >= limit {
-                return Ok(printed);
-            }
-
-            let record = StatsRecord {
-                source: src.to_string(),
-                source_kind: "bundle".to_string(),
-                bundle_signature: Some(bundle_signature.clone()),
-                bundle_version: Some(bundle_version),
-                bundle_unity_version: bundle_unity_version.clone(),
-                bundle_unity_revision: bundle_unity_revision.clone(),
-                bundle_flags,
-                asset_index: Some(asset_index),
-                name: bundle.asset_names.get(asset_index).cloned(),
-                serialized_version: file.header.version,
-                unity_version: file.unity_version.clone(),
-                target_platform: file.target_platform,
-                enable_type_tree: file.enable_type_tree,
-                big_id_enabled: file.big_id_enabled,
-                object_count: file.objects.len(),
-                type_count: file.types.len(),
-                script_type_count: file.script_types.len(),
-                external_count: file.externals.len(),
-                ref_type_count: file.ref_types.len(),
-            };
-
-            on_record(record)?;
-            printed += 1;
+        println!(
+            "files={} bundles={} serialized_files={} web_files={} resources={} bundle_versions={:?} serialized_versions={:?}",
+            total.files,
+            total.bundles,
+            total.serialized_files,
+            total.web_files,
+            total.resources,
+            total.bundle_versions,
+            total.serialized_versions
+        );
+        if let Some(i) = total.path_ids {
+            println!("path_ids={}", serde_json::to_string(&i)?)
         }
     }
-
-    Ok(printed)
-}
-
-fn stats_serialized_files(
-    env: &Environment,
-    source: Option<&PathBuf>,
-    limit: usize,
-    json: bool,
-) -> Result<usize> {
-    visit_serialized_files(env, source, limit, |record| {
-        if json {
-            println!("{}", serde_json::to_string(&record)?);
-        } else {
-            println!(
-                "{} version={} unity={} objects={} types={}",
-                record.source,
-                record.serialized_version,
-                record.unity_version,
-                record.object_count,
-                record.type_count
-            );
-        }
-        Ok(())
-    })
-}
-
-fn stats_bundles(
-    env: &Environment,
-    source: Option<&PathBuf>,
-    limit: usize,
-    json: bool,
-) -> Result<usize> {
-    visit_bundles(env, source, limit, |record| {
-        if json {
-            println!("{}", serde_json::to_string(&record)?);
-        } else {
-            let name = record.name.as_deref().unwrap_or("<unknown>");
-            let signature = record.bundle_signature.as_deref().unwrap_or("<unknown>");
-            let bundle_version = record
-                .bundle_version
-                .map(|v| v.to_string())
-                .unwrap_or_else(|| "<unknown>".to_string());
-            let bundle_engine = record
-                .bundle_unity_revision
-                .as_deref()
-                .or(record.bundle_unity_version.as_deref())
-                .unwrap_or("<unknown>");
-            let flags = record
-                .bundle_flags
-                .map(|v| format!("0x{v:08X}"))
-                .unwrap_or_else(|| "<unknown>".to_string());
-            println!(
-                "{} sig={} bundle_ver={} engine={} flags={} asset_index={} name={} version={} unity={} objects={} types={}",
-                record.source,
-                signature,
-                bundle_version,
-                bundle_engine,
-                flags,
-                record.asset_index.unwrap_or(0),
-                name,
-                record.serialized_version,
-                record.unity_version,
-                record.object_count,
-                record.type_count
-            );
-        }
-        Ok(())
-    })
+    Ok(())
 }

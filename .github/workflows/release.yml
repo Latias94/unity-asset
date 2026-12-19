@@ -9,258 +9,106 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUST_BACKTRACE: "1"
 
 jobs:
   validate:
-    name: Validate tag/version
-    runs-on: ubuntu-latest
-    outputs:
-      version: ${{ steps.version.outputs.version }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Extract version from tag
-        id: version
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Validate inherited versions and local dependency requirements
+        shell: python
         run: |
-          TAG="${GITHUB_REF_NAME}"
-          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
-
-      - name: Ensure Cargo.toml versions match tag
-        run: |
-          python3 - <<'PY'
-          import os, re, tomllib
+          import json, os, re, subprocess
 
           version = os.environ["GITHUB_REF_NAME"].removeprefix("v")
           if not re.fullmatch(r"\d+\.\d+\.\d+", version):
-              raise SystemExit(f"Invalid tag version: {version}")
-
-          manifests = [
-              "crates/unity-asset-core/Cargo.toml",
-              "crates/unity-asset-yaml/Cargo.toml",
-              "crates/unity-asset-binary/Cargo.toml",
-              "crates/unity-asset-decode/Cargo.toml",
-              "crates/unity-asset/Cargo.toml",
-              "crates/unity-asset-search-core/Cargo.toml",
-              "crates/unity-asset-search-index/Cargo.toml",
-              "apps/unity-asset-cli/Cargo.toml",
-              "apps/unity-asset-search-daemon/Cargo.toml",
-              "apps/unity-asset-search-cli/Cargo.toml",
-          ]
-
-          def load(path: str) -> dict:
-              with open(path, "rb") as f:
-                  return tomllib.load(f)
-
-          def pkg_version(path: str) -> str:
-              return load(path)["package"]["version"]
-
-          crate_versions = {path: pkg_version(path) for path in manifests}
-          bad = {k: v for k, v in crate_versions.items() if v != version}
-          if bad:
-              raise SystemExit(f"Tag v{version} does not match crate versions: {bad}")
-
-          workspace_crates = {
-              "unity-asset",
-              "unity-asset-cli",
-              "unity-asset-core",
-              "unity-asset-yaml",
-              "unity-asset-binary",
-              "unity-asset-decode",
-              "unity-asset-search-core",
-              "unity-asset-search-index",
-              "unity-asset-search-cli",
-              "unity-asset-search-daemon",
-          }
-
-          dep_mismatches = []
-          for path in manifests:
-              data = load(path)
-              deps = data.get("dependencies", {})
-              for dep_name, dep_spec in deps.items():
-                  if not isinstance(dep_spec, dict):
-                      continue
-                  if "path" not in dep_spec:
-                      continue
-                  if dep_name not in workspace_crates:
-                      continue
-                  dep_version = dep_spec.get("version")
-                  if dep_version != version:
-                      dep_mismatches.append((path, dep_name, dep_version))
-
-          if dep_mismatches:
-              raise SystemExit(
-                  "Path dependency version mismatches (expected "
-                  f"{version}): {dep_mismatches}"
-              )
-
-          print(f"OK: v{version} matches crate versions and workspace dependency versions")
-          PY
+              raise SystemExit(f"Invalid tag version {version}")
+          metadata = json.loads(subprocess.check_output([
+              "cargo", "metadata", "--no-deps", "--format-version", "1", "--locked"
+          ]))
+          packages = {p["name"]: p for p in metadata["packages"] if p["publish"] != []}
+          for name, package in packages.items():
+              if package["version"] != version:
+                  raise SystemExit(f"{name} version does not match {version}")
+              for dep in package["dependencies"]:
+                  if dep.get("path") and dep["name"] in packages and dep["kind"] != "dev":
+                      if dep["req"] not in ("^" + version, "=" + version):
+                          raise SystemExit(f"Check {name} dependency {dep['name']} {dep['req']}")
 
   test:
-    name: Test before publish
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     needs: validate
+    timeout-minutes: 35
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-
-      - name: Install cargo-nextest
-        uses: taiki-e/install-action@nextest
-
-      - name: Cache dependencies
-        uses: Swatinem/rust-cache@v2
-
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-
-      - name: Clippy (workspace defaults)
-        run: cargo clippy --workspace --all-targets -- -D warnings -A clippy::collapsible_if
-
-      - name: Test (workspace defaults)
-        run: cargo nextest run --workspace
-
-      - name: Cargo package (unity-asset-core)
-        run: cargo package -p unity-asset-core
-      # NOTE: We intentionally do not run `cargo package` for crates that depend on
-      # other workspace crates that haven't been published for this tag yet.
+      - uses: taiki-e/install-action@nextest
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Test the workspace and optional codecs
+        run: |
+          cargo nextest run --workspace --locked
+          cargo nextest run -p unity-asset-decode --all-features --locked
+          cargo nextest run -p unity-asset-cli --features decode --locked
+      - run: cargo package -p unity-asset-core --locked
 
   publish:
-    name: Publish to crates.io
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     needs: test
+    timeout-minutes: 45
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache dependencies
-        uses: Swatinem/rust-cache@v2
-
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
       - name: Publish unity-asset-core
-        run: cargo publish -p unity-asset-core --token "${{ secrets.CARGO_REGISTRY_TOKEN }}"
-
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: cargo publish -p unity-asset-core --locked
       - name: Publish unity-asset-yaml
-        run: |
-          for i in 1 2 3 4 5 6 7 8 9 10; do
-            if cargo publish -p unity-asset-yaml --token "${{ secrets.CARGO_REGISTRY_TOKEN }}"; then
-              exit 0
-            fi
-            echo "unity-asset-yaml publish failed (attempt $i), waiting for crates.io index..."
-            sleep 30
-          done
-          exit 1
-
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: cargo publish -p unity-asset-yaml --locked
       - name: Publish unity-asset-binary
-        run: |
-          for i in 1 2 3 4 5 6 7 8 9 10; do
-            if cargo publish -p unity-asset-binary --token "${{ secrets.CARGO_REGISTRY_TOKEN }}"; then
-              exit 0
-            fi
-            echo "unity-asset-binary publish failed (attempt $i), waiting for crates.io index..."
-            sleep 30
-          done
-          exit 1
-
-      - name: Publish unity-asset-search-core
-        run: |
-          for i in 1 2 3 4 5 6 7 8 9 10; do
-            if cargo publish -p unity-asset-search-core --token "${{ secrets.CARGO_REGISTRY_TOKEN }}"; then
-              exit 0
-            fi
-            echo "unity-asset-search-core publish failed (attempt $i), waiting for crates.io index..."
-            sleep 30
-          done
-          exit 1
-
-      - name: Publish unity-asset-search-index
-        run: |
-          for i in 1 2 3 4 5 6 7 8 9 10; do
-            if cargo publish -p unity-asset-search-index --token "${{ secrets.CARGO_REGISTRY_TOKEN }}"; then
-              exit 0
-            fi
-            echo "unity-asset-search-index publish failed (attempt $i), waiting for crates.io index..."
-            sleep 30
-          done
-          exit 1
-
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: cargo publish -p unity-asset-binary --locked
       - name: Publish unity-asset-decode
-        run: |
-          for i in 1 2 3 4 5 6 7 8 9 10; do
-            if cargo publish -p unity-asset-decode --token "${{ secrets.CARGO_REGISTRY_TOKEN }}"; then
-              exit 0
-            fi
-            echo "unity-asset-decode publish failed (attempt $i), waiting for crates.io index..."
-            sleep 30
-          done
-          exit 1
-
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: cargo publish -p unity-asset-decode --locked
       - name: Publish unity-asset
-        run: |
-          for i in 1 2 3 4 5 6 7 8 9 10; do
-            if cargo publish -p unity-asset --token "${{ secrets.CARGO_REGISTRY_TOKEN }}"; then
-              exit 0
-            fi
-            echo "unity-asset publish failed (attempt $i), waiting for crates.io index..."
-            sleep 30
-          done
-          exit 1
-
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: cargo publish -p unity-asset --locked
       - name: Publish unity-asset-cli
-        run: |
-          for i in 1 2 3 4 5 6 7 8 9 10; do
-            if cargo publish -p unity-asset-cli --token "${{ secrets.CARGO_REGISTRY_TOKEN }}"; then
-              exit 0
-            fi
-            echo "unity-asset-cli publish failed (attempt $i), waiting for crates.io index..."
-            sleep 30
-          done
-          exit 1
-
-      - name: Publish unity-asset-search-daemon
-        run: |
-          for i in 1 2 3 4 5 6 7 8 9 10; do
-            if cargo publish -p unity-asset-search-daemon --token "${{ secrets.CARGO_REGISTRY_TOKEN }}"; then
-              exit 0
-            fi
-            echo "unity-asset-search-daemon publish failed (attempt $i), waiting for crates.io index..."
-            sleep 30
-          done
-          exit 1
-
-      - name: Publish unity-asset-search-cli
-        run: |
-          for i in 1 2 3 4 5 6 7 8 9 10; do
-            if cargo publish -p unity-asset-search-cli --token "${{ secrets.CARGO_REGISTRY_TOKEN }}"; then
-              exit 0
-            fi
-            echo "unity-asset-search-cli publish failed (attempt $i), waiting for crates.io index..."
-            sleep 30
-          done
-          exit 1
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: cargo publish -p unity-asset-cli --locked
 
   dist:
     name: Build release binaries (cargo-dist)
     needs: test
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             targets: x86_64-unknown-linux-musl
-          - os: windows-latest
+          - os: windows-2025
             targets: x86_64-pc-windows-msvc
-          - os: macos-latest
+          - os: macos-15
             targets: aarch64-apple-darwin,x86_64-apple-darwin
     steps:
       - name: Checkout
@@ -268,9 +116,6 @@ jobs:
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache dependencies
-        uses: Swatinem/rust-cache@v2
 
       - name: Install cargo-dist
         shell: bash
@@ -282,7 +127,7 @@ jobs:
       - name: Install Linux musl tools
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update
           sudo apt-get install -y musl-tools
           rustup target add x86_64-unknown-linux-musl
 
@@ -307,8 +152,9 @@ jobs:
 
   github-release:
     name: Create GitHub release
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     needs: [publish, dist]
+    timeout-minutes: 15
     permissions:
       contents: write
     steps:
