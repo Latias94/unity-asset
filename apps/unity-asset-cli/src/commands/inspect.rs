@@ -1,4 +1,7 @@
-use super::registry::{Resolver, environment};
+use super::{
+    registry::{Resolver, environment},
+    write_json_stdout, write_stdout,
+};
 use crate::cli::{Inspect, Kind, List};
 use anyhow::{Context, Result, ensure};
 use serde_json::json;
@@ -57,17 +60,17 @@ pub fn list(args: List, resolver: Resolver) -> Result<()> {
                 if args.json {
                     rows.push(json!({"key":key,"path_id":o.path_id,"class_id":cid,"class":class,"name":name,"size":o.bytes.len()}))
                 } else {
-                    println!(
-                        "{} {class}({cid}) {} key={key}",
+                    write_stdout(format!(
+                        "{} {class}({cid}) {} key={key}\n",
                         o.path_id,
                         name.unwrap_or_default()
-                    )
+                    ))?;
                 }
             }
         }
     }
     if args.json {
-        println!("{}", json!(rows))
+        write_json_stdout(&rows)?;
     }
     Ok(())
 }
@@ -87,16 +90,16 @@ pub fn find(input: &Path, pattern: &str, json: bool, resolver: Resolver) -> Resu
         if json {
             rows.push(json!({"path":m.path,"key":asset,"preload":preload}))
         } else {
-            println!(
-                "{} key={} preload={}",
+            write_stdout(format!(
+                "{} key={} preload={}\n",
                 m.path,
                 asset.as_deref().unwrap_or("unresolved"),
                 preload.join(",")
-            )
+            ))?;
         }
     }
     if json {
-        println!("{}", json!(rows))
+        write_json_stdout(&rows)?;
     }
     Ok(())
 }
@@ -135,17 +138,15 @@ pub fn inspect(args: Inspect, resolver: Resolver) -> Result<()> {
     };
     let props = class.properties();
     if args.json {
-        println!(
-            "{}",
-            json!({"key":env.locator(id)?.to_string(),"path_id":id.path_id(),"class_id":class.class_id,"class":class.class_name,"coverage":coverage,"properties":props})
+        write_json_stdout(
+            &json!({"key":env.locator(id)?.to_string(),"path_id":id.path_id(),"class_id":class.class_id,"class":class.class_name,"coverage":coverage,"properties":props}),
         )
     } else {
-        println!(
-            "{} {} ({coverage})\n{}",
+        write_stdout(format!(
+            "{} {} ({coverage})\n{}\n",
             id.path_id(),
             class.class_name,
             serde_json::to_string_pretty(props)?
-        )
+        ))
     }
-    Ok(())
 }

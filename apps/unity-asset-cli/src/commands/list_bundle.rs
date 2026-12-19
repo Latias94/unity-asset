@@ -1,3 +1,4 @@
+use super::{write_json_stdout, write_stdout};
 use anyhow::Result;
 use serde_json::json;
 use std::{fs, path::Path};
@@ -15,14 +16,14 @@ pub fn run(path: &Path, json: bool, limits: unity_asset_binary::BundleLimits) ->
         if json {
             rows.push(json!({"index":i,"name":n.name,"kind":kind,"flags":n.flags,"offset":n.offset,"size":n.size}))
         } else {
-            println!(
-                "[{i}] {} flags={} offset={} size={} kind={kind}",
+            write_stdout(format!(
+                "[{i}] {} flags={} offset={} size={} kind={kind}\n",
                 n.name, n.flags, n.offset, n.size
-            )
+            ))?;
         }
     }
     if json {
-        println!("{}", json!(rows))
+        write_json_stdout(&rows)?;
     }
     Ok(())
 }

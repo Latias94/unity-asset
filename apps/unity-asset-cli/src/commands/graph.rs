@@ -1,35 +1,63 @@
 use super::{
     inspect::unique,
     registry::{Resolver, environment},
+    write_json_stdout, write_stdout,
 };
 use crate::cli::{Graph, GraphFormat};
 use anyhow::{Result, ensure};
 use serde_json::json;
-use std::fs;
-use unity_asset::{ObjectGraph, ObjectView};
+use std::fmt::Write;
+use unity_asset::{ObjectGraph, ObjectView, ReferenceReport, TraversalLimits, atomic_write};
 
 pub fn run(args: Graph, binary: bool, resolver: Resolver) -> Result<()> {
     let env = environment(args.input.path(), resolver)?;
     let view = env.snapshot();
-    let mut graph = if binary {
-        ObjectGraph::binary(&view)?
+    let (mut graph, diagnostics) = if args.diagnostics {
+        let report = if binary {
+            ReferenceReport::binary(&view)?
+        } else {
+            ReferenceReport::project(&view)?
+        };
+        (report.graph, Some((report.counts, report.issues)))
+    } else if binary {
+        (ObjectGraph::binary(&view)?, None)
     } else {
-        env.build_graph()?
+        (env.build_graph()?, None)
     };
+    let mut traversal = None;
     if let Some(n) = args.path_id {
         let root = unique(&env, n)?;
+        ensure!(
+            graph.nodes().any(|id| *id == root),
+            "object absent from graph"
+        );
         let mut sub = ObjectGraph::new();
-        let reachable = graph.closure(&root);
-        ensure!(!reachable.is_empty(), "object absent from graph");
-        for id in reachable {
+        let reachable = graph.closure_with_limits(
+            &root,
+            TraversalLimits {
+                max_depth: args.max_depth,
+                max_nodes: args.max_nodes,
+                ..Default::default()
+            },
+        );
+        if args.max_depth.is_some() || args.max_nodes.is_some() {
+            traversal = Some((
+                reachable.truncated,
+                reachable.limit,
+                reachable.edges_examined,
+            ));
+        }
+        for &id in &reachable.nodes {
             sub.add_node(id);
             for &(target, edge) in graph.outgoing(&id) {
-                sub.add_edge(id, target, edge)
+                if reachable.nodes.contains(&target) {
+                    sub.add_edge(id, target, edge);
+                }
             }
         }
         graph = sub;
     }
-    let text = match args.format {
+    let mut text = match args.format {
         GraphFormat::Dot => graph.to_dot(),
         GraphFormat::Summary => {
             let edges: usize = graph.nodes().map(|n| graph.outgoing(n).len()).sum();
@@ -66,13 +94,44 @@ pub fn run(args: Graph, binary: bool, resolver: Resolver) -> Result<()> {
                     edges.push(json!({"from":id,"to":target,"reference":format!("{reference:?}")}))
                 }
             }
-            json!({"nodes":nodes,"edges":edges,"cycles":graph.cycles()}).to_string()
+            let mut document = json!({"nodes":nodes,"edges":edges,"cycles":graph.cycles()});
+            if let Some((truncated, limit, edges_examined)) = traversal {
+                document["traversal"] =
+                    json!({"truncated":truncated,"limit":limit,"edges_examined":edges_examined});
+            }
+            if let Some((counts, issues)) = diagnostics {
+                document["diagnostics"] = json!({"counts":counts,"issues":issues});
+            }
+            return match args.output {
+                Some(path) => Ok(atomic_write(&path, &serde_json::to_vec(&document)?)?),
+                None => write_json_stdout(&document),
+            };
         }
     };
-    if let Some(path) = args.output {
-        fs::write(path, text)?
+    let prefix = if matches!(args.format, GraphFormat::Dot) {
+        "// "
     } else {
-        println!("{text}")
+        ""
+    };
+    if let Some((truncated, limit, edges_examined)) = traversal {
+        writeln!(
+            text,
+            "{prefix}truncated={truncated} limit={limit:?} edges_examined={edges_examined}"
+        )?;
     }
-    Ok(())
+    if let Some((counts, issues)) = diagnostics {
+        writeln!(text, "{prefix}input references: {counts:?}")?;
+        for issue in issues {
+            writeln!(
+                text,
+                "{prefix}{:?} -> {:?}: {:?}",
+                issue.from, issue.reference, issue.resolution
+            )?;
+        }
+    }
+    if let Some(path) = args.output {
+        Ok(atomic_write(&path, text.as_bytes())?)
+    } else {
+        write_stdout(text)
+    }
 }

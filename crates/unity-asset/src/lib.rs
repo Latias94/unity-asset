@@ -30,10 +30,13 @@ use UnityAssetError as Error;
 #[cfg(feature = "write")]
 pub use edit::{ChangeSet, EditSession};
 pub use environment::Environment;
-pub use graph::{ObjectGraph, Reference, ReferenceGraph};
+pub use graph::{
+    ObjectGraph, Reference, ReferenceCounts, ReferenceGraph, ReferenceIssue, ReferenceReport,
+    Resolution, TraversalLimit, TraversalLimits, TraversalResult,
+};
 pub use ids::*;
 pub use project::{AssetPath, AssetRecord, FileKind, ProjectIndex};
 #[cfg(feature = "write")]
-pub use save::{SavePlan, SaveTarget};
+pub use save::{SaveFailure, SavePhase, SavePlan, SaveTarget, atomic_write};
 pub use store::{DocumentStore, Source, SourceStore};
 pub use view::{ContainerMatch, ObjectView, OverlayView, SnapshotView};

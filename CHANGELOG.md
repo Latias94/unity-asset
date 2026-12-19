@@ -7,90 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.3.0] - 2026-01-27
+## [0.3.0] - 2026-12-19
 
-### Highlights
-- Better “UnityPy-style” discovery and export workflows:
-  - AssetBundle `m_Container` discovery supports glob patterns (`*`, `?`) and case-insensitive matching.
-  - Environment-wide dependency graph for SerializedFiles (TypeTree + PPtr scan), with best-effort external resolution.
-- Search stack is ready for downstream use:
-  - `unity-asset-search-core` / `unity-asset-search-index` (library crates)
-  - `unity-asset-search-daemon` / `unity-asset-search-cli` (tools)
+### Architecture
+- Rebuilt the SDK around a synchronous, runtime-agnostic `Environment`. The search product lives in its own `tools/search` workspace, keeping web, index, and watcher dependencies out of the SDK.
+- Parse Unity YAML with `granit-parser` spans. Preserve untouched documents byte-for-byte, including headers, comments, line endings, and stripped objects; patch edited fields in place.
+- Use one compiled TypeTree traversal for decoding, skipping, scanning PPtrs, and encoding. Preserve signed 64-bit object IDs and every bundle directory entry, including streamed resources. Memory mapping requires an explicit unsafe opt-in.
+- Read pending edits through `EditSession` overlays. `SavePlan` stages before replacing, rechecks source and destination state, rejects ambiguous in-place targets, and reports which files were committed if a later phase fails.
 
-### Added
-- Glob matching for AssetBundle `m_Container` discovery (`*`, `?`) and CLI support for glob patterns.
-- `unity-asset-cli stats` to print parsing stats (bundle signature + SerializedFile version/unity/metadata counts) for loaded sources, with an optional `--summary` aggregation mode.
-- `unity-asset-cli stats-pathid` to summarize `path_id` sign/min/max distributions for binary objects (useful for UnityCN/Tuanjie investigations).
-- Dependency graph extraction for SerializedFiles (TypeTree + PPtr scan) in `MetadataExtractor`.
-- Environment-wide dependency graph builder (best-effort external resolution via `.meta` GUID cache and bundle name heuristics).
-- Environment-wide unified object graph (`Environment::build_object_graph`) across YAML + binary sources (best-effort GUID/fileID resolution).
-- YAML UI edit helpers (best-effort):
-  - Button: set `m_Interactable`, clear/append persistent `onClick` calls (`m_OnClick.m_PersistentCalls.m_Calls`).
-  - Canvas: render mode, pixel perfect, sorting flags (overlay-focused).
-  - CanvasScaler: scale mode + reference resolution (screen-size workflow).
-  - LayoutGroup: padding/alignment/spacing + common child layout toggles.
-  - Toggle: set `m_IsOn`/`m_Interactable` and append persistent `onValueChanged` calls.
-  - Slider: set value/min/max/wholeNumbers/interactable and append persistent `onValueChanged` calls.
-  - Dropdown: set `m_Value`/`m_Interactable` and append persistent `onValueChanged` calls.
-  - InputField: set `m_Text`/`m_Interactable` and append persistent `onValueChanged`/`onEndEdit` calls.
-  - TMP_InputField: set `m_Text`/`m_Interactable` and append persistent `onValueChanged`/`onEndEdit` calls.
-  - ScrollRect: set content/viewport refs, axis toggles, normalized position/velocity, and append persistent `onValueChanged` calls.
-  - CanvasGroup: set alpha/interactable/raycast flags.
-  - ContentSizeFitter: set horizontal/vertical fit modes.
-  - LayoutElement: set sizes + ignoreLayout + layout priority.
-  - ToggleGroup: set allowSwitchOff.
-  - Scrollbar: set value/size/steps/interactable and append persistent `onValueChanged` calls.
-- Additional binary typed helpers (UnityPy-like ergonomics):
-  - GameObject: set name (`m_Name`/`name`) and active (`m_IsActive`).
-  - Transform: set local position/rotation/scale.
-  - RectTransform: set anchored position/size/anchors/pivot/offsets (best-effort).
-  - SpriteRenderer: set `m_Sprite` (PPtr).
-  - Sprite: set `m_RD.texture` / `m_RD.alphaTexture` (PPtr).
-  - SpriteAtlas: set `m_RenderDataMap[*].texture` / `m_RenderDataMap[*].alphaTexture` (PPtr).
-- `EnvironmentEditSession::save_binary_object_class` to support a UnityPy `Object.save()`-style workflow for binary edits.
-- Legacy bundle repacking (UnityPy parity):
-  - `BundleWriter` now supports saving `UnityWeb` / `UnityRaw` bundles (versions `<= 3`).
-- Directory-wide `.meta` GUID indexing (`Environment::index_meta_guids_in_directory`) for higher external resolution hit rates without loading every asset file.
-- `Environment::set_type_tree_registry_from_paths` to load `.tpk`/`.json` TypeTree registries (best-effort parsing for stripped assets).
-- External workflow to generate MonoBehaviour/script TypeTrees via UnityPy + TypeTreeGeneratorAPI:
-  - `scripts/export_unitypy_script_typetrees.py` exports a JSON TypeTree registry (`schema: 2`) keyed by `script_id` (Hash128).
-  - `docs/SCRIPT_TYPETREES.md` documents export + Rust-side loading.
-  - Opt-in E2E test wires the exporter into Rust parsing to validate stripped MonoBehaviour parsing.
-- `Environment::load_project` to scan a Unity project root with ignore support and fast binary sniffing (and without loading `.meta` documents by default).
-- Graph helpers for analysis and incremental rebuild:
-  - `roots` / `leaves` / `cycles` helpers for quick inspection.
-  - Rebuild a single source subgraph (`build_dependency_graph_for_source`).
-  - Incremental invalidation when reloading sources (`invalidate_dependency_scan_cache_for_source`).
-- Search indexing can optionally include AssetBundle `m_Container` asset paths as `kind=BundleContainer` for Everything-style discovery.
-- Search daemon flags for container indexing and ignore control (`--search-everything`, `--index-bundle-container-entries`, `--no-gitignore`, `--no-ignore-files`).
-- Search daemon `/v1/status` reports best-effort reindex progress (operation + phases + counters) for in-editor UX.
-- Search daemon `/v1/reindex` supports `wait=false` to start long reindex jobs asynchronously (recommended for GUI clients).
-- Experimental Unity Editor plugin (Asset Hero, UPM package `com.frankorz.asset-hero`, currently in `repo-ref/` only) to start the daemon and provide in-editor search + find references (Unity 2022.3+, UI Toolkit).
-- Release automation via `cargo-dist` to ship multi-platform binaries alongside GitHub Releases.
-- A manual GitHub Actions workflow to backfill missing dist assets for an existing tag (repair path).
+### UnityPy v1.26.0+ Parity
+- Resolve stripped schemas from the embedded TPK or generate Managed and IL2CPP script TypeTrees in Rust. Read UnityCN bundles and access 389 generated typed classes with typed pointers.
+- Decode 76/76 Unity `TextureFormat` variants, including Switch deswizzling and Xbox byte-order handling. Encode 26 compressed formats in pure Rust alongside raw texture formats.
+- Export tight-packed sprites, `CompressedMesh` geometry, ShaderLab, font data, and `VideoClip` streams. Export `MeshRenderer` geometry with OBJ, MTL, and referenced textures, and decode FSB5 Vorbis in pure Rust.
 
-### Changed
-- Bundle search/filter helpers now align better with UnityPy-style discovery semantics:
-  - `BundleLoader::find_assets_by_name` matches embedded asset names instead of bundle path strings.
-  - `BundleLoader::find_assets_by_type` and `BundleProcessor::extract_assets_by_type` filter by actual object presence.
+### SDK and CLI
+- Report null, unloaded, missing, ambiguous, and invalid references separately from resolved edges. Traverse dependencies in either direction with depth, node, and edge limits.
+- Inspect graph diagnostics and bound rooted CLI graph output with `--max-depth` or `--max-nodes`. Graph files are replaced atomically and stdout write failures, including broken pipes, return errors instead of panicking.
 
-### Fixed
-- Metadata reporting:
-  - Populate `file_info.compression_type` when extracting from bundles.
-  - Fill `ObjectSummary.dependencies` from scanned internal references when enabled.
-- YAML serializer: avoid emitting `{...}` placeholders for complex objects when they appear as items in block arrays.
-- Unity version parser: accept UnityCN/Tuanjie suffix forms (e.g. `2022.3.48t6`, `2022.3.48f1c1`) and ignore revision suffixes in parentheses.
-- TypeTree writer: preserve rare unnamed child fields by copying their original byte slices during object rewrites.
-- TypeTree writer: normalize `PPtr<>` inputs (`m_FileID/m_PathID` vs `fileID/pathID`, `Null` -> zero pointer).
-- TypeTree writer: support legacy `version==2` TypeTree dump by writing `m_VariableCount` (best-effort).
-- SerializedFile (legacy): parse and save `version < 9` layout by seeking metadata at end-of-file (endian boolean prefix) and emitting a compatible save layout.
-- BundleFile (legacy): parse `UnityWeb` / `UnityRaw` bundles using UnityPy `read_web_raw` header layout and directory offsets (fixes extraction/load semantics for UnityWeb).
-- BundleFile (UnityFS): strip encryption flags on save (UnityPy parity; encryption is not re-applied).
-- More robust external reference resolution by canonicalizing filesystem paths when loading and indexing `.meta` GUIDs.
-- Preserve AssetBundle `m_Container` entries with null PPtr (`m_PathID=0`) as unresolved paths instead of dropping them.
-
-### Breaking Changes
-- None intended. As a reminder, in the 0.x series breaking changes may occur between minor versions.
+### Releases
+- Verify all six packaged crates in isolation before publishing via crates.io OIDC Trusted Publishing. Wait for crates.io index visibility between dependent publishes.
+- Check the pinned cargo-dist installer and the four platform archives, publish a unified `SHA256SUMS`, and attest build provenance. Manual asset rebuilds use the commit resolved from the release tag.
 
 ## [0.2.0] - 2025-12-26
 

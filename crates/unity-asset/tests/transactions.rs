@@ -128,6 +128,71 @@ fn overlay_composes_and_resolves_new_external_then_saves_twice() -> Result<()> {
     Ok(())
 }
 #[test]
+fn binary_reference_diagnostics_distinguish_invalid_missing_unloaded_and_ambiguous() -> Result<()> {
+    let mut env = Environment::new();
+    let source = env.load_bytes("main.assets", opaque())?;
+    env.load_bytes("left/dep.assets", opaque())?;
+    env.load_bytes("right/dep.assets", opaque())?;
+    env.set_schema_resolver(Some(Arc::new(Resolver(SchemaCoverage::Complete))));
+    let id = ObjectId::Binary {
+        source,
+        file_index: 0,
+        path_id: PathId(-42),
+    };
+    let mut edit = env.edit();
+    let same_name = edit.add_external(
+        id,
+        FileIdentifier {
+            path: "dep.assets".into(),
+            ..Default::default()
+        },
+    )?;
+    let unloaded = edit.add_external(
+        id,
+        FileIdentifier {
+            path: "unloaded.assets".into(),
+            ..Default::default()
+        },
+    )?;
+    let duplicate = PPtr::new(same_name, -42);
+    edit.set_path(id, "link", duplicate.to_unity_value())?;
+    let view = edit.view();
+    for (pointer, expected) in [
+        (PPtr::new(unloaded, 0), Resolution::Null),
+        (PPtr::new(unloaded, -42), Resolution::Unloaded),
+        (PPtr::new(same_name, -41), Resolution::Missing),
+        (PPtr::new(-1, -42), Resolution::Invalid),
+        (PPtr::new(unloaded + 1, -42), Resolution::Invalid),
+        (PPtr::new(0, -42), Resolution::Resolved(id)),
+        (duplicate, Resolution::Ambiguous),
+    ] {
+        assert_eq!(view.resolve_pptr_detailed(id, pointer)?, expected);
+    }
+    assert!(matches!(
+        ObjectGraph::binary(&view),
+        Err(UnityAssetError::Conflict(_))
+    ));
+    let report = ReferenceReport::binary(&view)?;
+    assert_eq!(
+        report.counts,
+        ReferenceCounts {
+            ambiguous: 1,
+            null: 2,
+            ..Default::default()
+        }
+    );
+    assert_eq!(
+        report.issues,
+        [ReferenceIssue {
+            from: id,
+            reference: Reference::Binary(duplicate),
+            resolution: Resolution::Ambiguous
+        }]
+    );
+    assert!(report.graph.outgoing(&id).is_empty());
+    Ok(())
+}
+#[test]
 fn export_disallows_collisions_and_preserves_project_relative_paths() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut env = Environment::new();
@@ -436,7 +501,7 @@ fn export_rejects_file_directory_prefixes_and_normalizes_missing_paths() -> Resu
 }
 
 #[test]
-fn batch_stages_every_file_and_reports_partial_replacement() -> Result<()> {
+fn batch_rejects_destination_drift_before_replacement() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let project = dir.path().join("project");
     let out = dir.path().join("out");
@@ -452,7 +517,7 @@ fn batch_stages_every_file_and_reports_partial_replacement() -> Result<()> {
     for id in env.objects()? {
         edit.set_path(id, "m_Name", "New")?;
     }
-    let plan = env.plan_save(edit.changes(), SaveTarget::ExportDir(out.clone()))?;
+    let mut plan = env.plan_save(edit.changes(), SaveTarget::ExportDir(out.clone()))?;
     fs::create_dir(&out)?;
     let first = out.join("a.asset");
     fs::write(&first, "unchanged")?;
@@ -462,14 +527,12 @@ fn batch_stages_every_file_and_reports_partial_replacement() -> Result<()> {
     assert_eq!(fs::read_dir(&out)?.count(), 2);
     fs::remove_file(out.join("b"))?;
     fs::create_dir_all(out.join("b/last.asset"))?;
-    let message = plan.write().unwrap_err().to_string();
-    assert!(
-        message.contains("a.asset")
-            && message.contains("last.asset")
-            && message.contains("already committed"),
-        "{message}"
-    );
-    assert_eq!(fs::read(&first)?, plan.bytes(&first).unwrap());
+    let failure = plan.commit_detailed(&mut Environment::new()).unwrap_err();
+    assert_eq!(failure.phase, SavePhase::Revalidate);
+    assert_eq!(failure.failed.as_ref(), Some(&first));
+    assert!(failure.committed.is_empty());
+    assert_eq!(failure.pending, [out.join("b/last.asset")]);
+    assert_eq!(fs::read(&first)?, b"unchanged");
     assert_eq!(fs::read_dir(out.join("b"))?.count(), 1);
     Ok(())
 }

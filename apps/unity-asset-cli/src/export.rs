@@ -187,13 +187,18 @@ struct Batch<'a> {
 }
 impl Batch<'_> {
     fn hash(&self, path: &Path) -> Result<String> {
-        if let Some(hash) = self.hashes.lock().unwrap().get(path) {
+        if let Some(hash) = self
+            .hashes
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(path)
+        {
             return Ok(hash.clone());
         }
         let hash = fingerprint(path)?;
         self.hashes
             .lock()
-            .unwrap()
+            .unwrap_or_else(|error| error.into_inner())
             .insert(path.into(), hash.clone());
         Ok(hash)
     }
@@ -604,7 +609,7 @@ pub fn run(args: Export, jobs: usize, resolver: Resolver, registries: &[PathBuf]
         writeln!(records)?;
     }
     if args.dry_run {
-        std::io::stdout().write_all(&records)?;
+        crate::commands::write_stdout(&records)?;
     } else {
         publish::single(&manifest, &records, true)?;
     }

@@ -77,6 +77,7 @@ pub enum Command {
     /// Show outgoing dependencies, optionally rooted at one path ID.
     Deps(Graph),
     /// Build a reference graph including editor YAML.
+    #[command(visible_alias = "graph")]
     ProjectGraph(Graph),
     /// Summarize container headers and serialized file versions.
     Stats(Stats),
@@ -171,6 +172,15 @@ pub struct Graph {
     pub format: GraphFormat,
     #[arg(long, allow_negative_numbers = true)]
     pub path_id: Option<i64>,
+    /// Report reference resolution counts and unresolved references for the input.
+    #[arg(long)]
+    pub diagnostics: bool,
+    /// Limit traversal to this distance from --path-id (the root is at depth zero).
+    #[arg(long, requires = "path_id")]
+    pub max_depth: Option<usize>,
+    /// Limit traversal to this many nodes, including the root.
+    #[arg(long, requires = "path_id")]
+    pub max_nodes: Option<usize>,
     #[arg(short, long)]
     pub output: Option<PathBuf>,
 }

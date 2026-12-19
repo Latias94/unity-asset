@@ -60,40 +60,9 @@ jobs:
         run: |
           cargo nextest run --workspace --locked
           cargo nextest run -p unity-asset-decode --all-features --locked
-          cargo nextest run -p unity-asset-cli --features decode --locked
-      - run: cargo package -p unity-asset-core --locked
-
-  publish:
-    runs-on: ubuntu-24.04
-    needs: test
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Publish unity-asset-core
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        run: cargo publish -p unity-asset-core --locked
-      - name: Publish unity-asset-yaml
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        run: cargo publish -p unity-asset-yaml --locked
-      - name: Publish unity-asset-binary
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        run: cargo publish -p unity-asset-binary --locked
-      - name: Publish unity-asset-decode
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        run: cargo publish -p unity-asset-decode --locked
-      - name: Publish unity-asset
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        run: cargo publish -p unity-asset --locked
-      - name: Publish unity-asset-cli
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        run: cargo publish -p unity-asset-cli --locked
+          cargo nextest run -p unity-asset --all-features --locked
+          cargo nextest run -p unity-asset-cli --all-features --locked
+      - run: python scripts/verify_workspace_packages.py
 
   dist:
     name: Build release binaries (cargo-dist)
@@ -117,18 +86,15 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Install cargo-dist
+      - name: Install verified cargo-dist
         shell: bash
-        run: |
-          curl --proto '=https' --tlsv1.2 -LsSf \
-            https://github.com/axodotdev/cargo-dist/releases/download/v0.30.3/cargo-dist-installer.sh \
-            | sh
+        run: python scripts/install_cargo_dist.py
 
       - name: Install Linux musl tools
         if: runner.os == 'Linux'
         run: |
           sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update
-          sudo apt-get install -y musl-tools
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y musl-tools
           rustup target add x86_64-unknown-linux-musl
 
       - name: Install macOS targets
@@ -138,22 +104,106 @@ jobs:
 
       - name: Build archives
         shell: bash
+        env:
+          DIST_TARGETS: ${{ matrix.targets }}
         run: |
-          IFS=',' read -ra TARGETS <<< "${{ matrix.targets }}"
-          for t in "${TARGETS[@]}"; do
-            cargo dist build --artifacts=local --tag "${{ github.ref_name }}" --target "$t"
+          IFS=',' read -ra TARGETS <<< "$DIST_TARGETS"
+          for target in "${TARGETS[@]}"; do
+            cargo dist build --artifacts=local --tag "$GITHUB_REF_NAME" --target "$target"
           done
 
       - name: Upload dist artifacts
         uses: actions/upload-artifact@v4
         with:
           name: dist-${{ matrix.os }}
-          path: target/distrib/
+          path: |
+            target/distrib/*.tar.xz
+            target/distrib/*.zip
+            target/distrib/*.sha256
+          if-no-files-found: error
+
+  assemble-and-attest:
+    needs: dist
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          path: dist-artifacts
+          merge-multiple: false
+      - name: Verify archives and assemble release bundle
+        run: python scripts/assemble_release_assets.py dist-artifacts release-bundle
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: release-bundle/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle
+          path: release-bundle/
+          if-no-files-found: error
+
+  publish:
+    runs-on: ubuntu-24.04
+    needs: [test, assemble-and-attest]
+    timeout-minutes: 45
+    environment: crates-io-production
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: rust-lang/crates-io-auth-action@v1
+        id: auth
+      - name: Publish unity-asset-core
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: cargo publish -p unity-asset-core --locked
+      - name: Wait for unity-asset-core
+        run: python scripts/wait_for_crates_io.py unity-asset-core
+      - name: Publish unity-asset-yaml
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: cargo publish -p unity-asset-yaml --locked
+      - name: Wait for unity-asset-yaml
+        run: python scripts/wait_for_crates_io.py unity-asset-yaml
+      - name: Publish unity-asset-binary
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: cargo publish -p unity-asset-binary --locked
+      - name: Wait for unity-asset-binary
+        run: python scripts/wait_for_crates_io.py unity-asset-binary
+      - name: Publish unity-asset-decode
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: cargo publish -p unity-asset-decode --locked
+      - name: Wait for unity-asset-decode
+        run: python scripts/wait_for_crates_io.py unity-asset-decode
+      - name: Publish unity-asset
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: cargo publish -p unity-asset --locked
+      - name: Wait for unity-asset
+        run: python scripts/wait_for_crates_io.py unity-asset
+      - name: Publish unity-asset-cli
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: cargo publish -p unity-asset-cli --locked
 
   github-release:
     name: Create GitHub release
     runs-on: ubuntu-24.04
-    needs: [publish, dist]
+    needs: [publish, assemble-and-attest]
     timeout-minutes: 15
     permissions:
       contents: write
@@ -161,22 +211,34 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Extract release notes
-        id: notes
-        uses: ffurrer2/extract-release-notes@v2
-
-      - name: Download dist artifacts
+      - name: Download verified release bundle
         uses: actions/download-artifact@v4
         with:
-          pattern: dist-*
-          path: dist-artifacts
-          merge-multiple: true
+          name: release-bundle
+          path: release-bundle
+
+      - name: Verify downloaded checksums
+        working-directory: release-bundle
+        run: sha256sum --check SHA256SUMS
+
+      - name: Extract release notes
+        shell: python
+        run: |
+          import os, re
+          from pathlib import Path
+
+          version = os.environ["GITHUB_REF_NAME"].removeprefix("v")
+          changelog = Path("CHANGELOG.md").read_text(encoding="utf-8")
+          notes = re.search(rf"^## \[{re.escape(version)}\][^\n]*\n(.*?)(?=^## |\Z)", changelog, re.M | re.S)
+          if not notes or not notes[1].strip():
+              raise SystemExit(f"Missing release notes for {version}")
+          Path("release-notes.md").write_text(notes[1].strip() + "\n", encoding="utf-8")
 
       - name: Create release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.ref_name }}
           name: ${{ github.ref_name }}
-          body: ${{ steps.notes.outputs.release_notes }}
-          files: |
-            dist-artifacts/**
+          body_path: release-notes.md
+          files: release-bundle/*
+          fail_on_unmatched_files: true

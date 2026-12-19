@@ -80,6 +80,64 @@ fn yaml_summary_json_and_strict_flags() {
     );
 }
 #[test]
+fn stdout_broken_pipe_returns_an_error_without_panicking() {
+    let dir = tempdir().unwrap();
+    let input = dir.path().join("scene.prefab");
+    fs::write(&input, PREFAB).unwrap();
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let output = Command::new(env!("CARGO_BIN_EXE_unity-asset"))
+        .arg("parse-yaml")
+        .arg(input)
+        .stdout(writer)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("stdout"), "{stderr}");
+    assert!(!stderr.contains("panicked"), "{stderr}");
+}
+
+#[test]
+fn graph_limits_exclude_omitted_nodes_and_write_diagnostics_to_file() {
+    let dir = tempdir().unwrap();
+    let input = dir.path().join("scene.prefab");
+    let output = dir.path().join("graph.json");
+    fs::write(
+        &input,
+        format!("{PREFAB}  missing: {{fileID: -99}}\r\n  null: {{fileID: 0}}\r\n"),
+    )
+    .unwrap();
+    fs::write(&output, "old contents").unwrap();
+    for (flag, value, limit) in [("--max-depth", "0", "depth"), ("--max-nodes", "1", "nodes")] {
+        let stdout = run(
+            "graph",
+            &input,
+            &[
+                "--format",
+                "json",
+                "--path-id",
+                "2",
+                flag,
+                value,
+                "--diagnostics",
+                "--output",
+                name(&output),
+            ],
+        );
+        assert!(stdout.is_empty());
+        let graph = json(&fs::read_to_string(&output).unwrap());
+        assert_eq!(graph["nodes"].as_array().unwrap().len(), 1);
+        assert_eq!(graph["nodes"][0]["id"]["Yaml"]["anchor"], 2);
+        assert_eq!(graph["edges"], serde_json::json!([]));
+        assert_eq!(graph["traversal"]["truncated"], true);
+        assert!(graph["traversal"]["limit"].get(limit).is_some());
+        assert_eq!(graph["diagnostics"]["counts"]["resolved"], 1);
+        assert_eq!(graph["diagnostics"]["counts"]["null"], 1);
+        assert_eq!(graph["diagnostics"]["issues"][0]["resolution"], "missing");
+    }
+}
+#[test]
 fn surgical_edit_keeps_crlf_comments_and_stripped_object() {
     let d = tempdir().unwrap();
     let p = d.path().join("a.prefab");

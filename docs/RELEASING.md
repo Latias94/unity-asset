@@ -1,41 +1,33 @@
-# Releasing unity-asset 0.3
+# Releasing unity-asset
 
 ## Prepare the release
 
-1. Set `workspace.package.version` in the root manifest and update the corresponding local dependency requirements. The six packages inherit the workspace version. Refresh the root lockfile and review the changes.
-2. Update `CHANGELOG.md` and the public examples. Check format claims against [workflow coverage](UNITYPY_PARITY.md), including TPK v2, SerializedFile v23/v26, UnityFS v9, UnityWeb v6 and lossless `granit-parser` YAML editing.
-3. Confirm the repository has a `CARGO_REGISTRY_TOKEN` secret with publishing access to the six crates. Check that the release workflow can create GitHub releases.
-4. Merge a green revision. Tag that revision with the exact version, for example `v0.3.0`, and push the tag to start [Release](../.github/workflows/release.yml).
+1. Update `workspace.package.version` and the version requirements for local dependencies. Refresh the root `Cargo.lock`. The six release crates inherit the workspace version.
+2. Update `CHANGELOG.md` with a dated entry for the version, and check format claims against the [UnityPy workflow coverage](UNITYPY_PARITY.md).
+3. In GitHub, create a protected `crates-io-production` environment with required reviewers and restrict deployments to release tags. In crates.io, configure a GitHub Trusted Publisher for each of the six crates: select this repository, `release.yml`, and the `crates-io-production` environment. The workflow obtains a short-lived token from `rust-lang/crates-io-auth-action@v1` via OIDC; it needs no long-lived registry token secret.
+4. Merge a green revision, then push the matching version tag (for example, `v0.3.0`) to start [Release](../.github/workflows/release.yml).
 
 ## Preflight
 
-[CI](../.github/workflows/ci.yml) runs the following checks on pull requests. Its Python preflight compares `cargo metadata --no-deps` with the actual publish commands and checks local dependency order.
+[CI](../.github/workflows/ci.yml) compares the release job's publish steps with Cargo metadata and checks their dependency order. It also tests the standalone search workspace and audits both lockfiles.
 
 ```sh
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo clippy -p unity-asset-binary --no-default-features -- -D warnings
-cargo clippy -p unity-asset-decode --all-features --all-targets -- -D warnings
-cargo clippy -p unity-asset-cli --features decode --all-targets -- -D warnings
-cargo nextest run --workspace
-cargo nextest run -p unity-asset-decode --all-features
-cargo nextest run -p unity-asset-cli --features decode
-cargo build -p unity-asset --examples
-cargo build -p unity-asset-binary --examples
-cargo build -p unity-asset-decode --examples --all-features
-cargo doc --workspace --no-deps
-cargo test --workspace --doc
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo nextest run --workspace --locked
+cargo nextest run -p unity-asset-decode --all-features --locked
+cargo nextest run -p unity-asset --all-features --locked
+cargo nextest run -p unity-asset-cli --all-features --locked
+python scripts/verify_workspace_packages.py
 ```
 
-The `search-workspace` job runs formatting, Clippy and nextest with `--manifest-path tools/search/Cargo.toml`. That workspace has its own lockfile and release cycle.
+The package verifier checks all six `.crate` archives for required resources and notices and excludes samples and fixtures. It unpacks the archives into a temporary workspace, checks all targets with local registry patches pointing at the unpacked crates, and builds a separate minimal SDK consumer with `decode` and `builtin-tpk`. This catches packaging failures before the first crate publishes, without relying on repository sources to satisfy package dependencies.
 
 ## Tag workflow
 
-The workflow validates the resolved versions and dependency requirements against the tag. Formatting, workspace Clippy, all three nextest suites and a core package check gate publication. Cargo publishes in this order, waiting for registry availability between packages.
+1. Validate the tag against the package versions and local dependency requirements. Run the preflight and build the CLI for Linux x86-64 musl, Windows x86-64 MSVC, and both macOS architectures using the SHA-256-verified cargo-dist installer.
+2. Verify each archive against its cargo-dist checksum, generate `SHA256SUMS`, and attest build provenance for the verified bundle. Tests and attestation must pass before registry publication starts.
+3. In `crates-io-production`, publish `unity-asset-core`, `unity-asset-yaml`, `unity-asset-binary`, `unity-asset-decode`, `unity-asset`, and `unity-asset-cli`, in that order. After each of the first five publishes, wait for the exact version to appear in the sparse index before proceeding.
+4. Create the GitHub Release from the tag's changelog entry and the verified bundle. Check the released CLI version and six registry entries. Use `sha256sum --check SHA256SUMS` to check the archives and `gh attestation verify <archive> --repo Latias94/unity-asset` to verify provenance.
 
-1. `unity-asset-core`
-2. `unity-asset-yaml` and `unity-asset-binary`, which includes the binary writers
-3. `unity-asset-decode` and `unity-asset`
-4. `unity-asset-cli`
-
-After tests, cargo-dist builds archives for Linux x86-64 musl, Windows x86-64 MSVC, and macOS on Intel and Apple Silicon. The GitHub release waits for both publication and archive builds. Check the release notes, downloadable archives, CLI version and all six registry entries. The default CLI feature set includes `mmap`. Enable `decode` explicitly when installing from source for media export.
+For a partial failure, check which versions already exist on crates.io before retrying; published versions cannot be replaced. The [manual dist workflow](../.github/workflows/upload-dist-assets.yml) rebuilds assets from the exact commit at an existing release tag and verifies their checksums before uploading. It does not publish crates or create new provenance attestations.

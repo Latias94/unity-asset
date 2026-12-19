@@ -163,10 +163,10 @@ pub fn run(
         total.merge(c?)
     }
     if args.json {
-        println!("{}", serde_json::to_string(&total)?)
+        super::write_json_stdout(&total)?;
     } else {
-        println!(
-            "files={} bundles={} serialized_files={} web_files={} resources={} bundle_versions={:?} serialized_versions={:?}",
+        super::write_stdout(format!(
+            "files={} bundles={} serialized_files={} web_files={} resources={} bundle_versions={:?} serialized_versions={:?}\n",
             total.files,
             total.bundles,
             total.serialized_files,
@@ -174,9 +174,9 @@ pub fn run(
             total.resources,
             total.bundle_versions,
             total.serialized_versions
-        );
+        ))?;
         if let Some(i) = total.path_ids {
-            println!("path_ids={}", serde_json::to_string(&i)?)
+            super::write_stdout(format!("path_ids={}\n", serde_json::to_string(&i)?))?;
         }
     }
     Ok(())
