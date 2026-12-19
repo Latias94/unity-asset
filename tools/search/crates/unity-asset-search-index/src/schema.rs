@@ -74,6 +74,7 @@ pub(crate) fn build_refs_schema() -> Schema {
     builder.add_text_field("source_id", STRING | STORED);
     builder.add_text_field("source_path", STORED);
     builder.add_text_field("source_guid", STORED);
+    // The v4 manifest invalidates older occurrence JSON without changing Tantivy fields.
     builder.add_text_field("occurrences", STORED);
     builder.add_text_field("source_kind", STRING | STORED);
     builder.add_text_field("ref_guid", STRING);

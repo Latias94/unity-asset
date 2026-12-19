@@ -1,6 +1,7 @@
+use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::Json;
@@ -92,11 +93,136 @@ struct Args {
     no_gitignore: bool,
 }
 
-#[derive(Clone)]
 struct AppState {
+    queue: Mutex<ReindexQueue>,
     index: SearchIndex,
     token: String,
     paths: IndexPaths,
+}
+
+#[derive(Debug)]
+enum Work {
+    Paths(BTreeSet<PathBuf>),
+    ScanRoots,
+    Reconcile,
+    Full,
+}
+
+impl Work {
+    fn merge(&mut self, other: Self) {
+        use Work::*;
+        match (&mut *self, other) {
+            (Full, _) | (_, Full) => *self = Full,
+            (Reconcile, _) | (_, Reconcile) => *self = Reconcile,
+            (ScanRoots, _) | (_, ScanRoots) => *self = ScanRoots,
+            (Paths(paths), Paths(more)) => paths.extend(more),
+        }
+    }
+
+    fn run(self, state: &AppState) -> anyhow::Result<()> {
+        let index = &state.index;
+        let paths = &state.paths;
+        match self {
+            Self::Full => index.reindex_full(paths),
+            Self::Reconcile => index.reindex(paths),
+            Self::ScanRoots => {
+                // Resolve cross-root script moves in one generation.
+                index.reindex_changed_paths(paths, &paths.scan_roots)?;
+                index.note_reindex_summary(
+                    "sharded_full_scan_incremental",
+                    Some(paths.scan_roots.len() as u64),
+                )
+            }
+            Self::Paths(changed) => index.reindex_changed_paths(paths, &Vec::from_iter(changed)),
+        }
+    }
+}
+
+type Completion = tokio::sync::oneshot::Sender<Result<(), String>>;
+
+struct Batch {
+    work: Work,
+    waiters: Vec<Completion>,
+    scheduled: bool,
+}
+
+#[derive(Default)]
+struct ReindexQueue {
+    running: bool,
+    pending: Option<Batch>,
+}
+
+impl AppState {
+    fn new(index: SearchIndex, token: String, paths: IndexPaths) -> Arc<Self> {
+        Arc::new(Self {
+            index,
+            token,
+            paths,
+            queue: Mutex::default(),
+        })
+    }
+
+    fn startup(self: &Arc<Self>, no_auto_reindex: bool) {
+        if !no_auto_reindex {
+            self.submit(Work::Reconcile, None);
+        }
+    }
+
+    // Reserve the worker before spawning it. Submission and the transition to
+    // idle share a lock so a request racing completion always has a consumer.
+    fn submit(self: &Arc<Self>, work: Work, waiter: Option<Completion>) -> bool {
+        let mut queue = self.queue.lock().unwrap();
+        if let Some(batch) = &mut queue.pending {
+            batch.work.merge(work);
+            batch.scheduled |= waiter.is_none();
+            batch.waiters.extend(waiter);
+            return false;
+        }
+        let batch = Batch {
+            work,
+            scheduled: waiter.is_none(),
+            waiters: waiter.into_iter().collect(),
+        };
+        if queue.running {
+            queue.pending = Some(batch);
+            return false;
+        }
+        queue.running = true;
+        tokio::spawn(self.clone().drain(batch));
+        true
+    }
+
+    async fn drain(self: Arc<Self>, mut batch: Batch) {
+        let mut retry_delay = Duration::from_secs(1);
+        loop {
+            let state = self.clone();
+            let result = tokio::task::spawn_blocking(move || batch.work.run(&state))
+                .await
+                .unwrap_or_else(|err| Err(err.into()))
+                .map_err(|err| format!("{err:#}"));
+            for waiter in batch.waiters {
+                let _ = waiter.send(result.clone());
+            }
+            if let Err(err) = result
+                && batch.scheduled
+            {
+                eprintln!("scheduled reindex failed: {err}, retrying in {retry_delay:?}");
+                // Preserve dirty state even when no more events arrive. The
+                // index upgrades a failed writer lease to a rebuild on retry.
+                self.submit(Work::Reconcile, None);
+                tokio::time::sleep(retry_delay).await;
+                retry_delay = (retry_delay * 2).min(Duration::from_secs(30));
+            } else {
+                retry_delay = Duration::from_secs(1);
+            }
+            let mut queue = self.queue.lock().unwrap();
+            let Some(next) = queue.pending.take() else {
+                queue.running = false;
+                return;
+            };
+            batch = next;
+        }
+    }
 }
 
 fn validate_listen(addr: SocketAddr, allow_non_loopback: bool) -> anyhow::Result<()> {
@@ -149,31 +275,13 @@ async fn main() -> anyhow::Result<()> {
         !no_gitignore
     );
 
-    let state = AppState {
-        index: index.clone(),
-        token,
-        paths: paths.clone(),
-    };
-
-    if !args.no_auto_reindex {
-        let status = index.status()?;
-        let should_reindex =
-            (status.indexed_docs == 0 && !status.indexing) || index.options_changed();
-        if should_reindex {
-            let state = Arc::new(state.clone());
-            tokio::spawn(async move {
-                if let Err(err) = run_reindex(state, false).await {
-                    eprintln!("initial reindex error: {err:#}");
-                }
-            });
-        }
-    }
+    let state = AppState::new(index, token, paths);
+    state.startup(args.no_auto_reindex);
 
     if args.watch {
-        let state_arc = Arc::new(state.clone());
         let debounce = Duration::from_millis(args.watch_debounce_ms.max(100));
         let full_scan_threshold = args.watch_full_scan_threshold;
-        let watch_state = state_arc.clone();
+        let watch_state = state.clone();
         tokio::spawn(async move {
             if let Err(err) = watch_and_reindex(watch_state, debounce, full_scan_threshold).await {
                 eprintln!("watch error: {err}");
@@ -181,7 +289,7 @@ async fn main() -> anyhow::Result<()> {
         });
 
         if args.watch_reconcile_interval_ms > 0 {
-            let state = state_arc.clone();
+            let state = state.clone();
             let interval = Duration::from_millis(args.watch_reconcile_interval_ms);
             tokio::spawn(async move {
                 reconcile_loop(state, interval).await;
@@ -195,7 +303,7 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn router(state: AppState) -> axum::Router {
+fn router(state: Arc<AppState>) -> axum::Router {
     axum::Router::new()
         .route("/v1/health", get(health))
         .route("/v1/search", get(search))
@@ -204,7 +312,7 @@ fn router(state: AppState) -> axum::Router {
         .route("/v1/references", get(references))
         .route("/v1/reindex", post(reindex))
         .layer(TraceLayer::new_for_http())
-        .with_state(Arc::new(state))
+        .with_state(state)
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -260,7 +368,11 @@ async fn search(
 async fn status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let index = state.index.clone();
     match tokio::task::spawn_blocking(move || index.status()).await {
-        Ok(Ok(resp)) => (StatusCode::OK, Json(resp)).into_response(),
+        Ok(Ok(mut resp)) => {
+            // Include the window before the first progress update and between batches.
+            resp.indexing |= state.queue.lock().unwrap().running;
+            (StatusCode::OK, Json(resp)).into_response()
+        }
         Ok(Err(err)) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": err.to_string() })),
@@ -383,49 +495,32 @@ async fn reindex(
             .into_response();
     };
 
+    let work = if full {
+        Work::Full
+    } else if paths.is_empty() {
+        Work::Reconcile
+    } else {
+        Work::Paths(
+            paths
+                .iter()
+                .map(|p| p.trim())
+                .filter(|p| !p.is_empty())
+                .map(|p| state.paths.project_root.join(p))
+                .collect(),
+        )
+    };
     if !wait {
-        let indexing = state
-            .index
-            .status()
-            .ok()
-            .map(|s| s.indexing)
-            .unwrap_or(false);
-        if indexing {
-            return (
-                StatusCode::ACCEPTED,
-                Json(serde_json::json!({ "ok": true, "started": false, "indexing": true })),
-            )
-                .into_response();
-        }
-
-        let state_clone = state.clone();
-        tokio::spawn(async move {
-            let result = if full {
-                run_reindex(state_clone, true).await
-            } else if paths.is_empty() {
-                run_reindex(state_clone, false).await
-            } else {
-                run_reindex_paths(state_clone, &paths).await
-            };
-            if let Err(err) = result {
-                eprintln!("reindex error: {err}");
-            }
-        });
-
+        let started = state.submit(work, None);
         return (
             StatusCode::ACCEPTED,
-            Json(serde_json::json!({ "ok": true, "started": true, "indexing": true })),
+            Json(serde_json::json!({ "ok": true, "started": started, "indexing": true })),
         )
             .into_response();
     }
 
-    match if full {
-        run_reindex(state, true).await
-    } else if paths.is_empty() {
-        run_reindex(state, false).await
-    } else {
-        run_reindex_paths(state, &paths).await
-    } {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    state.submit(work, Some(tx));
+    match rx.await.unwrap_or_else(|err| Err(err.to_string())) {
         Ok(()) => (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response(),
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -466,23 +561,42 @@ fn persist_pid(index_dir: &std::path::Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn watch_message(event: notify::Event, index_root: &std::path::Path) -> Option<WatchMsg> {
-    if event.kind.is_access() {
-        return None;
+fn watch_message(result: notify::Result<notify::Event>, roots: &IndexPaths) -> Option<WatchMsg> {
+    let event = match result {
+        Ok(event) if event.need_rescan() => {
+            eprintln!("watcher requested a rescan, reconciling all roots");
+            return Some(WatchMsg::rescan());
+        }
+        Err(err) => {
+            eprintln!("watcher error: {err}, reconciling all roots");
+            return Some(WatchMsg::rescan());
+        }
+        Ok(event) if event.kind.is_access() => return None,
+        Ok(event) => event,
+    };
+    // Keep both ends of renames, including paths that no longer exist.
+    let mut paths = Vec::new();
+    for path in event.paths {
+        if path.starts_with(&roots.index_root_dir) {
+            continue;
+        }
+        let in_scope = roots.scan_roots.iter().any(|root| path.starts_with(root));
+        if (in_scope || path.parent() == Some(&roots.project_root))
+            && matches!(
+                path.file_name().and_then(|n| n.to_str()),
+                Some(".gitignore" | ".ignore" | ".unity-asset-search-ignore")
+            )
+        {
+            return Some(WatchMsg::rescan());
+        }
+        if in_scope {
+            paths.push(path);
+        }
     }
-    // A rename can pair a missing old path with a new directory. Keep both
-    // even when file changes arrive in the same debounce window.
-    let paths: Vec<_> = event
-        .paths
-        .into_iter()
-        .filter(|p| !p.starts_with(index_root))
-        .collect();
-    let force_full = paths.iter().any(|path| {
-        path.file_name().is_some_and(|n| {
-            n == ".gitignore" || n == ".ignore" || n == ".unity-asset-search-ignore"
-        })
-    });
-    (!paths.is_empty()).then_some(WatchMsg { paths, force_full })
+    (!paths.is_empty()).then_some(WatchMsg {
+        paths,
+        force_full: false,
+    })
 }
 
 async fn watch_and_reindex(
@@ -492,22 +606,21 @@ async fn watch_and_reindex(
 ) -> anyhow::Result<()> {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<WatchMsg>();
 
-    let scan_roots = state.paths.scan_roots.clone();
-    let index_root = state.paths.index_root_dir.clone();
-
-    let mut watcher =
-        notify::recommended_watcher(move |res: Result<notify::Event, notify::Error>| {
-            let Ok(event) = res else {
-                return;
-            };
-
-            if let Some(msg) = watch_message(event, &index_root) {
-                let _ = tx.send(msg);
-            }
-        })?;
-
-    for root in scan_roots {
-        watcher.watch(&root, notify::RecursiveMode::Recursive)?;
+    let roots = state.paths.clone();
+    let mut watcher = notify::recommended_watcher(move |res| {
+        if let Some(msg) = watch_message(res, &roots) {
+            let _ = tx.send(msg);
+        }
+    })?;
+    for root in &state.paths.scan_roots {
+        watcher.watch(root, notify::RecursiveMode::Recursive)?;
+    }
+    // A second registration could downgrade the recursive --scan-all watch.
+    if !state.paths.scan_roots.contains(&state.paths.project_root) {
+        watcher.watch(
+            &state.paths.project_root,
+            notify::RecursiveMode::NonRecursive,
+        )?;
     }
 
     loop {
@@ -515,7 +628,7 @@ async fn watch_and_reindex(
             return Ok(());
         };
 
-        let mut pending = std::collections::BTreeSet::<PathBuf>::new();
+        let mut pending = BTreeSet::new();
         let mut force_full = first.force_full;
         for p in first.paths {
             pending.insert(p);
@@ -542,108 +655,37 @@ async fn watch_and_reindex(
             }
         }
 
-        if force_full {
-            if let Err(err) = run_reindex(state.clone(), false).await {
-                eprintln!("reindex error: {err}");
-            }
-            continue;
-        }
-
-        let changed_paths: Vec<PathBuf> = pending.into_iter().collect();
-        if full_scan_threshold > 0 && changed_paths.len() >= full_scan_threshold {
+        let work = if force_full {
+            Work::Reconcile
+        } else if full_scan_threshold > 0 && pending.len() >= full_scan_threshold {
             eprintln!(
-                "watch burst: {} paths >= {} (full scan threshold), falling back to full scan",
-                changed_paths.len(),
-                full_scan_threshold
+                "watch burst: {} paths >= {full_scan_threshold}, reconciling all roots",
+                pending.len()
             );
             let _ = state.index.note_fallback("watch_full_scan_threshold");
-            if let Err(err) = run_reindex_sharded_full_scan(state.clone()).await {
-                eprintln!("reindex error (full scan threshold): {err}");
-            }
-            continue;
-        }
-        if let Err(err) = run_reindex_changed_paths(state.clone(), &changed_paths).await {
-            eprintln!("reindex changed paths error: {err}");
-        }
+            Work::ScanRoots
+        } else {
+            Work::Paths(pending)
+        };
+        state.submit(work, None);
     }
 }
 
 async fn reconcile_loop(state: Arc<AppState>, interval: Duration) {
-    let mut ticker = tokio::time::interval(interval);
+    let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
     loop {
         ticker.tick().await;
-        if let Err(err) = run_reindex_sharded_full_scan(state.clone()).await {
-            eprintln!("reconcile reindex error: {err}");
-        }
+        state.submit(Work::ScanRoots, None);
     }
 }
 
-async fn run_reindex_sharded_full_scan(state: Arc<AppState>) -> anyhow::Result<()> {
-    let index = state.index.clone();
-    let paths = state.paths.clone();
-
-    tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-        // Reconcile all roots in one generation so cross-root script moves
-        // and dependent asset deletions are resolved together.
-        let scan_roots = &paths.scan_roots;
-        index.reindex_changed_paths(&paths, scan_roots)?;
-        index.note_reindex_summary(
-            "sharded_full_scan_incremental",
-            Some(scan_roots.len().try_into().unwrap_or(u64::MAX)),
-        )?;
-        Ok(())
-    })
-    .await??;
-    Ok(())
-}
-
-async fn run_reindex(state: Arc<AppState>, full: bool) -> anyhow::Result<()> {
-    let index = state.index.clone();
-    let paths = state.paths.clone();
-
-    tokio::task::spawn_blocking(move || {
-        if full {
-            index.reindex_full(&paths)
-        } else {
-            index.reindex(&paths)
+impl WatchMsg {
+    fn rescan() -> Self {
+        Self {
+            paths: Vec::new(),
+            force_full: true,
         }
-    })
-    .await??;
-    Ok(())
-}
-
-async fn run_reindex_changed_paths(
-    state: Arc<AppState>,
-    changed_paths: &[PathBuf],
-) -> anyhow::Result<()> {
-    if changed_paths.is_empty() {
-        return Ok(());
     }
-    let index = state.index.clone();
-    let paths = state.paths.clone();
-    let changed_paths = changed_paths.to_vec();
-
-    tokio::task::spawn_blocking(move || index.reindex_changed_paths(&paths, &changed_paths))
-        .await??;
-    Ok(())
-}
-
-async fn run_reindex_paths(state: Arc<AppState>, raw_paths: &[String]) -> anyhow::Result<()> {
-    let mut paths = Vec::new();
-    for raw in raw_paths {
-        let raw = raw.trim();
-        if raw.is_empty() {
-            continue;
-        }
-        let p = PathBuf::from(raw);
-        let p = if p.is_absolute() {
-            p
-        } else {
-            state.paths.project_root.join(p)
-        };
-        paths.push(p);
-    }
-    run_reindex_changed_paths(state, &paths).await
 }
 
 #[derive(Debug)]

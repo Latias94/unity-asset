@@ -127,6 +127,7 @@ impl SearchIndex {
                 stable_id_for(guid.as_deref(), &path, None)
             };
             let location = Location {
+                bundle_file_index: None,
                 path: container_source_path.unwrap_or_else(|| path.clone()),
                 guid: guid.clone(),
                 file_id: None,

@@ -100,7 +100,7 @@ impl IndexProgressState {
             return;
         }
         let new = self.processed.fetch_add(delta, Ordering::Relaxed) + delta;
-        if new % 256 == 0 {
+        if new.is_multiple_of(256) {
             self.updated_unix_ms.store(unix_ms_now(), Ordering::Relaxed);
         }
     }
@@ -273,7 +273,12 @@ impl SearchIndex {
         Ok(status)
     }
     pub fn options_changed(&self) -> bool {
-        self.snapshot().state.options != self.inner.options
+        let status = self.inner.status.lock().unwrap();
+        self.snapshot().state.options_changed(
+            self.inner.options,
+            &status.project_root,
+            &status.scan_roots,
+        )
     }
     pub fn note_fallback(&self, reason: &str) -> Result<()> {
         let mut status = self.inner.status.lock().unwrap();

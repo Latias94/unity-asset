@@ -15,7 +15,7 @@ pub(super) fn extract(
     match load_unity_file(path)? {
         UnityFile::SerializedFile(file) => {
             data.source_kind = Some("SerializedFile");
-            serialized(&file, guid, options, data)?;
+            serialized(&file, None, guid, options, data)?;
         }
         UnityFile::AssetBundle(bundle) => {
             data.source_kind = Some("AssetBundle");
@@ -34,7 +34,13 @@ fn bundle_files(
 ) -> Result<()> {
     for (i, node) in bundle.nodes().iter().enumerate() {
         if node.is_serialized_file() {
-            serialized(&bundle.serialized_file(i)?, guid, options, data)?;
+            serialized(
+                &bundle.serialized_file(i)?,
+                Some(i.try_into()?),
+                guid,
+                options,
+                data,
+            )?;
         }
     }
     Ok(())
@@ -58,6 +64,7 @@ fn pointer_fields(value: &UnityValue, path: String, out: &mut HashMap<PPtr, Vec<
 
 fn serialized(
     file: &SerializedFile,
+    bundle_file_index: Option<u32>,
     self_guid: Option<&str>,
     options: SearchIndexOptions,
     data: &mut Extracted,
@@ -73,10 +80,10 @@ fn serialized(
             Err(e) => return Err(e.into()),
         };
         pointers.retain(|p| !p.is_null());
-        if info.class_id.0 == 1 {
-            if let Some(name) = h.peek_name()? {
-                tree.names.insert(info.path_id, name);
-            }
+        if info.class_id.0 == 1
+            && let Some(name) = h.peek_name()?
+        {
+            tree.names.insert(info.path_id, name);
         }
         if pointers.is_empty() && info.class_id.0 != 142 {
             continue;
@@ -141,7 +148,8 @@ fn serialized(
     data.hierarchy
         .extend(tree.names.keys().filter_map(|id| tree.path(*id)));
     for (info, name, targets) in objects {
-        let base = tree.context(info.path_id, info.class_id, name.as_deref());
+        let mut base = tree.context(info.path_id, info.class_id, name.as_deref());
+        base.bundle_file_index = bundle_file_index;
         for (guid, id, paths) in targets {
             let mut context = base.clone();
             if paths.is_empty() {

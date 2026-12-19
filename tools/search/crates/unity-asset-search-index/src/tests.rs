@@ -131,6 +131,7 @@ Transform:
 #[test]
 fn group_reference_contexts_merges_hints_for_same_object() {
     let a = ReferenceContext {
+        bundle_file_index: None,
         doc_file_id: Some(10),
         doc_class_id: Some(1),
         object_name: Some("Player".to_string()),
@@ -140,6 +141,7 @@ fn group_reference_contexts_merges_hints_for_same_object() {
         source_column: None,
     };
     let b = ReferenceContext {
+        bundle_file_index: None,
         doc_file_id: Some(10),
         doc_class_id: Some(1),
         object_name: Some("Player".to_string()),
@@ -166,6 +168,7 @@ fn group_reference_contexts_merges_hints_for_same_object() {
 #[test]
 fn group_reference_contexts_keeps_objects_separate() {
     let a = ReferenceContext {
+        bundle_file_index: None,
         doc_file_id: Some(10),
         doc_class_id: Some(1),
         object_name: Some("A".to_string()),
@@ -175,6 +178,7 @@ fn group_reference_contexts_keeps_objects_separate() {
         source_column: None,
     };
     let b = ReferenceContext {
+        bundle_file_index: None,
         doc_file_id: Some(11),
         doc_class_id: Some(1),
         object_name: Some("B".to_string()),
@@ -667,4 +671,155 @@ fn custom_index_and_ignored_subtrees_stay_out_of_scan_all() {
         index.search("t:Prefab", 1).unwrap().hits[0].path,
         "Assets/Keep.prefab"
     );
+}
+
+#[test]
+fn reopened_index_tracks_canonical_project_and_normalized_scan_roots() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let cache = root.join("cache");
+    for dir in ["Assets", "Extra", "Other/Assets"] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+        fs::write(root.join(dir).join("Item.prefab"), "").unwrap();
+    }
+    let open = |project: &str, roots: &[&str]| {
+        let paths = IndexPaths::for_project(
+            root.join(project),
+            Some(cache.clone()),
+            Some(roots.iter().map(PathBuf::from).collect()),
+        )
+        .unwrap();
+        let index = SearchIndex::open_or_create(&paths).unwrap();
+        (paths, index)
+    };
+    let (paths, index) = open(".", &["Extra", "Assets", "./Assets"]);
+    index.reindex(&paths).unwrap();
+    assert_eq!(index.status().unwrap().indexed_docs, 2);
+    drop(index);
+    let (_, index) = open(".", &["Assets", "Extra"]);
+    assert!(!index.options_changed());
+    drop(index);
+
+    for (project, root, expected) in [
+        (".", "Extra", 1),
+        (".", ".", 3),
+        (".", "Assets", 1),
+        ("Other", "Assets", 1),
+    ] {
+        let (paths, index) = open(project, &[root]);
+        assert!(index.options_changed());
+        // Even a targeted request after a scope change must replace the old scope.
+        index
+            .reindex_changed_paths(&paths, &["missing".into()])
+            .unwrap();
+        assert_eq!(index.status().unwrap().indexed_docs, expected);
+        assert_eq!(index.snapshot().state.project_root, paths.project_root);
+        assert_eq!(index.snapshot().state.scan_roots, paths.scan_roots);
+        assert!(!index.options_changed());
+        if root != "." {
+            assert_eq!(
+                index.search("t:Prefab", 10).unwrap().hits[0].path,
+                format!("{root}/Item.prefab")
+            );
+        }
+    }
+}
+
+#[test]
+fn duplicate_serialized_files_keep_distinct_reference_locations() {
+    use unity_asset_binary::{BundleEdits, BundleWriter, PackerOptions};
+    let (_temp, paths, index) = project();
+    let sample = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../../tests/samples/char_118_yuki.ab");
+    let bundle = AssetBundle::from_bytes(fs::read(sample).unwrap()).unwrap();
+    let first = bundle
+        .nodes()
+        .iter()
+        .position(|n| n.is_serialized_file())
+        .unwrap();
+    let container = bundle
+        .serialized_file(first)
+        .unwrap()
+        .container()
+        .unwrap()
+        .unwrap();
+    let target = container
+        .preload_table
+        .iter()
+        .find(|p| p.is_internal() && !p.is_null())
+        .unwrap();
+    let mut edits = BundleEdits::new();
+    edits.add_file_bytes("padding.resS", vec![0; 16], 0);
+    let second = bundle.nodes().len() + 1;
+    edits.add_file_bytes("CAB-duplicate", bundle.node_bytes(first).unwrap(), 4);
+    let bytes = BundleWriter::save(&bundle, &edits, PackerOptions::default()).unwrap();
+    fs::write(paths.project_root.join("Assets/Pair.ab"), bytes).unwrap();
+    fs::write(
+        paths.project_root.join("Assets/Pair.ab.meta"),
+        format!("guid: {GUID}\n"),
+    )
+    .unwrap();
+    index.reindex(&paths).unwrap();
+    drop(index);
+    let index = SearchIndex::open_or_create(&paths).unwrap();
+    let response = index
+        .references_enriched(&paths.project_root, GUID, Some(target.path_id.0), 10)
+        .unwrap();
+    assert_eq!(response.total_hits, 1);
+    let hit = &response.hits[0];
+    let objects: Vec<_> = hit
+        .objects
+        .iter()
+        .filter(|o| o.doc_class_id == Some(142))
+        .collect();
+    assert_eq!(objects.len(), 2);
+    assert_eq!(objects[0].doc_file_id, objects[1].doc_file_id);
+    assert_eq!(objects[0].object_name, objects[1].object_name);
+    assert_ne!(objects[0].stable_id, objects[1].stable_id);
+    for (obj, node) in objects.iter().zip([first, second]) {
+        let node = Some(node as u32);
+        assert_eq!(obj.bundle_file_index, node);
+        assert_eq!(obj.location.bundle_file_index, node);
+        assert!(
+            hit.contexts
+                .iter()
+                .any(|ctx| ctx.bundle_file_index == node && ctx.doc_file_id == obj.doc_file_id)
+        );
+    }
+}
+
+#[test]
+fn legacy_manifest_is_readable_until_first_update_rebuilds_both_stores() {
+    let (_temp, paths, index) = project();
+    let file = paths.project_root.join("Assets/Old.prefab");
+    fs::write(
+        &file,
+        format!("--- !u!1 &-1\nGameObject:\n  ref: {{fileID: 10, guid: {GUID}}}\n"),
+    )
+    .unwrap();
+    index.reindex(&paths).unwrap();
+    drop(index);
+    let mut legacy: serde_json::Value =
+        serde_json::from_slice(&fs::read(&paths.state_path).unwrap()).unwrap();
+    legacy.as_object_mut().unwrap().remove("project_root");
+    legacy.as_object_mut().unwrap().remove("scan_roots");
+    fs::write(
+        paths.index_root_dir.join("state-v3.json"),
+        serde_json::to_vec(&legacy).unwrap(),
+    )
+    .unwrap();
+    fs::remove_file(&paths.state_path).unwrap();
+    fs::remove_file(file).unwrap();
+    let index = SearchIndex::open_or_create(&paths).unwrap();
+    assert!(index.options_changed());
+    assert_eq!(index.status().unwrap().indexed_docs, 1);
+    assert_eq!(index.references(GUID, None, 10).unwrap().total_hits, 1);
+    index.reindex_changed_paths(&paths, &[]).unwrap();
+    assert_eq!(
+        index.status().unwrap().last_reindex_kind.as_deref(),
+        Some("full_scan_full")
+    );
+    assert_eq!(index.status().unwrap().indexed_docs, 0);
+    assert_eq!(index.references(GUID, None, 10).unwrap().total_hits, 0);
+    assert!(paths.state_path.is_file());
 }

@@ -30,6 +30,9 @@ pub struct SearchHit {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Location {
+    /// Zero-based directory node in the source AssetBundle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_file_index: Option<u32>,
     pub path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub guid: Option<String>,
@@ -61,6 +64,9 @@ pub struct ReferenceHit {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReferenceContext {
+    /// Zero-based directory node in the source AssetBundle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_file_index: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub doc_file_id: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -79,6 +85,9 @@ pub struct ReferenceContext {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReferenceObject {
+    /// Zero-based directory node in the source AssetBundle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_file_index: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub doc_file_id: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -222,7 +231,7 @@ impl IndexPaths {
 
         let index_data_dir = index_root_dir.join("tantivy-v3");
         let refs_index_data_dir = index_root_dir.join("refs-tantivy-v2");
-        let state_path = index_root_dir.join("state-v3.json");
+        let state_path = index_root_dir.join("state-v4.json");
 
         Ok(Self {
             project_root,
