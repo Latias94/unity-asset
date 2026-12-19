@@ -10,7 +10,6 @@ members = [
 exclude = [
     "tools/search",
     "repo-ref",
-    "crates/unity-asset-write",
 ]
 resolver = "2"
 
