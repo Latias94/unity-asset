@@ -17,7 +17,10 @@ repository = "https://github.com/Latias94/unity-asset"
 
 [workspace.dependencies]
 anyhow = "1"
+arc-swap = "1"
 axum = "0.8"
+form_urlencoded = "1"
+tower = { version = "0.5", features = ["util"] }
 clap = { version = "4.5", features = ["derive"] }
 fuzzy-matcher = "0.3"
 hex = "0.4"
@@ -31,5 +34,5 @@ serde_json = "1"
 tantivy = "0.25"
 tempfile = "3.24"
 tokio = { version = "1.48", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
-tower-http = { version = "0.6", features = ["cors", "trace"] }
+tower-http = { version = "0.6", features = ["trace"] }
 unicode-normalization = "0.1"

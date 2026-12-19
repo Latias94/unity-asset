@@ -4,14 +4,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Json;
-use axum::extract::{Query, State};
+use axum::extract::{Query, RawQuery, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use clap::Parser;
 use notify::Watcher as _;
 use rand::TryRngCore;
-use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
 
 use unity_asset_search_index::{IndexPaths, SearchIndex, SearchIndexOptions};
@@ -33,6 +32,10 @@ struct Args {
 
     #[arg(long, default_value = "127.0.0.1:9781")]
     listen: SocketAddr,
+
+    /// Allow remote clients to access project data over HTTP.
+    #[arg(long)]
+    allow_non_loopback: bool,
 
     #[arg(long)]
     token: Option<String>,
@@ -94,12 +97,20 @@ struct AppState {
     index: SearchIndex,
     token: String,
     paths: IndexPaths,
-    reindex_lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+fn validate_listen(addr: SocketAddr, allow_non_loopback: bool) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        addr.ip().is_loopback() || allow_non_loopback,
+        "listening outside loopback requires --allow-non-loopback"
+    );
+    Ok(())
 }
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
+    validate_listen(args.listen, args.allow_non_loopback)?;
     let preset_everything = args.search_everything || args.unityflow;
     let index_bundle_container_entries = preset_everything || args.index_bundle_container_entries;
     let no_gitignore = preset_everything || args.no_gitignore;
@@ -125,10 +136,10 @@ async fn main() -> anyhow::Result<()> {
     persist_pid(&paths.index_root_dir)?;
 
     eprintln!(
-        "unity-asset-search-daemon listening on {} (index: {}, token: {})",
+        "unity-asset-search-daemon listening on {} (index: {}, token file: {})",
         args.listen,
         paths.index_root_dir.display(),
-        token
+        paths.index_root_dir.join("token").display()
     );
     eprintln!(
         "options: index_bundle_container_entries={} max_bundle_container_entries_per_bundle={} respect_ignore_files={} respect_project_gitignore={}",
@@ -142,7 +153,6 @@ async fn main() -> anyhow::Result<()> {
         index: index.clone(),
         token,
         paths: paths.clone(),
-        reindex_lock: Arc::new(tokio::sync::Mutex::new(())),
     };
 
     if !args.no_auto_reindex {
@@ -152,7 +162,9 @@ async fn main() -> anyhow::Result<()> {
         if should_reindex {
             let state = Arc::new(state.clone());
             tokio::spawn(async move {
-                let _ = run_reindex(state, false).await;
+                if let Err(err) = run_reindex(state, false).await {
+                    eprintln!("initial reindex error: {err:#}");
+                }
             });
         }
     }
@@ -177,20 +189,22 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
-    let app = axum::Router::new()
+    let app = router(state);
+    let listener = tokio::net::TcpListener::bind(args.listen).await?;
+    axum::serve(listener, app).await?;
+    Ok(())
+}
+
+fn router(state: AppState) -> axum::Router {
+    axum::Router::new()
         .route("/v1/health", get(health))
         .route("/v1/search", get(search))
         .route("/v1/status", get(status))
         .route("/v1/suggest", get(suggest))
         .route("/v1/references", get(references))
         .route("/v1/reindex", post(reindex))
-        .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
-        .with_state(Arc::new(state));
-
-    let listener = tokio::net::TcpListener::bind(args.listen).await?;
-    axum::serve(listener, app).await?;
-    Ok(())
+        .with_state(Arc::new(state))
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -291,7 +305,7 @@ async fn suggest(
 #[derive(Debug, serde::Deserialize)]
 struct ReferencesQuery {
     guid: String,
-    file_id: Option<u64>,
+    file_id: Option<i64>,
     limit: Option<usize>,
 }
 
@@ -324,23 +338,33 @@ async fn references(
     }
 }
 
-#[derive(Debug, serde::Deserialize)]
 struct ReindexParams {
-    full: Option<bool>,
-    /// When false, start reindex in the background and return immediately.
-    ///
-    /// This is useful for UIs (e.g. Unity Editor) where a full reindex can take minutes.
-    wait: Option<bool>,
-    #[serde(default)]
-    path: Vec<String>,
-    #[serde(default)]
+    full: bool,
+    wait: bool,
     paths: Vec<String>,
+}
+
+fn parse_reindex(raw: &str) -> Result<ReindexParams, std::str::ParseBoolError> {
+    let mut params = ReindexParams {
+        full: false,
+        wait: true,
+        paths: Vec::new(),
+    };
+    for (key, value) in form_urlencoded::parse(raw.as_bytes()) {
+        match key.as_ref() {
+            "full" => params.full = value.parse()?,
+            "wait" => params.wait = value.parse()?,
+            "path" | "paths" => params.paths.push(value.into_owned()),
+            _ => {}
+        }
+    }
+    Ok(params)
 }
 
 async fn reindex(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Query(q): Query<ReindexParams>,
+    RawQuery(raw): RawQuery,
 ) -> impl IntoResponse {
     if !is_authorized(&headers, &state.token) {
         return (
@@ -350,9 +374,14 @@ async fn reindex(
             .into_response();
     }
 
-    let full = q.full.unwrap_or(false);
-    let wait = q.wait.unwrap_or(true);
-    let paths: Vec<String> = q.path.into_iter().chain(q.paths.into_iter()).collect();
+    let Ok(ReindexParams { full, wait, paths }) = parse_reindex(raw.as_deref().unwrap_or_default())
+    else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": "invalid full or wait flag"})),
+        )
+            .into_response();
+    };
 
     if !wait {
         let indexing = state
@@ -437,6 +466,25 @@ fn persist_pid(index_dir: &std::path::Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn watch_message(event: notify::Event, index_root: &std::path::Path) -> Option<WatchMsg> {
+    if event.kind.is_access() {
+        return None;
+    }
+    // A rename can pair a missing old path with a new directory. Keep both
+    // even when file changes arrive in the same debounce window.
+    let paths: Vec<_> = event
+        .paths
+        .into_iter()
+        .filter(|p| !p.starts_with(index_root))
+        .collect();
+    let force_full = paths.iter().any(|path| {
+        path.file_name().is_some_and(|n| {
+            n == ".gitignore" || n == ".ignore" || n == ".unity-asset-search-ignore"
+        })
+    });
+    (!paths.is_empty()).then_some(WatchMsg { paths, force_full })
+}
+
 async fn watch_and_reindex(
     state: Arc<AppState>,
     debounce: Duration,
@@ -453,36 +501,9 @@ async fn watch_and_reindex(
                 return;
             };
 
-            let mut dir_paths = Vec::new();
-            let mut file_paths = Vec::new();
-            let mut force_full = false;
-
-            for path in event.paths {
-                if path.starts_with(&index_root) {
-                    continue;
-                }
-                if path.file_name().is_some_and(|n| {
-                    n == ".gitignore" || n == ".ignore" || n == ".unity-asset-search-ignore"
-                }) {
-                    force_full = true;
-                }
-                if path.exists() && path.is_dir() {
-                    dir_paths.push(path);
-                } else {
-                    file_paths.push(path);
-                }
+            if let Some(msg) = watch_message(event, &index_root) {
+                let _ = tx.send(msg);
             }
-
-            let paths = if !file_paths.is_empty() {
-                file_paths
-            } else {
-                dir_paths
-            };
-
-            if paths.is_empty() {
-                return;
-            }
-            let _ = tx.send(WatchMsg { paths, force_full });
         })?;
 
     for root in scan_roots {
@@ -528,7 +549,7 @@ async fn watch_and_reindex(
             continue;
         }
 
-        let mut changed_paths: Vec<PathBuf> = pending.into_iter().collect();
+        let changed_paths: Vec<PathBuf> = pending.into_iter().collect();
         if full_scan_threshold > 0 && changed_paths.len() >= full_scan_threshold {
             eprintln!(
                 "watch burst: {} paths >= {} (full scan threshold), falling back to full scan",
@@ -539,17 +560,6 @@ async fn watch_and_reindex(
             if let Err(err) = run_reindex_sharded_full_scan(state.clone()).await {
                 eprintln!("reindex error (full scan threshold): {err}");
             }
-            continue;
-        }
-        let has_file_like = changed_paths.iter().any(|p| !p.exists() || p.is_file());
-        if has_file_like {
-            changed_paths.retain(|p| !(p.exists() && p.is_dir()));
-        } else {
-            let scan_roots = &state.paths.scan_roots;
-            changed_paths.retain(|p| !scan_roots.iter().any(|r| p == r));
-            changed_paths.retain(|p| p != &state.paths.project_root);
-        }
-        if changed_paths.is_empty() {
             continue;
         }
         if let Err(err) = run_reindex_changed_paths(state.clone(), &changed_paths).await {
@@ -569,15 +579,14 @@ async fn reconcile_loop(state: Arc<AppState>, interval: Duration) {
 }
 
 async fn run_reindex_sharded_full_scan(state: Arc<AppState>) -> anyhow::Result<()> {
-    let _guard = state.reindex_lock.lock().await;
     let index = state.index.clone();
     let paths = state.paths.clone();
 
     tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-        let scan_roots = paths.scan_roots.clone();
-        for root in &scan_roots {
-            index.reindex_changed_paths(&paths, std::slice::from_ref(root))?;
-        }
+        // Reconcile all roots in one generation so cross-root script moves
+        // and dependent asset deletions are resolved together.
+        let scan_roots = &paths.scan_roots;
+        index.reindex_changed_paths(&paths, scan_roots)?;
         index.note_reindex_summary(
             "sharded_full_scan_incremental",
             Some(scan_roots.len().try_into().unwrap_or(u64::MAX)),
@@ -589,7 +598,6 @@ async fn run_reindex_sharded_full_scan(state: Arc<AppState>) -> anyhow::Result<(
 }
 
 async fn run_reindex(state: Arc<AppState>, full: bool) -> anyhow::Result<()> {
-    let _guard = state.reindex_lock.lock().await;
     let index = state.index.clone();
     let paths = state.paths.clone();
 
@@ -611,7 +619,6 @@ async fn run_reindex_changed_paths(
     if changed_paths.is_empty() {
         return Ok(());
     }
-    let _guard = state.reindex_lock.lock().await;
     let index = state.index.clone();
     let paths = state.paths.clone();
     let changed_paths = changed_paths.to_vec();
@@ -644,3 +651,6 @@ struct WatchMsg {
     paths: Vec<PathBuf>,
     force_full: bool,
 }
+
+#[cfg(test)]
+mod tests;

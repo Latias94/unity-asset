@@ -9,7 +9,7 @@ fn main() -> anyhow::Result<()> {
         Some(p) => p.into(),
         None => {
             eprintln!(
-                "usage: reindex_project <PROJECT_ROOT> [INDEX_DIR]\n\nExample:\n  cargo run -p unity-asset-search-index --example reindex_project -- C:\\\\path\\\\to\\\\UnityProject C:\\\\path\\\\to\\\\index-dir"
+                "usage: reindex_project <PROJECT_ROOT> [INDEX_DIR]\n\nExample:\n  cargo run --manifest-path tools/search/Cargo.toml -p unity-asset-search-index --example reindex_project -- ./UnityProject ./index-dir"
             );
             std::process::exit(2);
         }

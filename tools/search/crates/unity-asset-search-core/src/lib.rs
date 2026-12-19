@@ -79,7 +79,7 @@ pub fn parse_query(input: &str) -> QuerySpec {
     let mut free_tokens = Vec::new();
     let mut highlight_tokens = Vec::new();
 
-    for (token, was_quoted) in tokens.into_iter().zip(quoted.into_iter()) {
+    for (token, was_quoted) in tokens.into_iter().zip(quoted) {
         if let Some(value) = token
             .strip_prefix("t:")
             .or_else(|| token.strip_prefix("type:"))
@@ -243,10 +243,9 @@ pub fn highlight_html(text: &str, query_tokens: &[String]) -> Option<String> {
     if ranges.is_empty() {
         return None;
     }
-    if !text.is_ascii()
-        || ranges
-            .iter()
-            .any(|r| !text.is_char_boundary(r.start) || !text.is_char_boundary(r.end))
+    if ranges
+        .iter()
+        .any(|r| !text.is_char_boundary(r.start) || !text.is_char_boundary(r.end))
     {
         return None;
     }
@@ -271,63 +270,26 @@ pub fn highlight_html(text: &str, query_tokens: &[String]) -> Option<String> {
 }
 
 pub fn highlight_ranges(text: &str, query_tokens: &[String]) -> Vec<HighlightRange> {
-    let tokens: Vec<&str> = query_tokens
-        .iter()
-        .map(String::as_str)
-        .filter(|t| !t.is_empty())
-        .collect();
-    if tokens.is_empty() {
-        return Vec::new();
+    // Map each folded byte to its original scalar, even for lowercase expansions.
+    let mut folded = String::new();
+    let mut offsets = Vec::new();
+    for (start, ch) in text.char_indices() {
+        folded.extend(ch.to_lowercase());
+        offsets.resize(folded.len(), (start, start + ch.len_utf8()));
     }
-    if !text.is_ascii() || tokens.iter().any(|t| !t.is_ascii()) {
-        return Vec::new();
-    }
-
-    let hay = text.as_bytes();
-    let hay_lower: Vec<u8> = hay.iter().map(|b| b.to_ascii_lowercase()).collect();
-
-    let mut ranges: Vec<(usize, usize)> = Vec::new();
-    for token in tokens {
-        let needle_lower: Vec<u8> = token
-            .as_bytes()
-            .iter()
-            .map(|b| b.to_ascii_lowercase())
-            .collect();
-        if needle_lower.is_empty() {
-            continue;
+    let mut ranges = Vec::<HighlightRange>::new();
+    for token in query_tokens.iter().filter(|s| !s.is_empty()) {
+        let needle = token.to_lowercase();
+        if let Some(pos) = folded.find(&needle) {
+            let start = offsets[pos].0;
+            let end = offsets[pos + needle.len() - 1].1;
+            if ranges.iter().all(|r| end <= r.start || start >= r.end) {
+                ranges.push(HighlightRange { start, end });
+            }
         }
-
-        let Some((start, end)) = find_subslice(&hay_lower, &needle_lower) else {
-            continue;
-        };
-
-        if ranges.iter().any(|(s, e)| !(end <= *s || start >= *e)) {
-            continue;
-        }
-        ranges.push((start, end));
     }
-
-    if ranges.is_empty() {
-        return Vec::new();
-    }
-    ranges.sort_by_key(|(s, _)| *s);
-
+    ranges.sort_by_key(|r| r.start);
     ranges
-        .into_iter()
-        .map(|(start, end)| HighlightRange { start, end })
-        .collect()
-}
-
-fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<(usize, usize)> {
-    if needle.is_empty() || needle.len() > haystack.len() {
-        return None;
-    }
-    for i in 0..=(haystack.len() - needle.len()) {
-        if haystack[i..i + needle.len()] == *needle {
-            return Some((i, i + needle.len()));
-        }
-    }
-    None
 }
 
 fn is_abbreviation_match(query_norm: &str, text: &str) -> bool {
@@ -374,6 +336,18 @@ mod tests {
         assert_eq!(q.type_filter.as_deref(), Some("prefab"));
         assert_eq!(q.path_prefix.as_deref(), Some("Assets/UI"));
         assert_eq!(q.free_text, "\"Start Button\"");
+    }
+
+    #[test]
+    fn highlights_utf8_byte_ranges() {
+        let name = "🧭İ角色.prefab";
+        let tokens = ["角色".into(), "i".into()];
+        let ranges = highlight_ranges(name, &tokens);
+        assert_eq!(&name[ranges[1].start..ranges[1].end], "角色");
+        assert_eq!(
+            highlight_html(name, &tokens).as_deref(),
+            Some("🧭<em>İ</em><em>角色</em>.prefab")
+        );
     }
 
     #[test]

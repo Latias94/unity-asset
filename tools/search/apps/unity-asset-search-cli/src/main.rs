@@ -39,8 +39,8 @@ enum Cmd {
     References {
         guid: String,
 
-        #[arg(long)]
-        file_id: Option<u64>,
+        #[arg(long, allow_negative_numbers = true)]
+        file_id: Option<i64>,
 
         #[arg(long, default_value_t = 50)]
         limit: usize,
@@ -172,7 +172,7 @@ async fn suggest(base_url: &str, prefix: &str, limit: usize) -> Result<()> {
     Ok(())
 }
 
-async fn references(base_url: &str, guid: &str, file_id: Option<u64>, limit: usize) -> Result<()> {
+async fn references(base_url: &str, guid: &str, file_id: Option<i64>, limit: usize) -> Result<()> {
     let url = format!("{base_url}/v1/references");
     let mut params: Vec<(String, String)> = vec![
         ("guid".to_string(), guid.to_string()),
@@ -327,8 +327,26 @@ async fn fetch_json(req: RequestBuilder, ctx: &str) -> Result<serde_json::Value>
 
 #[cfg(test)]
 mod tests {
-    use super::percentile;
+    use super::{Args, Cmd, Parser, percentile};
 
+    #[test]
+    fn accepts_signed_reference_ids() {
+        let args = Args::try_parse_from([
+            "search",
+            "references",
+            "abc",
+            "--file-id",
+            "-9223372036854775808",
+        ])
+        .unwrap();
+        assert!(matches!(
+            args.cmd,
+            Cmd::References {
+                file_id: Some(i64::MIN),
+                ..
+            }
+        ));
+    }
     #[test]
     fn percentile_handles_empty() {
         assert_eq!(percentile(&[], 0.50), 0);
