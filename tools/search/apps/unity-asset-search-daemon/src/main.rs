@@ -1,20 +1,26 @@
 use std::collections::BTreeSet;
-use std::net::SocketAddr;
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::fs;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
+use std::time::{Duration, Instant};
 
 use axum::Json;
+use axum::body::Body;
 use axum::extract::{Query, RawQuery, State};
-use axum::http::{HeaderMap, StatusCode};
-use axum::response::IntoResponse;
+use axum::http::{HeaderMap, HeaderValue, Request, StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use clap::Parser;
 use notify::Watcher as _;
 use rand::TryRngCore;
 use tower_http::trace::TraceLayer;
 
-use unity_asset_search_index::{IndexPaths, SearchIndex, SearchIndexOptions};
+use unity_asset_search_index::{IndexPaths, ReferenceDirection, SearchIndex, SearchIndexOptions};
 
 #[derive(Debug, Parser)]
 #[command(name = "unity-asset-search-daemon")]
@@ -59,7 +65,7 @@ struct Args {
     /// Periodically run a full incremental scan to self-heal any missed watcher events.
     ///
     /// Set to 0 to disable.
-    #[arg(long, default_value_t = 0)]
+    #[arg(long, default_value_t = 300_000)]
     watch_reconcile_interval_ms: u64,
 
     /// Also index AssetBundle `m_Container` asset paths (UnityPy-like discovery).
@@ -98,6 +104,11 @@ struct AppState {
     index: SearchIndex,
     token: String,
     paths: IndexPaths,
+    listen_addr: SocketAddr,
+    draining: AtomicBool,
+    shutdown: tokio::sync::watch::Sender<bool>,
+    watcher_healthy: AtomicBool,
+    last_watcher_error: Mutex<Option<String>>,
 }
 
 #[derive(Debug)]
@@ -153,13 +164,47 @@ struct ReindexQueue {
 }
 
 impl AppState {
+    #[cfg(test)]
     fn new(index: SearchIndex, token: String, paths: IndexPaths) -> Arc<Self> {
+        let (shutdown, _) = tokio::sync::watch::channel(false);
+        Self::with_runtime(index, token, paths, ([127, 0, 0, 1], 9781).into(), shutdown)
+    }
+
+    fn with_runtime(
+        index: SearchIndex,
+        token: String,
+        paths: IndexPaths,
+        listen_addr: SocketAddr,
+        shutdown: tokio::sync::watch::Sender<bool>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             index,
             token,
             paths,
             queue: Mutex::default(),
+            listen_addr,
+            draining: AtomicBool::new(false),
+            shutdown,
+            watcher_healthy: AtomicBool::new(true),
+            last_watcher_error: Mutex::new(None),
         })
+    }
+
+    fn queue_guard(&self) -> std::sync::MutexGuard<'_, ReindexQueue> {
+        self.queue.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn set_watcher_state(&self, healthy: bool, error: Option<String>) {
+        self.watcher_healthy.store(healthy, Ordering::Relaxed);
+        *self
+            .last_watcher_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = error;
+    }
+
+    fn begin_shutdown(&self) {
+        self.draining.store(true, Ordering::Relaxed);
+        let _ = self.shutdown.send(true);
     }
 
     fn startup(self: &Arc<Self>, no_auto_reindex: bool) {
@@ -171,7 +216,7 @@ impl AppState {
     // Reserve the worker before spawning it. Submission and the transition to
     // idle share a lock so a request racing completion always has a consumer.
     fn submit(self: &Arc<Self>, work: Work, waiter: Option<Completion>) -> bool {
-        let mut queue = self.queue.lock().unwrap();
+        let mut queue = self.queue_guard();
         if let Some(batch) = &mut queue.pending {
             batch.work.merge(work);
             batch.scheduled |= waiter.is_none();
@@ -193,13 +238,27 @@ impl AppState {
     }
 
     async fn drain(self: Arc<Self>, mut batch: Batch) {
+        let _run_guard = WorkerRunGuard {
+            state: self.clone(),
+        };
         let mut retry_delay = Duration::from_secs(1);
         loop {
             let state = self.clone();
-            let result = tokio::task::spawn_blocking(move || batch.work.run(&state))
-                .await
-                .unwrap_or_else(|err| Err(err.into()))
-                .map_err(|err| format!("{err:#}"));
+            let work = batch.work;
+            let result = match tokio::task::spawn_blocking(move || {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work.run(&state)))
+            })
+            .await
+            {
+                Ok(Ok(Ok(()))) => Ok(()),
+                Ok(Ok(Err(err))) => Err(format!("{err:#}")),
+                Ok(Err(payload)) => Err(format!(
+                    "reindex worker panicked: {}",
+                    panic_message(payload.as_ref())
+                )),
+                Err(err) if err.is_panic() => Err(format!("reindex worker panicked: {err}")),
+                Err(err) => Err(format!("reindex worker join failed: {err}")),
+            };
             for waiter in batch.waiters {
                 let _ = waiter.send(result.clone());
             }
@@ -215,14 +274,38 @@ impl AppState {
             } else {
                 retry_delay = Duration::from_secs(1);
             }
-            let mut queue = self.queue.lock().unwrap();
+            let mut queue = self.queue_guard();
             let Some(next) = queue.pending.take() else {
-                queue.running = false;
                 return;
             };
             batch = next;
         }
     }
+}
+
+struct WorkerRunGuard {
+    state: Arc<AppState>,
+}
+
+impl Drop for WorkerRunGuard {
+    fn drop(&mut self) {
+        let mut queue = self.state.queue_guard();
+        queue.running = false;
+        if let Some(batch) = queue.pending.take() {
+            drop(queue);
+            for waiter in batch.waiters {
+                let _ = waiter.send(Err("reindex worker stopped".to_string()));
+            }
+        }
+    }
+}
+
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|value| (*value).to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "unknown panic payload".to_string())
 }
 
 fn validate_listen(addr: SocketAddr, allow_non_loopback: bool) -> anyhow::Result<()> {
@@ -254,16 +337,29 @@ async fn main() -> anyhow::Result<()> {
         max_bundle_container_entries_per_bundle: args.max_bundle_container_entries_per_bundle,
         respect_ignore_files: !args.no_ignore_files,
         respect_project_gitignore: !no_gitignore,
+        extraction_limits: Default::default(),
     };
     let index = SearchIndex::open_or_create_with_options(&paths, options)?;
+    let listener = tokio::net::TcpListener::bind(args.listen).await?;
+    let listen_addr = listener.local_addr()?;
 
     let token = args.token.unwrap_or_else(generate_token);
     persist_token(&paths.index_root_dir, &token)?;
     persist_pid(&paths.index_root_dir)?;
+    let endpoint_guard = persist_endpoint(
+        &paths.index_root_dir,
+        &EndpointDescriptor {
+            version: 1,
+            project_root: paths.project_root.clone(),
+            instance_id: generate_token(),
+            listen_addr: listen_addr.to_string(),
+            token: token.clone(),
+        },
+    )?;
 
     eprintln!(
         "unity-asset-search-daemon listening on {} (index: {}, token file: {})",
-        args.listen,
+        listen_addr,
         paths.index_root_dir.display(),
         paths.index_root_dir.join("token").display()
     );
@@ -275,32 +371,138 @@ async fn main() -> anyhow::Result<()> {
         !no_gitignore
     );
 
-    let state = AppState::new(index, token, paths);
+    let (shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
+    let state = AppState::with_runtime(index, token, paths, listen_addr, shutdown);
     state.startup(args.no_auto_reindex);
 
     if args.watch {
         let debounce = Duration::from_millis(args.watch_debounce_ms.max(100));
         let full_scan_threshold = args.watch_full_scan_threshold;
         let watch_state = state.clone();
+        let watch_shutdown = shutdown_rx.clone();
         tokio::spawn(async move {
-            if let Err(err) = watch_and_reindex(watch_state, debounce, full_scan_threshold).await {
-                eprintln!("watch error: {err}");
-            }
+            supervise_watcher(watch_state, debounce, full_scan_threshold, watch_shutdown).await;
         });
 
         if args.watch_reconcile_interval_ms > 0 {
             let state = state.clone();
             let interval = Duration::from_millis(args.watch_reconcile_interval_ms);
+            let shutdown = shutdown_rx.clone();
             tokio::spawn(async move {
-                reconcile_loop(state, interval).await;
+                reconcile_loop(state, interval, shutdown).await;
             });
         }
     }
 
+    let app_state = state.clone();
     let app = router(state);
-    let listener = tokio::net::TcpListener::bind(args.listen).await?;
-    axum::serve(listener, app).await?;
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal(app_state, shutdown_rx))
+        .await?;
+    drop(endpoint_guard);
     Ok(())
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct EndpointDescriptor {
+    version: u32,
+    project_root: PathBuf,
+    instance_id: String,
+    listen_addr: String,
+    token: String,
+}
+
+struct EndpointGuard {
+    path: PathBuf,
+    instance_id: String,
+}
+
+fn lock_endpoint(index_dir: &Path) -> std::io::Result<fs::File> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(index_dir.join("endpoint.v1.lock"))?;
+    file.lock()?;
+    Ok(file)
+}
+
+impl Drop for EndpointGuard {
+    fn drop(&mut self) {
+        let Some(index_dir) = self.path.parent() else {
+            return;
+        };
+        let Ok(_lock) = lock_endpoint(index_dir) else {
+            return;
+        };
+        let Some(descriptor) = fs::read(&self.path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<EndpointDescriptor>(&bytes).ok())
+        else {
+            return;
+        };
+        if descriptor.instance_id != self.instance_id {
+            return;
+        }
+        let deadline = Instant::now() + Duration::from_millis(500);
+        loop {
+            match fs::remove_file(&self.path) {
+                Ok(()) => return,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+                Err(_) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(_) => return,
+            }
+        }
+    }
+}
+
+fn persist_endpoint(
+    index_dir: &Path,
+    descriptor: &EndpointDescriptor,
+) -> anyhow::Result<EndpointGuard> {
+    let path = index_dir.join("endpoint.v1.json");
+    let mut staged = tempfile::NamedTempFile::new_in(index_dir)?;
+    serde_json::to_writer_pretty(staged.as_file_mut(), descriptor)?;
+    staged.as_file().sync_all()?;
+    let _lock = lock_endpoint(index_dir)?;
+    let deadline = Instant::now() + Duration::from_millis(500);
+    loop {
+        match staged.persist(&path) {
+            Ok(_) => break,
+            Err(error)
+                if error.error.kind() == std::io::ErrorKind::PermissionDenied
+                    && !path.is_dir()
+                    && Instant::now() < deadline =>
+            {
+                staged = error.file;
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => return Err(error.error.into()),
+        }
+    }
+    Ok(EndpointGuard {
+        path,
+        instance_id: descriptor.instance_id.clone(),
+    })
+}
+
+async fn shutdown_signal(state: Arc<AppState>, mut shutdown: tokio::sync::watch::Receiver<bool>) {
+    tokio::select! {
+        result = tokio::signal::ctrl_c() => {
+            if let Err(error) = result {
+                eprintln!("shutdown signal error: {error}");
+            }
+            state.begin_shutdown();
+        }
+        result = shutdown.changed() => {
+            if result.is_ok() {
+                state.begin_shutdown();
+            }
+        }
+    }
 }
 
 fn router(state: Arc<AppState>) -> axum::Router {
@@ -312,7 +514,105 @@ fn router(state: Arc<AppState>) -> axum::Router {
         .route("/v1/references", get(references))
         .route("/v1/reindex", post(reindex))
         .layer(TraceLayer::new_for_http())
+        .layer(middleware::from_fn_with_state(state.clone(), authorize))
         .with_state(state)
+}
+
+const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+
+async fn bounded_json<T>(status: StatusCode, value: T) -> Response
+where
+    T: serde::Serialize + Send + 'static,
+{
+    let result = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<u8>> {
+        let bytes = serde_json::to_vec(&value)?;
+        anyhow::ensure!(
+            bytes.len() <= MAX_RESPONSE_BYTES,
+            "response exceeds maximum size of {MAX_RESPONSE_BYTES} bytes"
+        );
+        Ok(bytes)
+    })
+    .await;
+    match result {
+        Ok(Ok(bytes)) => Response::builder()
+            .status(status)
+            .header(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            )
+            .body(Body::from(bytes))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+        Ok(Err(error)) => {
+            immediate_error_response(StatusCode::PAYLOAD_TOO_LARGE, error.to_string())
+        }
+        Err(error) => {
+            immediate_error_response(StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
+        }
+    }
+}
+
+async fn error_json(status: StatusCode, message: String) -> Response {
+    bounded_json(status, serde_json::json!({ "error": message })).await
+}
+
+fn immediate_error_response(status: StatusCode, message: String) -> Response {
+    (status, Json(serde_json::json!({ "error": message }))).into_response()
+}
+
+async fn authorize(
+    State(state): State<Arc<AppState>>,
+    request: Request<Body>,
+    next: Next,
+) -> Response {
+    if request.headers().contains_key(header::ORIGIN) {
+        return error_json(
+            StatusCode::FORBIDDEN,
+            "browser Origin requests are not allowed".to_string(),
+        )
+        .await;
+    }
+    if state.listen_addr.ip().is_loopback()
+        && !valid_loopback_host(request.headers(), state.listen_addr.port())
+    {
+        return error_json(
+            StatusCode::FORBIDDEN,
+            "invalid loopback Host header".to_string(),
+        )
+        .await;
+    }
+    if !is_authorized(request.headers(), &state.token) {
+        return error_json(StatusCode::UNAUTHORIZED, "unauthorized".to_string()).await;
+    }
+    next.run(request).await
+}
+
+fn valid_loopback_host(headers: &HeaderMap, listen_port: u16) -> bool {
+    let mut hosts = headers.get_all(header::HOST).iter();
+    let Some(host) = hosts.next().and_then(|value| value.to_str().ok()) else {
+        return false;
+    };
+    if hosts.next().is_some() {
+        return false;
+    }
+    if let Ok(addr) = host.parse::<SocketAddr>() {
+        return addr.ip().is_loopback() && addr.port() == listen_port;
+    }
+    if let Some(ipv6) = host
+        .strip_prefix('[')
+        .and_then(|value| value.strip_suffix(']'))
+    {
+        return ipv6.parse::<Ipv6Addr>().is_ok_and(|ip| ip.is_loopback());
+    }
+    host.parse::<Ipv4Addr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    let mut diff = left.len() ^ right.len();
+    for index in 0..left.len().max(right.len()) {
+        diff |= usize::from(left.get(index).copied().unwrap_or_default())
+            ^ usize::from(right.get(index).copied().unwrap_or_default());
+    }
+    diff == 0
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -322,16 +622,16 @@ struct HealthResponse {
     version: &'static str,
 }
 
-async fn health() -> impl IntoResponse {
-    (
+async fn health() -> Response {
+    bounded_json(
         StatusCode::OK,
-        Json(HealthResponse {
+        HealthResponse {
             ok: true,
             api_version: 1,
             version: env!("CARGO_PKG_VERSION"),
-        }),
+        },
     )
-        .into_response()
+    .await
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -340,10 +640,7 @@ struct SearchQuery {
     limit: Option<usize>,
 }
 
-async fn search(
-    State(state): State<Arc<AppState>>,
-    Query(q): Query<SearchQuery>,
-) -> impl IntoResponse {
+async fn search(State(state): State<Arc<AppState>>, Query(q): Query<SearchQuery>) -> Response {
     let limit = q.limit.unwrap_or(20).clamp(1, 200);
     let index = state.index.clone();
     let project_root = state.paths.project_root.clone();
@@ -351,38 +648,27 @@ async fn search(
     match tokio::task::spawn_blocking(move || index.search_enriched(&project_root, &query, limit))
         .await
     {
-        Ok(Ok(resp)) => (StatusCode::OK, Json(resp)).into_response(),
-        Ok(Err(err)) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": err.to_string() })),
-        )
-            .into_response(),
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": err.to_string() })),
-        )
-            .into_response(),
+        Ok(Ok(resp)) => bounded_json(StatusCode::OK, resp).await,
+        Ok(Err(err)) => error_json(StatusCode::BAD_REQUEST, err.to_string()).await,
+        Err(err) => error_json(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).await,
     }
 }
 
-async fn status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+async fn status(State(state): State<Arc<AppState>>) -> Response {
     let index = state.index.clone();
     match tokio::task::spawn_blocking(move || index.status()).await {
         Ok(Ok(mut resp)) => {
-            // Include the window before the first progress update and between batches.
-            resp.indexing |= state.queue.lock().unwrap().running;
-            (StatusCode::OK, Json(resp)).into_response()
+            resp.indexing |= state.queue_guard().running;
+            resp.watcher_healthy = state.watcher_healthy.load(Ordering::Relaxed);
+            resp.last_watcher_error = state
+                .last_watcher_error
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            bounded_json(StatusCode::OK, resp).await
         }
-        Ok(Err(err)) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": err.to_string() })),
-        )
-            .into_response(),
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": err.to_string() })),
-        )
-            .into_response(),
+        Ok(Err(err)) => error_json(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).await,
+        Err(err) => error_json(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).await,
     }
 }
 
@@ -392,25 +678,14 @@ struct SuggestQuery {
     limit: Option<usize>,
 }
 
-async fn suggest(
-    State(state): State<Arc<AppState>>,
-    Query(q): Query<SuggestQuery>,
-) -> impl IntoResponse {
+async fn suggest(State(state): State<Arc<AppState>>, Query(q): Query<SuggestQuery>) -> Response {
     let prefix = q.prefix.unwrap_or_default();
     let limit = q.limit.unwrap_or(10).clamp(1, 50);
     let index = state.index.clone();
     match tokio::task::spawn_blocking(move || index.suggest(&prefix, limit)).await {
-        Ok(Ok(resp)) => (StatusCode::OK, Json(resp)).into_response(),
-        Ok(Err(err)) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": err.to_string() })),
-        )
-            .into_response(),
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": err.to_string() })),
-        )
-            .into_response(),
+        Ok(Ok(resp)) => bounded_json(StatusCode::OK, resp).await,
+        Ok(Err(err)) => error_json(StatusCode::BAD_REQUEST, err.to_string()).await,
+        Err(err) => error_json(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).await,
     }
 }
 
@@ -419,34 +694,47 @@ struct ReferencesQuery {
     guid: String,
     file_id: Option<i64>,
     limit: Option<usize>,
+    cursor: Option<String>,
+    direction: Option<String>,
 }
 
 async fn references(
     State(state): State<Arc<AppState>>,
     Query(q): Query<ReferencesQuery>,
-) -> impl IntoResponse {
+) -> Response {
     let guid = q.guid.clone();
     let file_id = q.file_id;
     let limit = q.limit.unwrap_or(50).clamp(1, 500);
+    let cursor = q.cursor.clone();
+    let direction = match q.direction.as_deref().unwrap_or("incoming") {
+        "incoming" => ReferenceDirection::Incoming,
+        "outgoing" => ReferenceDirection::Outgoing,
+        _ => {
+            return error_json(
+                StatusCode::BAD_REQUEST,
+                "unknown reference direction".to_string(),
+            )
+            .await;
+        }
+    };
     let index = state.index.clone();
     let project_root = state.paths.project_root.clone();
 
     match tokio::task::spawn_blocking(move || {
-        index.references_enriched(&project_root, &guid, file_id, limit)
+        index.references_enriched_paginated(
+            &project_root,
+            &guid,
+            file_id,
+            limit,
+            cursor.as_deref(),
+            direction,
+        )
     })
     .await
     {
-        Ok(Ok(resp)) => (StatusCode::OK, Json(resp)).into_response(),
-        Ok(Err(err)) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": err.to_string() })),
-        )
-            .into_response(),
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": err.to_string() })),
-        )
-            .into_response(),
+        Ok(Ok(resp)) => bounded_json(StatusCode::OK, resp).await,
+        Ok(Err(err)) => error_json(StatusCode::BAD_REQUEST, err.to_string()).await,
+        Err(err) => error_json(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).await,
     }
 }
 
@@ -473,26 +761,14 @@ fn parse_reindex(raw: &str) -> Result<ReindexParams, std::str::ParseBoolError> {
     Ok(params)
 }
 
-async fn reindex(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    RawQuery(raw): RawQuery,
-) -> impl IntoResponse {
-    if !is_authorized(&headers, &state.token) {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(serde_json::json!({ "error": "unauthorized" })),
-        )
-            .into_response();
-    }
-
+async fn reindex(State(state): State<Arc<AppState>>, RawQuery(raw): RawQuery) -> Response {
     let Ok(ReindexParams { full, wait, paths }) = parse_reindex(raw.as_deref().unwrap_or_default())
     else {
-        return (
+        return error_json(
             StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": "invalid full or wait flag"})),
+            "invalid full or wait flag".to_string(),
         )
-            .into_response();
+        .await;
     };
 
     let work = if full {
@@ -509,24 +785,27 @@ async fn reindex(
                 .collect(),
         )
     };
+    if wait && state.draining.load(Ordering::Relaxed) {
+        return error_json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "daemon is draining".to_string(),
+        )
+        .await;
+    }
     if !wait {
         let started = state.submit(work, None);
-        return (
+        return bounded_json(
             StatusCode::ACCEPTED,
-            Json(serde_json::json!({ "ok": true, "started": started, "indexing": true })),
+            serde_json::json!({ "ok": true, "started": started, "indexing": true }),
         )
-            .into_response();
+        .await;
     }
 
     let (tx, rx) = tokio::sync::oneshot::channel();
     state.submit(work, Some(tx));
     match rx.await.unwrap_or_else(|err| Err(err.to_string())) {
-        Ok(()) => (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response(),
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": err.to_string() })),
-        )
-            .into_response(),
+        Ok(()) => bounded_json(StatusCode::OK, serde_json::json!({ "ok": true })).await,
+        Err(err) => error_json(StatusCode::INTERNAL_SERVER_ERROR, err).await,
     }
 }
 
@@ -537,7 +816,9 @@ fn is_authorized(headers: &HeaderMap, token: &str) -> bool {
     let Ok(value) = value.to_str() else {
         return false;
     };
-    value == format!("Bearer {token}")
+    let mut expected = b"Bearer ".to_vec();
+    expected.extend_from_slice(token.as_bytes());
+    constant_time_eq(value.as_bytes(), &expected)
 }
 
 fn generate_token() -> String {
@@ -568,8 +849,12 @@ fn watch_message(result: notify::Result<notify::Event>, roots: &IndexPaths) -> O
             return Some(WatchMsg::rescan());
         }
         Err(err) => {
-            eprintln!("watcher error: {err}, reconciling all roots");
-            return Some(WatchMsg::rescan());
+            eprintln!("watcher error: {err}, restarting watcher");
+            return Some(WatchMsg {
+                paths: Vec::new(),
+                force_full: true,
+                error: Some(err.to_string()),
+            });
         }
         Ok(event) if event.kind.is_access() => return None,
         Ok(event) => event,
@@ -596,6 +881,7 @@ fn watch_message(result: notify::Result<notify::Event>, roots: &IndexPaths) -> O
     (!paths.is_empty()).then_some(WatchMsg {
         paths,
         force_full: false,
+        error: None,
     })
 }
 
@@ -603,6 +889,7 @@ async fn watch_and_reindex(
     state: Arc<AppState>,
     debounce: Duration,
     full_scan_threshold: usize,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<WatchMsg>();
 
@@ -622,11 +909,18 @@ async fn watch_and_reindex(
             notify::RecursiveMode::NonRecursive,
         )?;
     }
+    state.set_watcher_state(true, None);
+    state.submit(Work::ScanRoots, None);
 
     loop {
-        let Some(first) = rx.recv().await else {
-            return Ok(());
+        let first = tokio::select! {
+            _ = shutdown.changed() => return Ok(()),
+            message = rx.recv() => message,
         };
+        let Some(first) = first else { return Ok(()) };
+        if let Some(error) = first.error {
+            return Err(anyhow::anyhow!(error));
+        }
 
         let mut pending = BTreeSet::new();
         let mut force_full = first.force_full;
@@ -644,8 +938,12 @@ async fn watch_and_reindex(
             tokio::pin!(sleep);
             tokio::select! {
                 _ = &mut sleep => break,
+                _ = shutdown.changed() => return Ok(()),
                 msg = rx.recv() => {
                     let Some(msg) = msg else { return Ok(()); };
+                    if let Some(error) = msg.error {
+                        return Err(anyhow::anyhow!(error));
+                    }
                     force_full |= msg.force_full;
                     for p in msg.paths {
                         pending.insert(p);
@@ -671,11 +969,46 @@ async fn watch_and_reindex(
     }
 }
 
-async fn reconcile_loop(state: Arc<AppState>, interval: Duration) {
+async fn supervise_watcher(
+    state: Arc<AppState>,
+    debounce: Duration,
+    full_scan_threshold: usize,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) {
+    let mut retry_delay = Duration::from_millis(250);
+    loop {
+        state.set_watcher_state(false, None);
+        let result = watch_and_reindex(
+            state.clone(),
+            debounce,
+            full_scan_threshold,
+            shutdown.clone(),
+        )
+        .await;
+        if result.is_ok() {
+            return;
+        }
+        let error = result.err().map(|error| error.to_string());
+        state.set_watcher_state(false, error);
+        tokio::select! {
+            _ = shutdown.changed() => return,
+            _ = tokio::time::sleep(retry_delay) => {}
+        }
+        retry_delay = (retry_delay * 2).min(Duration::from_secs(2));
+    }
+}
+
+async fn reconcile_loop(
+    state: Arc<AppState>,
+    interval: Duration,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) {
     let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
     loop {
-        ticker.tick().await;
-        state.submit(Work::ScanRoots, None);
+        tokio::select! {
+            _ = shutdown.changed() => return,
+            _ = ticker.tick() => { state.submit(Work::ScanRoots, None); },
+        }
     }
 }
 
@@ -684,6 +1017,7 @@ impl WatchMsg {
         Self {
             paths: Vec::new(),
             force_full: true,
+            error: None,
         }
     }
 }
@@ -692,6 +1026,7 @@ impl WatchMsg {
 struct WatchMsg {
     paths: Vec<PathBuf>,
     force_full: bool,
+    error: Option<String>,
 }
 
 #[cfg(test)]

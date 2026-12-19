@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use unity_asset_search_core::{HighlightRange, MatchKind};
+use unity_asset_search_core::{HighlightRange, MatchKind, SearchDiagnostic};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchHit {
     pub guid: Option<String>,
@@ -26,6 +26,16 @@ pub struct SearchHit {
     pub highlight_name: Option<String>,
     #[serde(skip)]
     pub(crate) rank_fuzzy_score: i64,
+    #[serde(skip)]
+    pub(crate) rank_field_boost: f32,
+    #[serde(skip)]
+    pub(crate) rank_stage: u8,
+    #[serde(skip)]
+    pub(crate) rank_bm25: f32,
+    #[serde(skip)]
+    pub(crate) rank_normalized_path: String,
+    #[serde(skip)]
+    pub(crate) rank_normalized_name: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -47,6 +57,8 @@ pub struct SearchResponse {
     pub query: String,
     pub took_ms: u128,
     pub total_hits: usize,
+    pub fallback_used: bool,
+    pub diagnostics: SearchDiagnostic,
     pub hits: Vec<SearchHit>,
 }
 
@@ -109,7 +121,17 @@ pub struct ReferencesResponse {
     pub file_id: Option<i64>,
     pub took_ms: u128,
     pub total_hits: usize,
+    pub generation: u64,
+    pub truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
     pub hits: Vec<ReferenceHit>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum ReferenceDirection {
+    Incoming,
+    Outgoing,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -175,8 +197,37 @@ pub struct StatusResponse {
     pub respect_ignore_files: bool,
     #[serde(default)]
     pub respect_project_gitignore: bool,
+    #[serde(default)]
+    pub recovery_required: bool,
+    #[serde(default)]
+    pub watcher_healthy: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_watcher_error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub progress: Option<IndexProgress>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExtractionLimits {
+    pub max_objects: usize,
+    pub max_depth: usize,
+    pub max_refs: usize,
+    pub max_symbols: usize,
+    pub max_field_bytes: usize,
+    pub max_container_entries: usize,
+}
+
+impl Default for ExtractionLimits {
+    fn default() -> Self {
+        Self {
+            max_objects: 200_000,
+            max_depth: 64,
+            max_refs: 500_000,
+            max_symbols: 4_096,
+            max_field_bytes: 1_048_576,
+            max_container_entries: 50_000,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -195,6 +246,8 @@ pub struct SearchIndexOptions {
     pub max_bundle_container_entries_per_bundle: usize,
     pub respect_ignore_files: bool,
     pub respect_project_gitignore: bool,
+    #[serde(default)]
+    pub extraction_limits: ExtractionLimits,
 }
 
 impl Default for SearchIndexOptions {
@@ -204,6 +257,7 @@ impl Default for SearchIndexOptions {
             max_bundle_container_entries_per_bundle: 50_000,
             respect_ignore_files: true,
             respect_project_gitignore: true,
+            extraction_limits: ExtractionLimits::default(),
         }
     }
 }
@@ -229,9 +283,9 @@ impl IndexPaths {
         };
         let scan_roots = normalize_scan_roots(&project_root, scan_roots)?;
 
-        let index_data_dir = index_root_dir.join("tantivy-v3");
+        let index_data_dir = index_root_dir.join("tantivy-v4");
         let refs_index_data_dir = index_root_dir.join("refs-tantivy-v2");
-        let state_path = index_root_dir.join("state-v4.json");
+        let state_path = index_root_dir.join("state-v5.json");
 
         Ok(Self {
             project_root,
