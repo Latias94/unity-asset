@@ -8,6 +8,8 @@ use crate::{ResourceResolver, Result, StreamingInfo, UnityAssetError as Error, b
 pub use encode::{TextureEncodeOptions, encode_texture_image};
 use formats::Codec;
 pub use formats::TextureFormat;
+#[cfg(feature = "texture-advanced")]
+pub use formats::{AtcAlpha, decode_atc_rgba8_block};
 use image::{Rgba, RgbaImage};
 use unity_asset_binary::UnityVersion;
 use unity_asset_core::UnityClass;
@@ -199,27 +201,27 @@ impl Texture2DArray {
         let t = &self.texture;
         let s = &t.stream_data;
         let total = if s.is_streamed() {
-            s.size as usize
+            s.size
         } else {
-            t.image_data.len()
+            t.image_data.len() as u64
         };
-        let len = total / self.depth as usize;
-        if len == 0 || total % self.depth as usize != 0 {
+        let len = total / u64::from(self.depth);
+        if len == 0 || total % u64::from(self.depth) != 0 {
             return Err(Error::invalid_data("invalid texture array length"));
         }
-        let start = index as usize * len;
+        let start = u64::from(index) * len;
         if s.is_streamed() {
             let range = StreamingInfo {
                 path: s.path.clone(),
                 offset: s
                     .offset
-                    .checked_add(start as u64)
+                    .checked_add(start)
                     .ok_or_else(|| Error::invalid_data("layer offset overflow"))?,
-                size: len as u32,
+                size: len,
             };
             Ok(range.data(&[], resolver)?.into_owned())
         } else {
-            Ok(t.image_data[start..start + len].to_vec())
+            Ok(t.image_data[start as usize..(start + len) as usize].to_vec())
         }
     }
     pub fn decode_layer(

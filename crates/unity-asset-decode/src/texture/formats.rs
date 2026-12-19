@@ -62,10 +62,11 @@ macro_rules! formats {
     };
 }
 macro_rules! block {
-    ($decoder:ident, $layout:expr) => {{
+    ($decoder:ident, $layout:expr) => {{ block!(texture2ddecoder::$decoder, $layout) }};
+    ($decoder:path, $layout:expr) => {{
         #[cfg(feature = "texture-advanced")]
         {
-            Codec::Blocks(texture2ddecoder::$decoder, $layout)
+            Codec::Blocks($decoder, $layout)
         }
         #[cfg(not(feature = "texture-advanced"))]
         {
@@ -167,8 +168,8 @@ formats! { unity_crunch;
     PVRTC_RGB4 = 32 => block!(decode_pvrtc_4bpp, Layout::Pvrtc { block_width: 4, opaque: true }),
     PVRTC_RGBA4 = 33 => block!(decode_pvrtc_4bpp, Layout::Pvrtc { block_width: 4, opaque: false }),
     ETC_RGB4 = 34 => block!(decode_etc1, Layout::Square(4, 8)),
-    ATC_RGB4 = 35 => block!(decode_atc_rgb4, Layout::Square(4,8)),
-    ATC_RGBA8 = 36 => block!(decode_atc_rgba8, Layout::Square(4,16)),
+    ATC_RGB4 = 35 => block!(self::decode_atc_rgb4, Layout::Square(4,8)),
+    ATC_RGBA8 = 36 => block!(self::decode_atc_rgba8, Layout::Square(4,16)),
     EAC_R = 41 => eac::<1,false>(),
     EAC_R_SIGNED = 42 => eac::<1,true>(),
     EAC_RG = 43 => eac::<2,false>(),
@@ -195,7 +196,7 @@ formats! { unity_crunch;
     ASTC_HDR_10x10 = 70 => block!(decode_astc_10_10, Layout::Square(10, 16)),
     ASTC_HDR_12x12 = 71 => block!(decode_astc_12_12, Layout::Square(12, 16)),
     ETC_RGB4_3DS = 60 => block!(decode_etc1, Layout::Square(4,8)),
-    ETC_RGBA8_3DS = 61 => block!(decode_etc1, Layout::Square(4,8)),
+    ETC_RGBA8_3DS = 61 => block!(self::decode_etc1a4_3ds, Layout::Square(4,16)),
     RG16 = 62 => raw(2,|p|[p[0],p[1],0,255],Some(|p,o|o.extend(&p[..2]))),
     R8 = 63 => raw(1,|p|[p[0],0,0,255],Some(|p,o|o.push(p[0]))),
     ETC_RGB4Crunched = 64 => block!(decode_unity_crunch, Layout::Crunch),
@@ -232,6 +233,141 @@ fn crunch(unity: bool) -> Codec {
 }
 
 #[cfg(feature = "texture-advanced")]
+fn decode_tiles<const SIZE: usize>(
+    data: &[u8],
+    width: usize,
+    height: usize,
+    pixels: &mut [u32],
+    decode: impl Fn(&[u8; SIZE]) -> [u32; 16],
+) -> Result<(), &'static str> {
+    let mut blocks = data.as_chunks::<SIZE>().0.iter();
+    for top in (0..height).step_by(4) {
+        for left in (0..width).step_by(4) {
+            let tile = decode(blocks.next().ok_or("truncated texture block")?);
+            let columns = 4.min(width - left);
+            for row in 0..4.min(height - top) {
+                let start = (top + row) * width + left;
+                pixels[start..start + columns].copy_from_slice(&tile[row * 4..row * 4 + columns]);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "texture-advanced")]
+fn decode_etc1a4_3ds(
+    data: &[u8],
+    width: usize,
+    height: usize,
+    pixels: &mut [u32],
+) -> Result<(), &'static str> {
+    decode_tiles::<16>(data, width, height, pixels, |block| {
+        let mut tile = [0; 16];
+        texture2ddecoder::decode_etc1_block(&block[8..], &mut tile);
+        for (index, pixel) in tile.iter_mut().enumerate() {
+            let nibble = (index % 4) * 4 + index / 4;
+            let alpha = explicit_alpha(block, nibble);
+            *pixel = (*pixel & 0x00ff_ffff) | (u32::from(alpha) << 24);
+        }
+        tile
+    })
+}
+
+#[cfg(feature = "texture-advanced")]
+fn atc_colors(block: &[u8]) -> [u32; 16] {
+    let first = word(block);
+    let second = word(&block[2..]);
+    let expand5 = |value: u16| ((value & 31) << 3) | ((value & 31) >> 2);
+    let green = (second >> 5) & 63;
+    let low = [first, first >> 5, first >> 10].map(expand5);
+    let high = [
+        expand5(second),
+        (green << 2) | (green >> 4),
+        expand5(second >> 11),
+    ];
+    let palette: [[u8; 4]; 3] = std::array::from_fn(|channel| {
+        let (base, end) = (low[channel], high[channel]);
+        if first & 0x8000 == 0 {
+            [
+                base,
+                (5 * base + 3 * end) / 8,
+                (3 * base + 5 * end) / 8,
+                end,
+            ]
+        } else {
+            [0, base.saturating_sub(end / 4), base, end]
+        }
+        .map(|value| value as u8)
+    });
+    let selectors = u32::from_le_bytes(block[4..8].try_into().unwrap());
+    std::array::from_fn(|index| {
+        let slot = ((selectors >> (2 * index)) & 3) as usize;
+        u32::from_le_bytes([palette[0][slot], palette[1][slot], palette[2][slot], 255])
+    })
+}
+
+#[cfg(feature = "texture-advanced")]
+fn decode_atc_rgb4(
+    data: &[u8],
+    width: usize,
+    height: usize,
+    pixels: &mut [u32],
+) -> Result<(), &'static str> {
+    decode_tiles::<8>(data, width, height, pixels, |block| atc_colors(block))
+}
+
+#[cfg(feature = "texture-advanced")]
+fn explicit_alpha(block: &[u8], index: usize) -> u8 {
+    ((block[index / 2] >> ((index % 2) * 4)) & 15) * 17
+}
+
+#[cfg(feature = "texture-advanced")]
+fn alpha_palette(block: &[u8]) -> [u8; 8] {
+    let (first, second) = (u16::from(block[0]), u16::from(block[1]));
+    let mut palette = [block[0], block[1], 0, 0, 0, 0, 0, 255];
+    let steps = if first > second { 7 } else { 5 };
+    for weight in 1..steps {
+        palette[weight as usize + 1] = (((steps - weight) * first + weight * second) / steps) as u8;
+    }
+    palette
+}
+
+#[cfg(feature = "texture-advanced")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AtcAlpha {
+    Explicit,
+    Interpolated,
+}
+
+#[cfg(feature = "texture-advanced")]
+pub fn decode_atc_rgba8_block(block: &[u8; 16], mode: AtcAlpha) -> [[u8; 4]; 16] {
+    let colors = atc_colors(&block[8..]);
+    let palette = alpha_palette(block);
+    let selectors = u64::from_le_bytes(block[..8].try_into().unwrap()) >> 16;
+    std::array::from_fn(|index| {
+        let [blue, green, red, _] = colors[index].to_le_bytes();
+        let alpha = match mode {
+            AtcAlpha::Explicit => explicit_alpha(block, index),
+            AtcAlpha::Interpolated => palette[((selectors >> (3 * index)) & 7) as usize],
+        };
+        [red, green, blue, alpha]
+    })
+}
+
+#[cfg(feature = "texture-advanced")]
+fn decode_atc_rgba8(
+    data: &[u8],
+    width: usize,
+    height: usize,
+    pixels: &mut [u32],
+) -> Result<(), &'static str> {
+    decode_tiles(data, width, height, pixels, |block| {
+        decode_atc_rgba8_block(block, AtcAlpha::Interpolated)
+            .map(|[red, green, blue, alpha]| u32::from_le_bytes([blue, green, red, alpha]))
+    })
+}
+
+#[cfg(feature = "texture-advanced")]
 fn decode_dxt<const EXPLICIT: bool>(
     data: &[u8],
     width: usize,
@@ -242,12 +378,7 @@ fn decode_dxt<const EXPLICIT: bool>(
     for y in (0..height).step_by(4) {
         for x in (0..width).step_by(4) {
             let b = blocks.next().ok_or("truncated DXT block")?;
-            let (a0, a1) = (u16::from(b[0]), u16::from(b[1]));
-            let mut alpha = [b[0], b[1], 0, 0, 0, 0, 0, 255];
-            let steps = if a0 > a1 { 7 } else { 5 };
-            for i in 1..steps {
-                alpha[i as usize + 1] = (((steps - i) * a0 + i * a1) / steps) as u8;
-            }
+            let alpha = alpha_palette(b);
             // BC2 and BC3 always have four colors, even for equal or reversed endpoints.
             let c0 = rgb565(&b[8..]);
             let c1 = rgb565(&b[10..]);
@@ -264,7 +395,7 @@ fn decode_dxt<const EXPLICIT: bool>(
                     let i = row * 4 + col;
                     let [r, g, blue, _] = colors[((ci >> (2 * i)) & 3) as usize];
                     let a = if EXPLICIT {
-                        ((b[i / 2] >> ((i % 2) * 4)) & 15) * 17
+                        explicit_alpha(b, i)
                     } else {
                         alpha[((ai >> (3 * i)) & 7) as usize]
                     };

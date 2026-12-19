@@ -59,8 +59,11 @@ const STENCIL: &[&str] = &[
 ];
 fn value(v: &V, key: &str, labels: &[&str]) -> Option<String> {
     let field = v.get(key)?;
-    let name = text(field, "name");
-    if !name.is_empty() {
+    if let Some(name) = field
+        .get("name")
+        .and_then(|name| name.as_str().or_else(|| name.get("name")?.as_str()))
+        .filter(|name| !name.is_empty())
+    {
         return Some(format!("[{name}]"));
     }
     let raw = field.get("val").unwrap_or(field);

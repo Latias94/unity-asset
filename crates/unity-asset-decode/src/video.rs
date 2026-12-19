@@ -15,7 +15,11 @@ pub struct VideoClip {
 }
 impl VideoClip {
     pub fn from_class(c: &UnityClass) -> Result<Self> {
-        let field = |k| c.get(k).map_or(Ok(0), |v| uint(Some(v), k));
+        let field = |key, alias| {
+            c.get(key)
+                .or_else(|| c.get(alias))
+                .map_or(Ok(0), |value| uint(Some(value), key))
+        };
         Ok(Self {
             name: c.name().unwrap_or_default().into(),
             original_path: c
@@ -27,8 +31,8 @@ impl VideoClip {
                 c.get("m_ExternalResources")
                     .or_else(|| c.get("m_StreamData")),
             )?,
-            width: field("m_Width")?,
-            height: field("m_Height")?,
+            width: field("Width", "m_Width")?,
+            height: field("Height", "m_Height")?,
             frame_rate: c.get("m_FrameRate").and_then(|v| v.as_f64()).unwrap_or(0.),
             frame_count: c.get("m_FrameCount").and_then(|v| v.as_u64()).unwrap_or(0),
             video_data: bytes(c.get("m_VideoData").or_else(|| c.get("m_Data")))?,
@@ -64,6 +68,30 @@ impl VideoClip {
             .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric()))
             .unwrap_or("bin")
     }
+}
+#[test]
+fn video_dimensions_and_large_stream_metadata() {
+    use unity_asset_core::UnityValue;
+    let mut class = UnityClass::new(329, "VideoClip");
+    class.set("Width", 1920);
+    class.set("Height", 1080);
+    class.set("m_Width", 0);
+    class.set("m_Height", 0);
+    let size = (1u64 << 32) + 17;
+    class.set(
+        "m_ExternalResources",
+        UnityValue::object(
+            [
+                ("m_Source".into(), "movie.resource".into()),
+                ("m_Size".into(), size.into()),
+            ]
+            .into(),
+        ),
+    );
+    let clip = VideoClip::from_class(&class).unwrap();
+    assert_eq!((clip.width, clip.height), (1920, 1080));
+    assert_eq!(clip.external_resources.size, size);
+    assert!(clip.external_resources.is_streamed());
 }
 #[test]
 fn video_stream_and_signatures() {

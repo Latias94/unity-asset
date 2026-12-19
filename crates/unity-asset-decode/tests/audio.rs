@@ -79,6 +79,17 @@ fn pcm_depths_and_truncated_data() {
     }
 }
 #[test]
+fn surround_flags_do_not_shift_the_payload() {
+    for (flag, channels) in [(2u64, 6u16), (3, 8)] {
+        let bits = (1 << 34) | (flag << 5) | (8 << 1);
+        let data = vec![42; usize::from(channels) * 2];
+        let bytes = bank(1, 2, 1, &bits.to_le_bytes(), &[], &data);
+        let sound = extract_fsb5(&bytes, 0).unwrap();
+        assert_eq!((sound.channels, sound.data_offset), (channels, 0));
+        assert_eq!(sound.payload, data);
+    }
+}
+#[test]
 fn version_zero_subsounds_names_offsets_and_extra_chunks() {
     let mut headers = ((2u64 << 34) | 17).to_le_bytes().to_vec();
     for (kind, body, more) in [
@@ -89,8 +100,8 @@ fn version_zero_subsounds_names_offsets_and_extra_chunks() {
         headers.extend(((kind << 25) | ((body.len() as u32) << 1) | u32::from(more)).to_le_bytes());
         headers.extend(body);
     }
-    headers.extend(((1u64 << 34) | (1 << 6) | 18).to_le_bytes());
-    let mut data = vec![0; 16];
+    headers.extend(((1u64 << 34) | (1 << 7) | 18).to_le_bytes());
+    let mut data = vec![0; 32];
     data.extend([0, 64]);
     let bytes = bank(0, 2, 2, &headers, b"\x08\0\0\0\x0a\0\0\0A\0B\0", &data);
     let parsed = inspect_fsb5(&bytes).unwrap();
@@ -100,7 +111,7 @@ fn version_zero_subsounds_names_offsets_and_extra_chunks() {
         (a.channels, a.frequency, a.loop_points),
         (2, 32000, Some((0, 1)))
     );
-    assert_eq!(a.payload.len(), 16);
+    assert_eq!(a.payload.len(), 32);
     assert_eq!(a.decode().unwrap().samples.len(), 4);
     let b = extract_fsb5(&bytes, 1).unwrap();
     assert_eq!(b.name.as_deref(), Some("B"));

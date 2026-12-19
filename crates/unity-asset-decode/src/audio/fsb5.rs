@@ -144,8 +144,8 @@ pub fn inspect_fsb5(mut data: &[u8]) -> Result<Fsb5<'_>> {
         .get(frequency_index as usize)
         .copied()
         .unwrap_or(0);
-        let mut channels = 1 + ((bits >> 5) & 1) as u16;
-        let data_offset = (((bits >> 6) & 0x0fff_ffff) * 16) as u32;
+        let mut channels = [1, 2, 6, 8][((bits >> 5) & 3) as usize];
+        let data_offset = (((bits >> 7) & 0x07ff_ffff) * 32) as u32;
         let samples = (bits >> 34) as u32;
         let mut chunks = Vec::new();
         let mut loop_points = None;

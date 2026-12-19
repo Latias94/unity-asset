@@ -249,11 +249,19 @@ impl Sprite {
         let texture = lookup(data.texture)?;
         let alpha = data.alpha_texture.map(lookup).transpose()?;
         let cropped = data.crop(texture, alpha)?;
-        if data.settings().packing_mode == 0
-            && let Some(mesh) = &self.mesh
-            && mesh.triangles().next().is_some()
-        {
-            return self.render(mesh, data, texture, alpha, &cropped);
+        if data.settings().packing_mode == 0 {
+            if let Some(mesh) = self
+                .mesh
+                .as_ref()
+                .filter(|mesh| mesh.triangles().next().is_some())
+            {
+                return self.render(mesh, data, texture, alpha, &cropped);
+            }
+            if data.settings().packed {
+                return Err(Error::unsupported(
+                    "tight-packed sprite is missing render mesh geometry",
+                ));
+            }
         }
         Ok(cropped)
     }
