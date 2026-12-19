@@ -24,7 +24,8 @@ exclude = [
 [dependencies]
 unity-asset-core = { path = "../unity-asset-core", version = "0.3.0" }
 unity-asset-yaml = { path = "../unity-asset-yaml", version = "0.3.0" }
-unity-asset-binary = { path = "../unity-asset-binary", version = "0.3.0" }
+unity-asset-binary = { path = "../unity-asset-binary", version = "0.3.0", default-features = false }
+unity-asset-decode = { path = "../unity-asset-decode", version = "0.3.0", optional = true, features = ["full"] }
 indexmap.workspace = true
 ignore.workspace = true
 rayon.workspace = true
@@ -36,12 +37,12 @@ zip.workspace = true
 default = ["write", "mmap"]
 write = ["unity-asset-binary/write"]
 mmap = ["unity-asset-binary/mmap"]
+decode = ["dep:unity-asset-decode"]
 
 [dev-dependencies]
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
-unity-asset-decode = { path = "../unity-asset-decode", version = "0.3.0", features = ["full"] }
 
 [package.metadata.docs.rs]
 features = ["write", "mmap"]

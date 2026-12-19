@@ -1,0 +1,342 @@
+//! Owned inputs and stable directory indices. Only successful decodes are cached.
+use crate::{
+    binary::{AssetBundle, DataView, DecodedObject, ReadOptions, SerializedFile, WebFile},
+    *,
+};
+use std::{
+    collections::{BTreeMap, HashMap},
+    fs::File,
+    io::Read,
+    path::{Path, PathBuf},
+    sync::OnceLock,
+};
+
+#[derive(Default)]
+pub struct DocumentStore {
+    document: OnceLock<Box<YamlDocument>>,
+    input: Option<DataView>,
+}
+impl DocumentStore {
+    fn get(&self, path: &Path) -> Result<&YamlDocument> {
+        if let Some(doc) = self.document.get() {
+            return Ok(doc);
+        }
+        let doc = match &self.input {
+            Some(data) => YamlDocument::from_bytes(data)?,
+            None => YamlDocument::load(path)?,
+        };
+        Ok(self.document.get_or_init(|| Box::new(doc)))
+    }
+}
+#[derive(Default)]
+struct CachedObject {
+    decoded: OnceLock<Box<DecodedObject>>,
+    pointers: OnceLock<Vec<PPtr>>,
+}
+
+pub struct Source {
+    pub id: SourceId,
+    pub origin: BinarySource,
+    pub is_dependency: bool,
+    pub kind: FileKind,
+    pub(crate) memory_only: bool,
+    pub(crate) files: BTreeMap<usize, SerializedFile>,
+    bundle: Option<Box<AssetBundle>>,
+    web: Option<Box<WebFile>>,
+    yaml: DocumentStore,
+    objects: HashMap<(usize, PathId), CachedObject>,
+}
+impl Source {
+    pub(crate) fn new(origin: BinarySource, kind: FileKind) -> Self {
+        Self {
+            id: SourceId(0),
+            origin,
+            kind,
+            is_dependency: false,
+            memory_only: false,
+            files: BTreeMap::new(),
+            bundle: None,
+            web: None,
+            yaml: DocumentStore::default(),
+            objects: HashMap::new(),
+        }
+    }
+    pub fn bundle(&self) -> Option<&AssetBundle> {
+        self.bundle.as_deref()
+    }
+    pub fn web_file(&self) -> Option<&WebFile> {
+        self.web.as_deref()
+    }
+    pub fn serialized_file(&self, index: usize) -> Result<&SerializedFile> {
+        self.files
+            .get(&index)
+            .ok_or_else(|| Error::not_found("serialized file"))
+    }
+    pub fn serialized_files(&self) -> impl Iterator<Item = (usize, &SerializedFile)> {
+        self.files.iter().map(|(&i, f)| (i, f))
+    }
+    pub fn document(&self) -> Result<&YamlDocument> {
+        if self.kind != FileKind::Yaml {
+            return Err(Error::invalid_data("expected YAML"));
+        }
+        self.yaml.get(self.origin.path())
+    }
+    pub(crate) fn file_name(&self, i: usize) -> &str {
+        self.bundle()
+            .map_or_else(|| self.origin.name(), |b| &b.nodes()[i].name)
+    }
+    pub(crate) fn decoded(
+        &self,
+        i: usize,
+        id: PathId,
+        opts: ReadOptions,
+    ) -> Result<&DecodedObject> {
+        let cell = self
+            .objects
+            .get(&(i, id))
+            .ok_or_else(|| Error::not_found(format!("object {id}")))?;
+        let cell = &cell.decoded;
+        if let Some(obj) = cell.get() {
+            return Ok(obj);
+        }
+        let obj = self.files[&i].object(id).unwrap().read_with_options(opts)?;
+        Ok(cell.get_or_init(|| Box::new(obj)))
+    }
+    pub(crate) fn scan_pptrs(&self, i: usize, id: PathId, opts: ReadOptions) -> Result<&[PPtr]> {
+        let cell = &self
+            .objects
+            .get(&(i, id))
+            .ok_or_else(|| Error::not_found("object"))?
+            .pointers;
+        if let Some(pointers) = cell.get() {
+            return Ok(pointers);
+        }
+        let pointers = self.files[&i]
+            .object(id)
+            .unwrap()
+            .scan_pptrs_with_options(opts)?;
+        Ok(cell.get_or_init(|| pointers))
+    }
+    pub(crate) fn parse(origin: BinarySource, data: DataView) -> Result<Self> {
+        let kind = FileKind::sniff(Path::new(origin.name()), &data);
+        let mut s = Self::new(origin, kind);
+        match kind {
+            FileKind::Yaml if s.origin.entry().is_some() => s.yaml.input = Some(data),
+            FileKind::Yaml => {
+                s.yaml.document = OnceLock::from(Box::new(YamlDocument::from_bytes(&data)?))
+            }
+            FileKind::Bundle => {
+                let b = AssetBundle::from_view(data)?;
+                for (i, _) in b
+                    .nodes()
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, n)| n.is_serialized_file())
+                {
+                    s.files.insert(i, b.serialized_file(i)?);
+                }
+                s.bundle = Some(Box::new(b));
+            }
+            FileKind::SerializedFile => {
+                s.files.insert(0, SerializedFile::from_view(data)?);
+            }
+            FileKind::WebFile => s.web = Some(Box::new(WebFile::from_view(data)?)),
+            _ => return Err(Error::unsupported(format!("input {:?}", s.origin))),
+        }
+        for (&i, f) in &s.files {
+            for o in f.objects() {
+                s.objects.insert((i, o.path_id), CachedObject::default());
+            }
+        }
+        Ok(s)
+    }
+}
+#[derive(Default)]
+pub struct SourceStore {
+    pub(crate) entries: Vec<Source>,
+    lookup: HashMap<BinarySource, SourceId>,
+    pub(crate) revision: u64,
+}
+impl SourceStore {
+    pub fn get(&self, id: SourceId) -> Result<&Source> {
+        self.entries
+            .get(id.0 as usize)
+            .ok_or_else(|| Error::not_found(format!("source {}", id.0)))
+    }
+    pub fn find(&self, origin: &BinarySource) -> Option<SourceId> {
+        self.lookup.get(origin).copied()
+    }
+    pub fn parsed_documents(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|s| s.yaml.document.get().is_some())
+            .count()
+    }
+    pub(crate) fn clear_schema_cache(&mut self) {
+        for s in &mut self.entries {
+            for cell in s.objects.values_mut() {
+                *cell = CachedObject::default();
+            }
+        }
+    }
+    fn promote(&mut self, id: SourceId) {
+        let source = &mut self.entries[id.0 as usize];
+        if source.is_dependency {
+            source.is_dependency = false;
+            self.revision += 1;
+        }
+    }
+    pub(crate) fn insert(&mut self, mut src: Source) -> Result<SourceId> {
+        if let Some(id) = self.find(&src.origin) {
+            if !src.is_dependency {
+                self.promote(id);
+            }
+            return Ok(id);
+        }
+        let id = SourceId(
+            u32::try_from(self.entries.len())
+                .map_err(|_| Error::invalid_data("too many sources"))?,
+        );
+        src.id = id;
+        self.lookup.insert(src.origin.clone(), id);
+        self.entries.push(src);
+        self.revision += 1;
+        Ok(id)
+    }
+    pub(crate) fn expand(
+        &mut self,
+        origin: BinarySource,
+        data: DataView,
+        dep: bool,
+    ) -> Result<SourceId> {
+        let mut src = Source::parse(origin, data)?;
+        src.is_dependency = dep;
+        let mut children = vec![];
+        if let Some(web) = src.web_file() {
+            for (i, n) in web.files().iter().enumerate() {
+                let view = web.entry(i)?;
+                if matches!(
+                    FileKind::sniff(Path::new(&n.name), &view),
+                    FileKind::SerializedFile | FileKind::Bundle | FileKind::Yaml
+                ) {
+                    let mut child = Source::parse(
+                        BinarySource::WebEntry {
+                            web_path: src.origin.path().to_owned(),
+                            entry_name: n.name.clone(),
+                        },
+                        view,
+                    )?;
+                    child.is_dependency = dep;
+                    children.push(child)
+                }
+            }
+        }
+        let id = self.insert(src)?;
+        for child in children {
+            self.insert(child)?;
+        }
+        Ok(id)
+    }
+    pub(crate) fn load(&mut self, path: &Path, dep: bool) -> Result<SourceId> {
+        let path = path.canonicalize()?;
+        let origin = BinarySource::Path(path.clone());
+        if let Some(id) = self.find(&origin) {
+            if !dep {
+                self.promote(id);
+            }
+            return Ok(id);
+        }
+        if path
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("zip") || s.eq_ignore_ascii_case("apk"))
+        {
+            return self.archive(&path, dep);
+        }
+        let mut data = std::fs::read(&path)?;
+        if path.extension().is_some_and(|s| s == "split0") {
+            for i in 1.. {
+                match File::open(path.with_extension(format!("split{i}"))) {
+                    Ok(mut f) => {
+                        f.read_to_end(&mut data)?;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
+        self.expand(origin, data.into(), dep)
+    }
+    fn archive(&mut self, path: &Path, dep: bool) -> Result<SourceId> {
+        let mut archive = zip::ZipArchive::new(File::open(path)?).map_err(zip_error)?;
+        let names = archive
+            .file_names()
+            .map(|s| s.map(|s| s.into_owned()).map_err(zip_error))
+            .collect::<Result<Vec<_>>>()?;
+        let mut first = None;
+        for entry_name in names {
+            if entry_name.ends_with('/')
+                || entry_name
+                    .rsplit_once(".split")
+                    .is_some_and(|(_, i)| i.parse::<u32>().is_ok_and(|n| n > 0))
+            {
+                continue;
+            }
+            let split = entry_name.strip_suffix(".split0");
+            let mut data = Vec::new();
+            for i in 0.. {
+                let part = match (split, i) {
+                    (_, 0) => entry_name.clone(),
+                    (Some(base), _) => format!("{base}.split{i}"),
+                    _ => break,
+                };
+                let Some(index) = archive.index_for_name(&part) else {
+                    break;
+                };
+                let mut entry = archive.by_index(index).map_err(zip_error)?;
+                if data.len() < 128 {
+                    entry
+                        .by_ref()
+                        .take(128 - data.len() as u64)
+                        .read_to_end(&mut data)?;
+                    if data.len() < 128 && split.is_some() {
+                        continue;
+                    }
+                    if !FileKind::sniff(Path::new(&entry_name), &data).loadable() {
+                        break;
+                    }
+                }
+                entry.read_to_end(&mut data)?;
+            }
+            if !matches!(
+                FileKind::sniff(Path::new(&entry_name), &data),
+                FileKind::Yaml | FileKind::Bundle | FileKind::SerializedFile | FileKind::WebFile
+            ) {
+                continue;
+            }
+            let id = self.expand(
+                BinarySource::ArchiveEntry {
+                    archive_path: path.to_owned(),
+                    entry_name,
+                },
+                data.into(),
+                dep,
+            )?;
+            first.get_or_insert(id);
+        }
+        first.ok_or_else(|| Error::not_found("Unity entries in archive"))
+    }
+}
+pub(crate) fn zip_error(e: zip::result::ZipError) -> Error {
+    Error::format(e.to_string())
+}
+pub(crate) fn basename(s: &str) -> &str {
+    s.rsplit(['/', '\\']).next().unwrap_or_default()
+}
+pub(crate) fn sibling(path: &Path, name: &str) -> Result<PathBuf> {
+    let name = basename(name);
+    if name.is_empty() || name == "." || name == ".." || name.contains(':') {
+        return Err(Error::invalid_data("invalid resource name"));
+    }
+    Ok(path.with_file_name(name))
+}
