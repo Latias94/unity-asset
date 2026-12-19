@@ -12,6 +12,20 @@ pub struct WebFile {
 fn valid(s: &[u8]) -> bool {
     s.starts_with(b"UnityWebData") || s.starts_with(b"TuanjieWebData")
 }
+/// Brotli has no magic. Bound both compressed input and decoded output during discovery.
+pub(crate) fn brotli_prefix(bytes: &[u8]) -> bool {
+    use std::io::Read;
+    if bytes.len() < 4 {
+        return false;
+    }
+    let mut decoder = brotli::Decompressor::new(&bytes[..bytes.len().min(64)], 64);
+    let mut header = [0; 18];
+    decoder.read_exact(&mut header[..16]).is_ok()
+        && (header.starts_with(b"UnityWebData1.0\0")
+            || (header.starts_with(b"TuanjieWebData1.")
+                && decoder.read_exact(&mut header[16..]).is_ok()
+                && &header[16..] == b"0\0"))
+}
 impl WebFile {
     pub fn from_bytes(data: Vec<u8>) -> Result<Self> {
         Self::from_view(data.into())

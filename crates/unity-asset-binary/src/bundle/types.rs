@@ -37,7 +37,7 @@ pub struct BundleLimits {
 impl Default for BundleLimits {
     fn default() -> Self {
         Self {
-            max_block_size: 1 << 30,
+            max_block_size: crate::compression::MAX_OUTPUT,
             max_node_size: 2 << 30,
             max_blocks: 1 << 20,
             max_nodes: 1 << 20,
@@ -63,6 +63,65 @@ impl AssetBundle {
     pub fn nodes(&self) -> &[DirectoryNode] {
         &self.nodes
     }
+    /// Versions 1-5 have no directory flags. Their directory offsets refer
+    /// directly to the already decompressed legacy payload.
+    pub fn node_is_serialized_file(&self, index: usize) -> bool {
+        let Some(node) = self.nodes.get(index) else {
+            return false;
+        };
+        if self.header.version >= 6 {
+            return node.is_serialized_file();
+        }
+        if node.name.rsplit_once('.').is_some_and(|(_, ext)| {
+            ext.eq_ignore_ascii_case("ress") || ext.eq_ignore_ascii_case("resource")
+        }) {
+            return false;
+        }
+        let prefix = &self.data[node.offset..node.offset + node.size.min(48)];
+        crate::sniff_unity_file_kind_with_len(prefix, node.size as u64)
+            == Some(crate::UnityFileKind::SerializedFile)
+    }
+
+    /// Prefer a full archive path. Never guess between ambiguous basenames.
+    pub fn find_resource_node(&self, path: &str) -> Result<Option<usize>> {
+        fn normalized(path: &str) -> &str {
+            let path = path.trim_start_matches(['/', '\\']);
+            let path = if path
+                .get(..8)
+                .is_some_and(|p| p.eq_ignore_ascii_case("archive:"))
+            {
+                &path[8..]
+            } else {
+                path
+            };
+            path.trim_start_matches(['/', '\\'])
+        }
+        fn basename(path: &str) -> &str {
+            path.rsplit(['/', '\\']).next().unwrap_or_default()
+        }
+        let path = normalized(path);
+        for full in [true, false] {
+            let mut matches = self.nodes.iter().enumerate().filter(|(_, node)| {
+                let name = normalized(&node.name);
+                if full {
+                    name.len() == path.len()
+                        && name.bytes().zip(path.bytes()).all(|(a, b)| {
+                            a.eq_ignore_ascii_case(&b)
+                                || matches!((a, b), (b'/', b'\\') | (b'\\', b'/'))
+                        })
+                } else {
+                    basename(name).eq_ignore_ascii_case(basename(path))
+                }
+            });
+            if let Some((index, _)) = matches.next() {
+                if matches.next().is_some() {
+                    return Err(Error::conflict(format!("ambiguous bundle resource {path}")));
+                }
+                return Ok(Some(index));
+            }
+        }
+        Ok(None)
+    }
     pub fn blocks(&self) -> &[BlockInfo] {
         &self.blocks
     }
@@ -83,7 +142,12 @@ impl AssetBundle {
         }
         let src = &self.data[b.offset..b.offset + b.compressed_size];
         let bytes: Arc<[u8]> = CompressionCodec::from_flags(b.flags.into())?
-            .decompress(src, b.uncompressed_size)?
+            .decode(
+                src,
+                Some(b.uncompressed_size),
+                self.limits.max_block_size,
+                false,
+            )?
             .into();
         if bytes.len() <= self.limits.cache_bytes {
             let mut c = cache();

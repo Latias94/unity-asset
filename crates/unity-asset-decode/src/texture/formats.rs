@@ -126,7 +126,12 @@ formats! { unity_crunch;
     RGB565 = 7 => raw(2,rgb565,Some(pack565)),
     R16 = 9 => raw(2,|p|[high(p),0,0,255],Some(|p,o|o.extend([p[0];2]))),
     DXT1 = 10 => block!(decode_bc1, Layout::Square(4, 8)),
-    DXT5 = 12 => block!(decode_bc3, Layout::Square(4, 16)),
+    DXT5 = 12 => {
+        #[cfg(feature = "texture-advanced")]
+        { Codec::Blocks(decode_bc3, Layout::Square(4, 16)) }
+        #[cfg(not(feature = "texture-advanced"))]
+        { Codec::Unsupported }
+    },
     RGBA4444 = 13 => raw(2,nibbles,Some(pack4444)),
     BGRA32 = 14 => raw(4,|p|[p[2],p[1],p[0],p[3]],Some(|[r,g,b,a],o|o.extend([b,g,r,a]))),
     RHalf = 15 => raw(2,|p|[h(p),0,0,255],None),
@@ -181,10 +186,54 @@ formats! { unity_crunch;
     RGB48 = 73 => raw(6,|p|[high(p),high(&p[2..]),high(&p[4..]),255],None),
     RGBA64 = 74 => raw(8,|p|std::array::from_fn(|i|high(&p[i*2..])),None),
 }
+// texture2ddecoder 0.1.2 exposes only decoded pixels for both Crunch variants.
+// Its private unpackers send DXT5 through its BC1-style color path, so the
+// reversed-endpoint correction below applies only to uncrunched BC3 blocks.
 fn crunch(unity: bool) -> Codec {
     if unity {
         block!(decode_unity_crunch, Layout::Crunch)
     } else {
         block!(decode_crunch, Layout::Crunch)
     }
+}
+
+#[cfg(feature = "texture-advanced")]
+fn decode_bc3(
+    data: &[u8],
+    width: usize,
+    height: usize,
+    pixels: &mut [u32],
+) -> Result<(), &'static str> {
+    let mut blocks = data.as_chunks::<16>().0.iter();
+    for y in (0..height).step_by(4) {
+        for x in (0..width).step_by(4) {
+            let b = blocks.next().ok_or("truncated BC3 block")?;
+            let (a0, a1) = (u16::from(b[0]), u16::from(b[1]));
+            let mut alpha = [b[0], b[1], 0, 0, 0, 0, 0, 255];
+            let steps = if a0 > a1 { 7 } else { 5 };
+            for i in 1..steps {
+                alpha[i as usize + 1] = (((steps - i) * a0 + i * a1) / steps) as u8;
+            }
+            // BC3 always has four colors, even for equal or reversed endpoints.
+            let c0 = rgb565(&b[8..]);
+            let c1 = rgb565(&b[10..]);
+            let blend = |weight: u16| {
+                std::array::from_fn(|i| {
+                    ((weight * u16::from(c0[i]) + (3 - weight) * u16::from(c1[i])) / 3) as u8
+                })
+            };
+            let colors = [c0, c1, blend(2), blend(1)];
+            let ai = u64::from_le_bytes(b[..8].try_into().unwrap()) >> 16;
+            let ci = u32::from_le_bytes(b[12..].try_into().unwrap());
+            for row in 0..4.min(height - y) {
+                for col in 0..4.min(width - x) {
+                    let i = row * 4 + col;
+                    let [r, g, b, _] = colors[((ci >> (2 * i)) & 3) as usize];
+                    let a = alpha[((ai >> (3 * i)) & 7) as usize];
+                    pixels[(y + row) * width + x + col] = u32::from_le_bytes([b, g, r, a]);
+                }
+            }
+        }
+    }
+    Ok(())
 }

@@ -244,3 +244,113 @@ fn empty_inputs_and_errors() {
     assert!(YamlDocument::from_bytes(&[255]).is_err());
     assert!(YamlScanner::scan_bytes(&[255]).is_err());
 }
+
+#[test]
+fn multidoc_preserves_all_identities_in_order() {
+    let doc = fixture("MultiDoc.asset");
+    let expected = [
+        (129, 100100000),
+        (1, 1158508787625206),
+        (4, 4694383200289498),
+        (114, 114056957583938824),
+        (212, 212685313502090504),
+    ];
+    let scan = YamlScanner::scan(doc.source()).unwrap();
+    assert_eq!(doc.entries().len(), 5);
+    assert_eq!(scan.len(), 5);
+    for ((entry, summary), (id, anchor)) in doc.entries().iter().zip(scan).zip(expected) {
+        assert_eq!(
+            (entry.class.class_id, entry.anchor),
+            (ClassId(id), PathId(anchor))
+        );
+        assert_eq!(
+            (summary.class_id, summary.file_id),
+            (entry.class.class_id, entry.anchor)
+        );
+        assert_eq!(summary.class_name, entry.class.class_name);
+    }
+}
+
+#[test]
+fn paths_share_empty_keys_and_nested_indices() {
+    let mut doc =
+        YamlDocument::parse("defines: {'': 1}\na: {'': {b: 2}}\nrows: [[{'': 3}]]\n").unwrap();
+    for (path, n) in [("defines.", 1), ("a..b", 2), ("rows[0][0].", 3)] {
+        let class = &doc.get(0).unwrap().class;
+        let mut root = V::object(class.properties().clone());
+        assert_eq!(root.get_path(""), Some(&root));
+        assert_eq!(root.get_path(path), Some(&V::Int(n)));
+        assert_eq!(class.get_path(path), Some(&V::Int(n)));
+        *root.get_path_mut(path).unwrap() = V::Int(n + 10);
+        doc.set_path(0, path, n + 10).unwrap();
+        let parsed = YamlDocument::parse(&doc.to_yaml_string()).unwrap();
+        assert_eq!(
+            parsed.get(0).unwrap().class.get_path(path),
+            root.get_path(path)
+        );
+    }
+}
+
+#[test]
+fn flow_key_ending_in_dash_needs_colon() {
+    let mut doc = YamlDocument::parse("obj: {item-, other: 2}\n").unwrap();
+    doc.set_path(0, "obj.item-", 7).unwrap();
+    for other in [2, 9] {
+        if other == 9 {
+            doc.set_path(0, "obj.other", other).unwrap();
+        }
+        let parsed = YamlDocument::parse(&doc.to_yaml_string()).unwrap();
+        let class = &parsed.get(0).unwrap().class;
+        assert_eq!(class.get_path("obj.item-"), Some(&V::Int(7)));
+        assert_eq!(class.get_path("obj.other"), Some(&V::Int(other)));
+    }
+}
+
+#[test]
+fn untagged_identity_is_transactional() {
+    for src in ["key: 1\n", "GameObject: {key: 1}\n"] {
+        let mut doc = YamlDocument::parse(src).unwrap();
+        assert!(
+            doc.edit_entry(0, |c| {
+                c.set("key", 2);
+                c.class_id = ClassId(4);
+            })
+            .is_err()
+        );
+        assert!(
+            doc.edit_entry(0, |c| c.class_name = "UnknownType".into())
+                .is_err()
+        );
+        assert_eq!(doc.to_yaml_string(), src);
+        assert_eq!(doc.get(0).unwrap().class.get("key"), Some(&V::Int(1)));
+        if src.starts_with("GameObject") {
+            doc.edit_entry(0, |c| {
+                c.class_id = ClassId(4);
+                c.class_name = "Transform".into();
+            })
+            .unwrap();
+        }
+        doc.set_field(0, "key", 3).unwrap();
+        let parsed = YamlDocument::parse(&doc.to_yaml_string()).unwrap();
+        assert_eq!(parsed.get(0).unwrap().class, doc.get(0).unwrap().class);
+    }
+}
+
+#[test]
+fn scanner_retracts_duplicate_field_subtrees() {
+    let src = "--- !u!114 &1\nMonoBehaviour:\n  m_Children: [{fileID: 12}]\n  m_Component: [{component: {fileID: 34}}]\n  m_Script: {fileID: 1, guid: abcdefabcdefabcdefabcdefabcdefab}\n  nested: {x: {fileID: 5}, x: 0}\n  m_Children: []\n  m_Component: [{component: {fileID: -56}}]\n  m_Script: {fileID: 0}\n";
+    let doc = YamlDocument::parse(src).unwrap();
+    let cls = &doc.get(1).unwrap().class;
+    let scan = YamlScanner::scan(src).unwrap().remove(0);
+    assert_eq!(cls.get("m_Children"), Some(&V::Array(vec![])));
+    assert!(scan.children.is_empty());
+    assert_eq!(scan.components, [PathId(-56)]);
+    assert_eq!(scan.script_guid, None);
+    assert_eq!(scan.references.len(), 2);
+    for r in scan.references {
+        assert_eq!(
+            Some(r.reference),
+            unity_asset_yaml::YamlRef::from_unity_value(cls.get_path(&r.path).unwrap())
+        );
+    }
+}

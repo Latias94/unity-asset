@@ -158,3 +158,31 @@ fn nested_json_registry() -> Result<()> {
     assert_eq!(v.get("m_Width").unwrap().as_i64(), Some(12));
     Ok(())
 }
+
+#[test]
+fn legacy_json_wildcards_cover_editor_and_release() -> Result<()> {
+    let json = r#"{"schema":1,"entries":[
+        {"class_id":28,"unity_version":"","type_tree":{"nodes":[{"type_name":"Texture2D","name":"Base"}]}},
+        {"class_id":114,"script_id":"01010101010101010101010101010101","unity_version":"","type_tree":{"nodes":[{"type_name":"Script","name":"Base"}]}},
+        {"class_id":49,"mode":"Editor","type_tree":{"nodes":[{"type_name":"TextAsset","name":"Base"}]}}
+    ]}"#;
+    for json in [json.to_owned(), json.replace("schema\":1", "schema\":2")] {
+        let registry = JsonTypeTreeRegistry::from_reader(json.as_bytes())?;
+        for mode in [SchemaMode::Editor, SchemaMode::Release] {
+            let mut k = key(mode);
+            assert_eq!(
+                registry.resolve(&k)?.unwrap().coverage,
+                SchemaCoverage::Complete
+            );
+            k.class_id = 49.into();
+            assert_eq!(registry.resolve(&k)?.is_some(), mode == SchemaMode::Editor);
+            k.class_id = 114.into();
+            k.script_id = Some(unity_asset_core::ScriptId([1; 16]));
+            assert_eq!(
+                registry.resolve(&k)?.unwrap().coverage,
+                SchemaCoverage::Complete
+            );
+        }
+    }
+    Ok(())
+}

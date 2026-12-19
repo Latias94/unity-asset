@@ -68,7 +68,7 @@ fn tree_data(b: &mut Vec<u8>, v: u32, shared: bool) {
     }
     b.extend(payload)
 }
-fn fixture(v: u32, trees: bool) -> Vec<u8> {
+pub(super) fn fixture(v: u32, trees: bool) -> Vec<u8> {
     let mut m = vec![];
     if v >= 7 {
         nul(&mut m, "2022.3.48f1")
@@ -192,8 +192,16 @@ fn fixture(v: u32, trees: bool) -> Vec<u8> {
 #[test]
 fn legacy_extended_and_shared() -> Result<()> {
     for v in 1..=26 {
-        let f =
-            SerializedFile::from_bytes(fixture(v, true)).unwrap_or_else(|e| panic!("v{v}: {e}"));
+        let data = fixture(v, true);
+        assert_eq!(
+            sniff_unity_file_kind_with_len(&data[..48], data.len() as u64),
+            Some(UnityFileKind::SerializedFile)
+        );
+        assert_eq!(
+            sniff_unity_file_kind_with_len(&data[..48], data.len() as u64 + 1),
+            None
+        );
+        let f = SerializedFile::from_bytes(data).unwrap_or_else(|e| panic!("v{v}: {e}"));
         assert_eq!(f.header().version, v);
         assert_eq!(f.objects()[0].path_id, PathId(8));
         assert_eq!(
@@ -281,6 +289,21 @@ fn compose_rollback_and_external_identity() -> Result<()> {
         Err(UnityAssetError::TypeMismatch { .. })
     ));
     assert_eq!(session.edits().get(-42), Some(pending.as_slice()));
+    for mutation in 0..3 {
+        assert!(
+            session
+                .edit_object(-42, |c| {
+                    match mutation {
+                        0 => c.class_id = 1.into(),
+                        1 => c.class_name = "Other".into(),
+                        _ => c.set("extra", 1),
+                    }
+                    Ok(())
+                })
+                .is_err()
+        );
+        assert_eq!(session.edits().get(-42), Some(pending.as_slice()));
+    }
     for (guid, type_) in [(1, 0), (2, 0), (2, 3), (1, 0)] {
         session.edits_mut().add_external(FileIdentifier {
             guid: Guid([guid; 16]),
@@ -313,5 +336,42 @@ fn partial_is_read_only() -> Result<()> {
     let mut s = SerializedFileEditSession::with_options(&f, o);
     assert!(s.edit_object(8, |_| Ok(())).is_err());
     assert!(s.edits().is_empty());
+    Ok(())
+}
+
+#[cfg(feature = "write")]
+#[test]
+fn fixed_registry_edits_preserve_staged_payload() -> Result<()> {
+    let f = SerializedFile::from_bytes(fixture(22, false))?;
+    let registry = JsonTypeTreeRegistry::from_reader(
+        br#"{"schema":2,"entries":[{"class_id":49,"type_tree":{"nodes":[
+        {"type_name":"Host","name":"Base"},
+        {"type_name":"ManagedReferencesRegistry","name":"registry","level":1,"byte_size":4},
+        {"type_name":"Dynamic","name":"data","level":2,"byte_size":-1},
+        {"type_name":"UInt8","name":"after","level":1}]}}]}"#
+            .as_slice(),
+    )?;
+    let mut session = SerializedFileEditSession::with_options(
+        &f,
+        ReadOptions {
+            resolver: Some(&registry),
+            ..Default::default()
+        },
+    );
+    session.edit_object(8, |c| {
+        c.set("after", 99);
+        Ok(())
+    })?;
+    for length in [0, 8] {
+        assert!(
+            session
+                .edit_object(8, |c| {
+                    c.set("registry", UnityValue::Bytes(vec![1; length]));
+                    Ok(())
+                })
+                .is_err()
+        );
+        assert_eq!(session.edits().get(8).unwrap(), [8, 0, 0, 0, 99]);
+    }
     Ok(())
 }

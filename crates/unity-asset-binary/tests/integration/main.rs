@@ -32,7 +32,11 @@ fn real_objects() -> Result<()> {
                     .unwrap_or_else(|e| panic!("{name} {:?} {e}", h.info()));
                 assert_eq!(obj.bytes_read, h.raw_data().len(), "{name} {:?}", h.info());
                 assert_eq!(h.peek_name()?.as_deref(), obj.class.name());
-                h.scan_pptrs()?;
+                let expected = h
+                    .schema(ReadOptions::default())?
+                    .tree
+                    .scan_pptrs_value(&obj.class)?;
+                assert_eq!(h.scan_pptrs()?, expected, "{name} {:?}", h.info());
             }
             if let Some(c) = file.container()? {
                 assert!(!c.entries.is_empty());

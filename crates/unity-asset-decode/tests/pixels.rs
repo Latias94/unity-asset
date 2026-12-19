@@ -33,7 +33,7 @@ fn array_graphics_format_selects_astc_layer() {
         ("m_Width", 6),
         ("m_Height", 6),
         ("m_Depth", 2),
-        ("m_GraphicsFormat", 134),
+        ("m_Format", 134),
     ] {
         class.set(key, V::Int(value));
     }
@@ -227,4 +227,71 @@ fn cropped_alpha_and_packed_orientation() {
                 .collect::<Vec<_>>()
         );
     }
+}
+
+#[test]
+fn array_format_numbering_depends_on_version() {
+    let mut c = UnityClass::new(187, "Texture2DArray");
+    for (key, n) in [
+        ("m_Width", 1),
+        ("m_Height", 1),
+        ("m_Depth", 2),
+        ("m_Format", 5),
+    ] {
+        c.set(key, n);
+    }
+    c.set("image data", V::Bytes(vec![23, 47]));
+    let array = Texture2DArray::from_class(&c).unwrap();
+    assert_eq!(array.texture.format, R8);
+    for (index, red) in [(0, 23), (1, 47)] {
+        assert_eq!(
+            array.decode_layer(index, None).unwrap().into_raw(),
+            [red, 0, 0, 255]
+        );
+    }
+    c.set("image data", V::Bytes((1..=8).collect()));
+    let legacy = Texture2DArray::from_class_with_version(&c, "2018.4.0f1").unwrap();
+    assert_eq!(legacy.texture.format, ARGB32);
+    assert_eq!(
+        legacy.decode_layer(1, None).unwrap().into_raw(),
+        [6, 7, 8, 5]
+    );
+    c.set("m_Format", 8);
+    let array = Texture2DArray::from_class_with_version(&c, "2019.1.0f1").unwrap();
+    assert_eq!(array.texture.format, RGBA32);
+    assert_eq!(
+        array.decode_layer(0, None).unwrap().into_raw(),
+        [1, 2, 3, 4]
+    );
+    assert_eq!(
+        array.decode_layer(1, None).unwrap().into_raw(),
+        [5, 6, 7, 8]
+    );
+}
+
+#[cfg(feature = "texture-advanced")]
+#[test]
+fn bc3_four_colors_and_both_alpha_palettes() {
+    // RGB selectors 2 and 3. Alpha selectors 2, 3, 6, 7.
+    let mut b = [0u8; 16];
+    b[2..4].copy_from_slice(&0x0f9au16.to_le_bytes());
+    b[12] = 0xee;
+    b[1] = 250;
+    b[10..12].fill(255);
+    let img = decode_texture2d(&b, 4, 1, DXT5, false).unwrap();
+    assert_eq!(
+        img.into_raw(),
+        [
+            85, 85, 85, 50, 170, 170, 170, 100, 85, 85, 85, 0, 170, 170, 170, 255
+        ]
+    );
+    b[..2].copy_from_slice(&[210, 0]);
+    b[8..12].copy_from_slice(&[0, 248, 31, 0]); // red > blue
+    let img = decode_texture2d(&b, 4, 1, DXT5, false).unwrap();
+    assert_eq!(
+        img.into_raw(),
+        [
+            170, 0, 85, 180, 85, 0, 170, 150, 170, 0, 85, 60, 85, 0, 170, 30
+        ]
+    );
 }

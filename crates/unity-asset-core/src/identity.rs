@@ -237,12 +237,13 @@ impl YamlRef {
         }
     }
 
+    /// A zero fileID is null even when the YAML includes a GUID.
     pub const fn is_null(self) -> bool {
-        self.file_id.is_null() && self.guid.is_none()
+        self.file_id.is_null()
     }
 
     pub const fn is_external(self) -> bool {
-        self.guid.is_some()
+        !self.is_null() && self.guid.is_some()
     }
 
     pub fn from_unity_value(value: &UnityValue) -> Option<Self> {

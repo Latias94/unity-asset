@@ -131,6 +131,10 @@ fn legacy() -> Result<()> {
             let mut parsed = parsed;
             let mut edits = BundleEdits::new();
             edits.replace_file_bytes("abc", b"changed".to_vec());
+            let asset = super::serialized::fixture(8, true);
+            edits.add_file_bytes("mainData", asset.clone(), 0);
+            edits.add_file_bytes("a/x.resS", asset, 0);
+            edits.add_file_bytes("b/x.resS", vec![0; 16], 0);
             for sig in ["UnityRaw", "UnityWeb"] {
                 parsed.header.signature = sig.into();
                 let back = AssetBundle::from_bytes(BundleWriter::save(
@@ -140,6 +144,14 @@ fn legacy() -> Result<()> {
                 )?)?;
                 assert_eq!(back.header.signature, sig);
                 assert_eq!(back.node_bytes(0)?, b"changed");
+                assert!(!back.nodes()[1].is_serialized_file());
+                assert!(back.node_is_serialized_file(1));
+                assert_eq!(back.serialized_file(1)?.objects().len(), 2);
+                assert!(!back.node_is_serialized_file(2));
+                assert_eq!(back.find_resource_node("archive://B/X.RESS")?, Some(3));
+                assert_eq!(back.find_resource_node("/A/x.resS")?, Some(2));
+                assert_eq!(back.find_resource_node("dir/abc")?, Some(0));
+                assert!(back.find_resource_node("x.resS").is_err());
             }
         }
     }
@@ -259,4 +271,64 @@ fn limits_and_corruption() {
     assert!(AssetBundle::from_bytes(bytes).is_err());
     assert!(CompressionCodec::None.decompress(&[0], 2).is_err());
     assert!(CompressionCodec::Lz4.decompress(&[], usize::MAX).is_err());
+}
+
+#[test]
+fn sniff_rejects_foreign_headers() {
+    assert_eq!(
+        sniff_unity_file_kind_prefix(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01"),
+        None
+    );
+    for version in [8, 17, 22] {
+        let mut data = super::serialized::fixture(version, true);
+        let pos = if version >= 22 { 32 } else { 12 };
+        data[pos..pos + 4].fill(255);
+        assert_eq!(sniff_unity_file_kind_prefix(&data), None);
+    }
+}
+#[cfg(feature = "write")]
+#[test]
+fn brotli_webfiles_are_discoverable() -> Result<()> {
+    for sig in ["UnityWebData1.0", "TuanjieWebData1.0"] {
+        let mut raw = vec![];
+        strz(&mut raw, sig);
+        raw.extend(((raw.len() + 4) as u32).to_le_bytes());
+        let web = WebFile::from_bytes(raw)?;
+        let mut edits = WebFileEdits::new();
+        edits.add("item", vec![5; 512]);
+        let bytes = WebFileWriter::save(&web, &edits, WebFilePacker::Brotli, None)?;
+        assert_eq!(
+            sniff_unity_file_kind_prefix(&bytes),
+            Some(UnityFileKind::WebFile)
+        );
+        let UnityFile::WebFile(decoded) = load_view(bytes.into())? else {
+            panic!()
+        };
+        assert_eq!(decoded.entry(0)?.as_bytes(), [5; 512]);
+    }
+    Ok(())
+}
+#[cfg(feature = "write")]
+#[test]
+fn caller_controls_block_limits() -> Result<()> {
+    let bundle = AssetBundle::from_bytes(fs("UnityFS", 9))?;
+    let mut edits = BundleEdits::new();
+    edits.replace_file_bytes("a.resS", vec![0; 2048]);
+    let bytes = BundleWriter::save(&bundle, &edits, PackerOptions::default())?;
+    assert!(matches!(
+        AssetBundle::parse(
+            bytes.into(),
+            BundleLimits {
+                max_block_size: 1024,
+                ..Default::default()
+            }
+        ),
+        Err(unity_asset_core::UnityAssetError::LimitExceeded { .. })
+    ));
+    // Unknown output length used to reject even small streams with limits >256 MiB.
+    let codec = CompressionCodec::Gzip;
+    let data = codec.compress(&[7; 2048])?;
+    assert_eq!(codec.decode(&data, None, 300 << 20, false)?, [7; 2048]);
+    assert!(codec.decode(&data, None, 1024, false).is_err());
+    Ok(())
 }

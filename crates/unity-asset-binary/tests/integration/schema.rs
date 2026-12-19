@@ -131,36 +131,60 @@ fn numeric_overflows() {
 }
 #[test]
 fn arrays() -> Result<()> {
-    for (ty, width) in [
-        ("UInt8", 1),
-        ("SInt8", 1),
-        ("char", 1),
-        ("SInt16", 2),
-        ("UInt16", 2),
-        ("SInt32", 4),
-        ("UInt32", 4),
-        ("float", 4),
-        ("double", 8),
-        ("SInt64", 8),
-        ("UInt64", 8),
-    ] {
+    macro_rules! verify {
+        ($ty:literal, $variant:ident, $values:expr) => {{
+            let t = tree(&[(0, "Array", "items"), (1, "int", "size"), (1, $ty, "data")]);
+            let values = $values;
+            for endian in [Endian::Little, Endian::Big] {
+                let mut bytes = match endian {
+                    Endian::Little => 2u32.to_le_bytes(),
+                    Endian::Big => 2u32.to_be_bytes(),
+                }
+                .to_vec();
+                for value in values {
+                    bytes.extend(match endian {
+                        Endian::Little => value.to_le_bytes(),
+                        Endian::Big => value.to_be_bytes(),
+                    });
+                }
+                let mut reader = BinaryReader::new(&bytes, endian);
+                let value = t.decode(&mut reader, DecodeOptions::default())?;
+                assert_eq!(
+                    value.as_typed_array(),
+                    Some(&TypedArray::$variant(values.to_vec()))
+                );
+                assert_eq!(reader.remaining(), 0);
+                #[cfg(feature = "write")]
+                {
+                    let mut w = BinaryWriter::new(endian);
+                    t.encode(&mut w, &value, DecodeOptions::default())?;
+                    assert_eq!(w.into_bytes(), bytes);
+                }
+                bytes[..4].fill(255);
+                assert!(
+                    t.decode(
+                        &mut BinaryReader::new(&bytes, endian),
+                        DecodeOptions::default()
+                    )
+                    .is_err()
+                );
+            }
+        }};
+    }
+    verify!("SInt16", I16, [-1234i16, 0x3456]);
+    verify!("UInt16", U16, [0x8123u16, 0xfedc]);
+    verify!("SInt32", I32, [-12345678i32, 0x34127856]);
+    verify!("UInt32", U32, [0xfedcba98u32, 0x12345678]);
+    verify!("SInt64", I64, [-0x12003456789i64, 0x1122334455]);
+    verify!("UInt64", U64, [0x8765432101234567u64, 0xfedcba98]);
+    verify!("float", F32, [-1.25f32, 45.875]);
+    verify!("double", F64, [1234.125f64, -0.625]);
+    for ty in ["UInt8", "SInt8", "char"] {
         let t = tree(&[(0, "Array", "items"), (1, "int", "size"), (1, ty, "data")]);
-        let mut b = vec![2, 0, 0, 0];
-        b.resize(4 + 2 * width, 1);
-        let v = check(&t, &b, DecodeOptions::default(), &[])?;
-        if width == 1 {
-            assert_eq!(v, V::Bytes(vec![1, 1]))
-        } else {
-            assert_eq!(v.as_typed_array().unwrap().len(), 2)
-        }
-        b[..4].fill(255);
-        assert!(
-            t.decode(
-                &mut BinaryReader::new(&b, Endian::Little),
-                DecodeOptions::default()
-            )
-            .is_err()
-        )
+        assert_eq!(
+            check(&t, &[2, 0, 0, 0, 0xfe, 0x12], DecodeOptions::default(), &[])?,
+            V::Bytes(vec![0xfe, 0x12])
+        );
     }
     Ok(())
 }
@@ -315,4 +339,65 @@ fn depth_is_bounded() {
         t.decode(&mut BinaryReader::new(&[1; 4], Endian::Little), options),
         Err(UnityAssetError::LimitExceeded { .. })
     ));
+}
+
+#[test]
+fn value_scan_respects_pointer_types_and_multiplicity() -> Result<()> {
+    let t = tree(&[
+        (0, "Host", "Base"),
+        (1, "Pair", "fake"),
+        (2, "int", "m_FileID"),
+        (2, "SInt64", "m_PathID"),
+        (1, "Array", "real"),
+        (2, "int", "size"),
+        (2, "PPtr<Object>", "data"),
+        (3, "int", "m_FileID"),
+        (3, "SInt64", "m_PathID"),
+    ]);
+    let mut class = unity_asset_core::UnityClass::new(1, "Host");
+    let p = PPtr::new(3, -12345678901234);
+    class.set("fake", PPtr::new(2, 1).to_unity_value());
+    class.set(
+        "real",
+        V::Array(vec![p.to_unity_value(), p.to_unity_value()]),
+    );
+    assert_eq!(t.scan_pptrs_value(&class)?, [p, p]);
+    #[cfg(feature = "write")]
+    {
+        class
+            .get_mut("fake")
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .insert("extra".into(), V::Null);
+        assert!(
+            t.encode(
+                &mut BinaryWriter::new(Endian::Little),
+                &V::object(class.into_properties()),
+                DecodeOptions::default()
+            )
+            .is_err()
+        );
+    }
+    Ok(())
+}
+#[cfg(feature = "write")]
+#[test]
+fn dynamic_registry_cannot_swallow_a_sibling() {
+    let tree = tree(&[
+        (0, "Host", "Base"),
+        (1, "ManagedReferencesRegistry", "registry"),
+        (1, "int", "after"),
+    ]);
+    let mut class = unity_asset_core::UnityClass::new(1, "Host");
+    class.set("registry", V::Bytes(vec![1; 4]));
+    class.set("after", 1);
+    assert!(
+        tree.encode(
+            &mut BinaryWriter::new(Endian::Little),
+            &V::object(class.into_properties()),
+            DecodeOptions::default()
+        )
+        .is_err()
+    );
 }

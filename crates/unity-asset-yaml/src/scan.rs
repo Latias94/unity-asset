@@ -4,6 +4,7 @@
 use crate::{ClassId, Guid, PathId, Result, ScalarStyle, UnityAssetError, YamlRef, header, parse};
 use granit_parser::Event;
 use std::{borrow::Cow, fmt::Write};
+use std::{collections::HashMap, ops::Range};
 use unity_asset_core::class_name;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -90,6 +91,8 @@ enum Container<'a> {
     Mapping {
         key: Option<Cow<'a, str>>,
         candidate: Candidate,
+        // Only collection values that emitted references need tracking.
+        emitted: HashMap<Cow<'a, str>, Range<usize>>,
     },
     Sequence {
         index: usize,
@@ -99,6 +102,7 @@ struct Frame<'a> {
     container: Container<'a>,
     line: usize,
     parent_len: usize,
+    field: Option<(Cow<'a, str>, usize)>,
 }
 
 #[derive(Default)]
@@ -107,10 +111,10 @@ struct Metadata {
     tag: Option<String>,
 }
 impl Metadata {
-    fn field(&mut self, key: &str, text: &str) {
+    fn field(&mut self, key: &str, text: Option<&str>) {
         match key {
-            "m_Name" => self.name = Some(text.to_owned()),
-            "m_TagString" => self.tag = Some(text.to_owned()),
+            "m_Name" => self.name = text.map(str::to_owned),
+            "m_TagString" => self.tag = text.map(str::to_owned),
             _ => {}
         }
     }
@@ -127,6 +131,7 @@ fn scan_section(section: header::Section<'_>) -> Result<ScannedEntry> {
         out.line = h.line;
     }
     let mut stack = Vec::<Frame>::new();
+    let mut shadowed = Vec::new();
     let mut path = String::new();
     let mut root_keys = 0;
     let mut wrapper = None;
@@ -139,19 +144,27 @@ fn scan_section(section: header::Section<'_>) -> Result<ScannedEntry> {
             let frame = stack
                 .pop()
                 .ok_or_else(|| UnityAssetError::format("unmatched collection end"))?;
-            if let Container::Mapping { candidate, .. } = frame.container {
-                if let Some(reference) = candidate.reference() {
-                    out.references.push(ScannedRef {
-                        path: path.clone(),
-                        line: frame.line,
-                        reference,
-                    });
-                }
+            if let Container::Mapping { candidate, .. } = frame.container
+                && let Some(reference) = candidate.reference()
+            {
+                out.references.push(ScannedRef {
+                    path: path.clone(),
+                    line: frame.line,
+                    reference,
+                });
+            }
+            if let Some((field, start)) = frame.field
+                && start < out.references.len()
+                && let Some(Container::Mapping { emitted, .. }) =
+                    stack.last_mut().map(|f| &mut f.container)
+            {
+                emitted.insert(field, start..out.references.len());
             }
             path.truncate(frame.parent_len);
             continue;
         }
         let parent_len = path.len();
+        let mut parent_field = None;
         let depth = stack.len();
         match stack.last_mut().map(|f| &mut f.container) {
             None => {
@@ -166,7 +179,11 @@ fn scan_section(section: header::Section<'_>) -> Result<ScannedEntry> {
                 write!(path, "[{index}]").unwrap();
                 *index += 1;
             }
-            Some(Container::Mapping { key, candidate }) => {
+            Some(Container::Mapping {
+                key,
+                candidate,
+                emitted,
+            }) => {
                 let Some(field) = key.take() else {
                     let Event::Scalar { style, value, .. } = event else {
                         return Err(UnityAssetError::unsupported("non-scalar Unity mapping key"));
@@ -190,16 +207,18 @@ fn scan_section(section: header::Section<'_>) -> Result<ScannedEntry> {
                     } else {
                         value.as_ref()
                     };
-                    if depth == 1 {
-                        flat.field(&field, text);
-                    }
-                    if depth == 2 && root_keys == 1 {
-                        nested.field(&field, text);
-                    }
                     Some((text, *style))
                 } else {
                     None
                 };
+                if let Some(range) = emitted.remove(&field) {
+                    shadowed.push(range);
+                }
+                if depth == 1 {
+                    flat.field(&field, scalar.map(|s| s.0));
+                } else if depth == 2 && root_keys == 1 {
+                    nested.field(&field, scalar.map(|s| s.0));
+                }
                 candidate.field(&field, scalar);
                 if scalar.is_some() {
                     continue;
@@ -208,12 +227,14 @@ fn scan_section(section: header::Section<'_>) -> Result<ScannedEntry> {
                     path.push('.');
                 }
                 path.push_str(&field);
+                parent_field = Some((field, out.references.len()));
             }
         }
         let container = match event {
             Event::MappingStart { .. } => Container::Mapping {
                 key: None,
                 candidate: Candidate::default(),
+                emitted: HashMap::new(),
             },
             Event::SequenceStart { .. } => Container::Sequence { index: 0 },
             _ => {
@@ -225,6 +246,7 @@ fn scan_section(section: header::Section<'_>) -> Result<ScannedEntry> {
             container,
             line,
             parent_len,
+            field: parent_field,
         });
     }
     if !seen_root {
@@ -232,6 +254,16 @@ fn scan_section(section: header::Section<'_>) -> Result<ScannedEntry> {
             "missing body at line {}",
             section.body_line
         )));
+    }
+    // Keep indices stable until all ancestors have finished. Derive hierarchy
+    // and script metadata only from the surviving references.
+    if !shadowed.is_empty() {
+        let mut keep = vec![true; out.references.len()];
+        for range in shadowed {
+            keep[range].fill(false);
+        }
+        let mut keep = keep.into_iter();
+        out.references.retain(|_| keep.next().unwrap());
     }
     let candidate = wrapper.as_deref().filter(|_| root_keys == 1);
     let meta = if let Some((id, name)) = parse::class_wrapper(&section, candidate)? {

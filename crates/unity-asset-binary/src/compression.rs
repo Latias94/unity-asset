@@ -1,6 +1,6 @@
 use crate::{BinaryReader, Endian, Error, Result, check_limit};
 use std::io::Read;
-pub const MAX_OUTPUT: usize = 256 * 1024 * 1024;
+pub const MAX_OUTPUT: usize = 1 << 30;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompressionCodec {
     None,
@@ -12,7 +12,7 @@ pub enum CompressionCodec {
 }
 fn bounded(r: impl Read, limit: usize) -> Result<Vec<u8>> {
     let mut out = Vec::new();
-    r.take(limit as u64 + 1)
+    r.take((limit as u64).saturating_add(1))
         .read_to_end(&mut out)
         .map_err(|e| Error::compression(e.to_string()))?;
     check_limit("output", out.len(), limit)?;
@@ -38,7 +38,7 @@ impl CompressionCodec {
         limit: usize,
         legacy: bool,
     ) -> Result<Vec<u8>> {
-        let max = check_limit("output", expected.unwrap_or(limit), limit.min(MAX_OUTPUT))?;
+        let max = check_limit("output", expected.unwrap_or(limit), limit)?;
         let out = match self {
             Self::None => {
                 check_limit("output", data.len(), max)?;

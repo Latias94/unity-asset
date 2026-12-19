@@ -88,6 +88,7 @@ impl Mesh {
         data: &[u8],
         year: u16,
         count: usize,
+        legacy_streams: Option<&[Value]>,
     ) -> Result<()> {
         let mut streams = BTreeMap::<u8, Stream>::new();
         for (slot, v) in channels.iter().enumerate() {
@@ -105,8 +106,13 @@ impl Mesh {
             let raw = uint(v.get("format"), "format")?;
             let format = VertexFormat::parse(raw, year)?;
             // Map old color/UV/tangent slots to the modern attribute order.
+            if year == 4 && slot > 5 {
+                return Err(Error::unsupported("unknown Unity 4 channel slot"));
+            }
             let attribute = if year < 2018 {
                 match slot {
+                    5 if year == 4 => 2,
+
                     2..=6 => slot + 1,
                     7 => 2,
                     _ => slot,
@@ -132,10 +138,28 @@ impl Mesh {
             });
         }
         let mut end = 0usize;
-        for layout in streams.values_mut() {
-            layout.start = end
-                .checked_next_multiple_of(16)
-                .ok_or_else(|| Error::invalid_data("vertex stream offset overflow"))?;
+        for (&index, layout) in &mut streams {
+            if let Some(explicit) = legacy_streams {
+                let stream = explicit
+                    .get(index as usize)
+                    .ok_or_else(|| Error::unsupported("missing Unity 4 stream descriptor"))?;
+                let field = |name| {
+                    uint(stream.get(name), name)
+                        .map(|n| n as usize)
+                        .map_err(|_| Error::unsupported("invalid Unity 4 stream descriptor"))
+                };
+                let stride = field("stride")?;
+                // The computed stride is the furthest end of any active channel.
+                if stride < layout.stride {
+                    return Err(Error::unsupported("Unity 4 channel exceeds stream stride"));
+                }
+                layout.start = field("offset")?;
+                layout.stride = stride;
+            } else {
+                layout.start = end
+                    .checked_next_multiple_of(16)
+                    .ok_or_else(|| Error::invalid_data("vertex stream offset overflow"))?;
+            }
             end = layout
                 .stride
                 .checked_mul(count)

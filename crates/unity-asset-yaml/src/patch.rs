@@ -4,6 +4,13 @@ use crate::{NodeKind, StructureStyle, UnityValue, YamlDocument, YamlEntry, YamlN
 use indexmap::IndexMap;
 use std::ops::Range;
 
+#[derive(Clone, Copy)]
+enum Parent<'a> {
+    Mapping(&'a YamlNode),
+    BlockSequence,
+    FlowSequence,
+}
+
 pub struct PatchWriter<'a> {
     source: &'a str,
     out: String,
@@ -85,7 +92,7 @@ impl<'a> PatchWriter<'a> {
             return fields
                 .iter()
                 .zip(map.values())
-                .all(|((_, node), value)| self.value(node, value, false));
+                .all(|((key, node), value)| self.value(node, value, Parent::Mapping(key)));
         }
         // Keep all shadowed occurrences verbatim. The projection exposes the last.
         let last: IndexMap<_, _> = fields.iter().map(|(k, v)| (k.text().unwrap(), v)).collect();
@@ -94,10 +101,10 @@ impl<'a> PatchWriter<'a> {
         }
         fields.iter().all(|(key, node)| {
             let name = key.text().unwrap();
-            last[name].span != node.span || self.value(node, &map[name], false)
+            last[name].span != node.span || self.value(node, &map[name], Parent::Mapping(key))
         })
     }
-    fn value(&mut self, node: &YamlNode, value: &UnityValue, flow_item: bool) -> bool {
+    fn value(&mut self, node: &YamlNode, value: &UnityValue, parent: Parent<'_>) -> bool {
         match (&node.kind, value) {
             (NodeKind::Scalar { style, value: text }, _) => {
                 let unchanged = match (parse::resolved(text, *style), value) {
@@ -126,10 +133,17 @@ impl<'a> PatchWriter<'a> {
             (NodeKind::Sequence { items, style }, UnityValue::Array(values))
                 if items.len() == values.len() =>
             {
-                return items
-                    .iter()
-                    .zip(values)
-                    .all(|(item, v)| self.value(item, v, *style == StructureStyle::Flow));
+                return items.iter().zip(values).all(|(item, v)| {
+                    self.value(
+                        item,
+                        v,
+                        if *style == StructureStyle::Flow {
+                            Parent::FlowSequence
+                        } else {
+                            Parent::BlockSequence
+                        },
+                    )
+                });
             }
             (
                 NodeKind::Mapping {
@@ -144,33 +158,35 @@ impl<'a> PatchWriter<'a> {
             ) => return false,
             _ => {}
         }
-        let mut text = if flow_item && value.is_null() {
+        let mut text = if matches!(parent, Parent::FlowSequence) && value.is_null() {
             "null".into()
         } else {
             emit::flow(value)
         };
-        if let NodeKind::Scalar { style, .. } = &node.kind {
-            if style.is_folded() || style.is_literal() {
-                let header = node
-                    .raw(self.source)
-                    .split(['\r', '\n'])
-                    .next()
-                    .unwrap_or_default();
-                if let Some(comment) = header.find('#') {
-                    text.push_str(&header[header[..comment].trim_end().len()..]);
-                }
+        if let NodeKind::Scalar { style, .. } = &node.kind
+            && (style.is_folded() || style.is_literal())
+        {
+            let header = node
+                .raw(self.source)
+                .split(['\r', '\n'])
+                .next()
+                .unwrap_or_default();
+            if let Some(comment) = header.find('#') {
+                text.push_str(&header[header[..comment].trim_end().len()..]);
             }
         }
-        self.replace(node.span.clone(), &text)
+        self.replace(node.span.clone(), &text, parent)
     }
-    fn replace(&mut self, span: Range<usize>, text: &str) -> bool {
+    fn replace(&mut self, span: Range<usize>, text: &str, parent: Parent<'_>) -> bool {
         if span.start < self.cursor {
             return false;
         }
         self.out.push_str(&self.source[self.cursor..span.start]);
         if span.is_empty() && !text.is_empty() {
             // A set-like flow map such as {key, other: 2} has no colon.
-            if !self.source[..span.start].ends_with([':', '-']) {
+            if let Parent::Mapping(key) = parent
+                && !self.source[key.span.end..span.start].contains(':')
+            {
                 self.out.push(':');
             }
             self.out.push(' ');
