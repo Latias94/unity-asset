@@ -2,100 +2,98 @@ name: CI
 
 on:
   push:
-    branches: [ main, develop ]
+    branches: [main, develop]
   pull_request:
-    types: [opened, synchronize, reopened]
-    branches: [ main ]
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUST_BACKTRACE: "1"
 
 jobs:
-  test:
-    name: Test / Lint / Fmt
+  sdk:
     runs-on: ubuntu-latest
-
+    timeout-minutes: 35
     steps:
-    - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: taiki-e/install-action@nextest
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+      - name: Check the release plan against Cargo metadata
+        shell: python
+        run: |
+          import json, pathlib, re, subprocess
 
-    - name: Install Rust
-      uses: dtolnay/rust-toolchain@stable
-      with:
-        components: rustfmt, clippy
+          metadata = json.loads(subprocess.check_output([
+              "cargo", "metadata", "--no-deps", "--format-version", "1", "--locked"
+          ]))
+          packages = {p["name"]: p for p in metadata["packages"] if p["publish"] != []}
+          workflow = pathlib.Path(".github/workflows/release.yml").read_text()
+          plan = re.findall(r"^ +run: cargo publish -p ([\w-]+)\b", workflow, re.M)
+          if sorted(plan) != sorted(packages):
+              raise SystemExit(f"Expected {sorted(packages)}, found {plan}")
+          for name in plan:
+              for dep in packages[name]["dependencies"]:
+                  if dep["kind"] != "dev" and dep["name"] in packages:
+                      if plan.index(dep["name"]) >= plan.index(name):
+                          raise SystemExit(f"Publish {dep['name']} before {name}")
+      - run: cargo fmt --all -- --check
+      - name: Lint default and optional feature sets
+        run: |
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo clippy -p unity-asset-binary --no-default-features --locked -- -D warnings
+          cargo clippy -p unity-asset-decode --all-features --all-targets --locked -- -D warnings
+          cargo clippy -p unity-asset-cli --features decode --all-targets --locked -- -D warnings
+      - name: Test the workspace and optional codecs
+        run: |
+          cargo nextest run --workspace --locked
+          cargo nextest run -p unity-asset-decode --all-features --locked
+          cargo nextest run -p unity-asset-cli --features decode --locked
+      - name: Build examples and documentation
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: |
+          cargo build -p unity-asset --examples --locked
+          cargo build -p unity-asset-binary --examples --locked
+          cargo build -p unity-asset-decode --examples --all-features --locked
+          cargo doc --workspace --no-deps --locked
+          cargo test --workspace --doc --locked
 
-    - name: Install cargo-nextest
-      uses: taiki-e/install-action@nextest
-
-    - name: Cache dependencies
-      uses: Swatinem/rust-cache@v2
-
-    - name: Check formatting
-      run: cargo fmt --all -- --check
-
-    - name: Clippy (workspace defaults)
-      run: cargo clippy --workspace --all-targets -- -D warnings -A clippy::collapsible_if
-
-    - name: Clippy (async)
-      run: |
-        cargo clippy -p unity-asset-core --all-targets --features async -- -D warnings -A clippy::collapsible_if
-        cargo clippy -p unity-asset-yaml --all-targets --features async -- -D warnings -A clippy::collapsible_if
-        cargo clippy -p unity-asset-binary --all-targets --features async -- -D warnings -A clippy::collapsible_if
-        cargo clippy -p unity-asset --all-targets --features async -- -D warnings -A clippy::collapsible_if
-        cargo clippy -p unity-asset-cli --all-targets --features async -- -D warnings -A clippy::collapsible_if
-
-    - name: Clippy (decode/export)
-      run: |
-        cargo clippy -p unity-asset-decode --all-targets --features full -- -D warnings -A clippy::collapsible_if
-        cargo clippy -p unity-asset-cli --all-targets --features decode -- -D warnings -A clippy::collapsible_if
-
-    - name: Test CLI tools
-      run: |
-        cargo build --workspace
-        ./target/debug/unity-asset --help
-        cargo build -p unity-asset-cli --features async
-        ./target/debug/unity-asset-async --help
-        cargo build -p unity-asset-cli --features decode
-
-    - name: Build examples
-      run: |
-        cargo build -p unity-asset --examples
-        cargo build -p unity-asset-binary --examples
-        cargo build -p unity-asset-decode --examples --features full
-
-    - name: Run tests (workspace defaults)
-      run: cargo nextest run --workspace
-
-    - name: Run tests (async)
-      run: |
-        cargo nextest run -p unity-asset --features async
-        cargo nextest run -p unity-asset-cli --features async --no-tests=pass
-
-    - name: Run tests (decode/export)
-      run: cargo nextest run -p unity-asset-decode --features full
-
-  docs:
-    name: Documentation
+  search-workspace:
     runs-on: ubuntu-latest
-    if: github.ref == 'refs/heads/main'
+    timeout-minutes: 35
     steps:
-    - uses: actions/checkout@v4
-    - uses: dtolnay/rust-toolchain@stable
-
-    - name: Cache dependencies
-      uses: Swatinem/rust-cache@v2
-
-    - name: Check documentation
-      run: cargo doc --all --all-features --no-deps
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: taiki-e/install-action@nextest
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+          workspaces: tools/search -> target
+      - run: cargo fmt --manifest-path tools/search/Cargo.toml --all -- --check
+      - run: cargo clippy --manifest-path tools/search/Cargo.toml --workspace --all-targets --locked -- -D warnings
+      - run: cargo nextest run --manifest-path tools/search/Cargo.toml --workspace --locked
 
   security:
-    name: Security Audit
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-    - uses: actions/checkout@v4
-    - uses: rustsec/audit-check@v2
-      with:
-        token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/checkout@v4
+      - uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}

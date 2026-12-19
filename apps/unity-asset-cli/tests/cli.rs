@@ -1,0 +1,513 @@
+use serde_json::Value;
+use std::{
+    collections::HashSet,
+    fs,
+    path::{Path, PathBuf},
+    process::{Command, Output},
+};
+use tempfile::tempdir;
+use unity_asset_binary::AssetBundle;
+
+fn samples() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/samples")
+}
+fn invoke(cmd: &str, path: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_unity-asset"))
+        .arg(cmd)
+        .arg(path)
+        .args(args)
+        .output()
+        .unwrap()
+}
+fn run(cmd: &str, path: &Path, args: &[&str]) -> String {
+    let result = invoke(cmd, path, args);
+    assert!(
+        result.status.success(),
+        "{cmd} {args:?}: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    String::from_utf8(result.stdout).unwrap()
+}
+fn json(text: &str) -> Value {
+    serde_json::from_str(text).unwrap()
+}
+fn name(p: &Path) -> &str {
+    p.to_str().unwrap()
+}
+fn report(out: &Path) -> Vec<Value> {
+    fs::read_to_string(out.join("manifest.jsonl"))
+        .unwrap()
+        .lines()
+        .map(json)
+        .collect()
+}
+fn output(row: &Value) -> &Path {
+    Path::new(row["output"].as_str().unwrap())
+}
+const PREFAB: &str = "%YAML 1.1\r\n%TAG !u! tag:unity3d.com,2011:\r\n--- !u!1 &-7\r\nGameObject:\r\n  m_Name: Old # keep\r\n--- !u!4 &2 stripped\r\nTransform:\r\n  m_GameObject: {fileID: -7} # link\r\n";
+
+#[test]
+fn yaml_summary_json_and_strict_flags() {
+    let d = tempdir().unwrap();
+    let p = d.path().join("a.prefab");
+    fs::write(&p, PREFAB).unwrap();
+    assert!(run("parse-yaml", &p, &[]).contains("2 objects"));
+    let doc = json(&run("parse-yaml", &p, &["--format", "json"]));
+    assert_eq!(doc["objects"][0]["anchor"], -7);
+    assert_eq!(doc["objects"][1]["stripped"], true);
+    let sub = d.path().join("sub");
+    fs::create_dir(&sub).unwrap();
+    fs::write(sub.join("b.unity"), PREFAB).unwrap();
+    let docs = json(&run(
+        "parse-yaml",
+        d.path(),
+        &["--format", "json", "--jobs", "0"],
+    ));
+    assert_eq!(docs.as_array().unwrap().len(), 2);
+    assert!(
+        !invoke("parse-yaml", &p, &["--format", "debug"])
+            .status
+            .success()
+    );
+    assert!(
+        !invoke("stats", &samples(), &["--kind", "typo"])
+            .status
+            .success()
+    );
+}
+#[test]
+fn surgical_edit_keeps_crlf_comments_and_stripped_object() {
+    let d = tempdir().unwrap();
+    let p = d.path().join("a.prefab");
+    fs::write(&p, PREFAB).unwrap();
+    let out = d.path().join("b.prefab");
+    let args = [
+        "--anchor",
+        "-7",
+        "--field",
+        "m_Name",
+        "--value",
+        "New",
+        "-o",
+        name(&out),
+    ];
+    run("edit-yaml", &p, &args);
+    assert_eq!(fs::read_to_string(&p).unwrap(), PREFAB);
+    let expected = PREFAB.replace("Old", "New");
+    assert_eq!(fs::read_to_string(&out).unwrap(), expected);
+    let mut args = args[..6].to_vec();
+    args.push("--in-place");
+    args.push("--dry-run");
+    run("edit-yaml", &p, &args);
+    assert_eq!(fs::read_to_string(&p).unwrap(), PREFAB);
+    args.pop();
+    run("edit-yaml", &p, &args);
+    assert_eq!(fs::read_to_string(&p).unwrap(), expected);
+}
+#[test]
+fn lists_streams_and_signed_stats() {
+    for (file, ext) in [("banner_1", ".resS"), ("char_118_yuki.ab", ".resource")] {
+        let s = run("list-bundle", &samples().join(file), &[]);
+        assert!(
+            s.lines().any(|l| l.contains("CAB-")
+                && l.contains("flags=4")
+                && l.contains("SerializedFile"))
+        );
+        assert!(s.lines().any(|l| l.contains(ext)
+            && l.contains("flags=0")
+            && l.contains("offset=")
+            && l.contains("size=")));
+    }
+    let stats = json(&run("stats", &samples(), &["--json", "--jobs", "0"]));
+    assert_eq!(stats["bundles"], 4);
+    assert_eq!(stats["resources"], 4);
+    assert_eq!(stats["serialized_versions"]["17"], 4);
+    let stats = json(&run(
+        "stats-pathid",
+        &samples(),
+        &["--json", "--check-duplicates"],
+    ));
+    let ids = &stats["path_ids"];
+    assert_eq!(ids["negative"], 29);
+    assert_eq!(ids["positive"], 24);
+    assert_eq!(ids["min"], -9222691446010724640i64);
+}
+#[test]
+fn lookup_registry_and_graph() {
+    let p = samples().join("banner_1");
+    let hits = json(&run(
+        "find-object",
+        &p,
+        &["--pattern", "*banner_1.png", "--json"],
+    ));
+    assert_eq!(hits[0]["preload"].as_array().unwrap().len(), 2);
+    let objects = json(&run("list-objects", &p, &["--class-id", "28", "--json"]));
+    let key = objects[0]["key"].as_str().unwrap();
+    let id = objects[0]["path_id"].to_string();
+    let obj = json(&run(
+        "inspect-object",
+        &p,
+        &["--key", key, "--strict", "--json"],
+    ));
+    assert_eq!(obj["properties"]["m_Width"], 492);
+    let dir = tempdir().unwrap();
+    let registry = dir.path().join("trees.json");
+    run("dump-typetree-registry", &p, &["-o", name(&registry)]);
+    assert_eq!(
+        json(&run(
+            "inspect-object",
+            &p,
+            &[
+                "--path-id",
+                &id,
+                "--typetree-registry",
+                name(&registry),
+                "--json"
+            ]
+        )),
+        obj
+    );
+    let graph = json(&run("scan-pptr", &p, &["--format", "json"]));
+    assert_eq!(graph["nodes"].as_array().unwrap().len(), 3);
+    assert!(!graph["edges"].as_array().unwrap().is_empty());
+    assert!(run("deps", &p, &["--path-id", "1", "--format", "dot"]).contains(" -> "));
+    assert!(run("project-graph", &samples(), &[]).contains("nodes=53"));
+}
+#[test]
+fn repack_preserves_all_node_bytes() {
+    let dir = tempdir().unwrap();
+    let input = samples().join("banner_1");
+    let out = dir.path().join("packed.ab");
+    let original = AssetBundle::from_bytes(fs::read(&input).unwrap()).unwrap();
+    run("repack", &input, &["--dry-run", "-o", name(&out)]);
+    assert!(!out.exists());
+    for packer in ["none", "lz4", "lz4hc", "lzma", "original"] {
+        run(
+            "repack",
+            &input,
+            &["--packer", packer, "--verify", "-o", name(&out)],
+        );
+        let b = AssetBundle::from_bytes(fs::read(&out).unwrap()).unwrap();
+        assert_eq!(b.nodes().len(), 2);
+        assert_eq!(b.nodes()[1].flags, 0);
+        for (i, n) in b.nodes().iter().enumerate() {
+            assert_eq!(n.name, original.nodes()[i].name);
+            assert_eq!(n.flags, original.nodes()[i].flags);
+            assert_eq!(b.node_bytes(i).unwrap(), original.node_bytes(i).unwrap())
+        }
+    }
+}
+#[test]
+fn raw_export_and_resume_are_collision_free() {
+    let dir = tempdir().unwrap();
+    let out = dir.path();
+    let manifest = out.join("manifest.jsonl");
+    run("export", &samples(), &["-o", name(out), "--jobs", "0"]);
+    let rows = report(out);
+    assert_eq!(rows.len(), 53);
+    let mut seen = HashSet::new();
+    for row in &rows {
+        let p = output(row);
+        assert!(seen.insert(name(p).to_lowercase()));
+        assert_eq!(p.extension().unwrap(), "bin");
+        assert!(p.metadata().unwrap().len() > 0);
+        assert_eq!(row["status"], "raw");
+    }
+    let missing = output(&rows[0]);
+    let bytes = fs::read(missing).unwrap();
+    fs::remove_file(missing).unwrap();
+    run(
+        "export",
+        &samples(),
+        &["-o", name(out), "--resume", name(&manifest)],
+    );
+    assert_eq!(fs::read(missing).unwrap(), bytes);
+    assert_eq!(report(out), rows);
+}
+#[test]
+fn invalid_input_and_retry() {
+    let d = tempdir().unwrap();
+    let bad = d.path().join("bad.ab");
+    let out = d.path().join("out");
+    let args = ["-o", name(&out)];
+    assert!(!invoke("export", &bad, &args).status.success());
+    fs::write(&bad, b"bad").unwrap();
+    assert!(!invoke("export", &bad, &args).status.success());
+    run("export", &bad, &["-o", name(&out), "--continue-on-error"]);
+    let rows = report(&out);
+    assert_eq!(rows[0]["status"], "source_error");
+    assert!(rows[0]["reason"].as_str().unwrap().contains("unrecognized"));
+    fs::copy(samples().join("banner_1"), &bad).unwrap();
+    run(
+        "export",
+        &bad,
+        &[
+            "-o",
+            name(&out),
+            "--retry-failed-from",
+            name(&out.join("manifest.jsonl")),
+        ],
+    );
+    let retried = report(&out);
+    assert_eq!(retried.len(), 3);
+    assert_ne!(retried[0]["fingerprint"], rows[0]["fingerprint"]);
+}
+#[test]
+fn webfile_preserves_dotted_entries_and_nested_objects() {
+    use unity_asset_binary::{WebFile, WebFileEdits, WebFilePacker, WebFileWriter};
+    let web = WebFile::from_bytes(b"UnityWebData1.0\0\x14\0\0\0".to_vec()).unwrap();
+    let mut edits = WebFileEdits::new();
+    edits.add("foo.png_123", vec![1]);
+    edits.add("foo.png_456", vec![2]);
+    edits.add("bundle", fs::read(samples().join("banner_1")).unwrap());
+    let d = tempdir().unwrap();
+    let path = d.path().join("web.data");
+    fs::write(
+        &path,
+        WebFileWriter::save(&web, &edits, WebFilePacker::Gzip, None).unwrap(),
+    )
+    .unwrap();
+    run(
+        "export",
+        &path,
+        &["-o", name(d.path().join("out").as_path())],
+    );
+    let rows = report(&d.path().join("out"));
+    assert_eq!(rows.len(), 5);
+    for (i, n) in ["foo.png_123", "foo.png_456"].iter().enumerate() {
+        let p = output(&rows[i]);
+        assert!(name(p).contains(n));
+        assert_eq!(fs::read(p).unwrap(), [i as u8 + 1])
+    }
+}
+#[cfg(not(feature = "decode"))]
+#[test]
+fn missing_feature_explains_rebuild() {
+    let dir = tempdir().unwrap();
+    let result = invoke("export", &samples(), &["--decode", "-o", name(dir.path())]);
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("--features decode"));
+}
+#[cfg(feature = "decode")]
+#[test]
+fn decoded_media_matches_real_samples() {
+    let d = tempdir().unwrap();
+    run("export", &samples(), &["--decode", "-o", name(d.path())]);
+    let rows = report(d.path());
+    assert_eq!(rows.len(), 53);
+    let mut atlas = 0;
+    let mut banks = 0;
+    let mut mesh = 0;
+    let mut banner = 0;
+    let mut seen = HashSet::new();
+    for r in rows {
+        let p = output(&r);
+        assert!(seen.insert(name(p).to_lowercase()));
+        let bytes = fs::read(p).unwrap();
+        let ext = p.extension().unwrap();
+        assert_ne!(ext, "ogg");
+        match r["class_id"].as_i64().unwrap() {
+            28 | 213 => {
+                assert_eq!(ext, "png");
+                assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+                assert_eq!(r["status"], "decoded");
+                if name(p).contains("banner_1") {
+                    banner += 1
+                }
+                if name(p).contains("atlas_test") && r["class_id"] == 213 {
+                    atlas += 1
+                }
+                if name(p).contains("xinzexi_2_n_tex") && r["class_id"] == 213 {
+                    assert_eq!(&bytes[16..20], &2038u32.to_be_bytes())
+                }
+            }
+            43 => {
+                mesh += 1;
+                assert!(name(p).contains("xinzexi_2_n_tex"));
+                assert_eq!(ext, "obj");
+                let obj = String::from_utf8(bytes).unwrap();
+                assert_eq!(obj.lines().filter(|l| l.starts_with("v ")).count(), 724);
+                assert_eq!(obj.lines().filter(|l| l.starts_with("f ")).count(), 362)
+            }
+            83 => {
+                banks += 1;
+                assert!(name(p).contains("char_118_yuki.ab"));
+                assert_eq!(ext, "fsb");
+                assert!(bytes.starts_with(b"FSB5"));
+                assert_eq!(r["status"], "extracted_container");
+                assert!(r["reason"].as_str().unwrap().contains("Vorbis"))
+            }
+            _ => assert_eq!(r["status"], "not_applicable"),
+        }
+    }
+    assert_eq!((banner, atlas, mesh, banks), (2, 7, 1, 35));
+}
+
+// A stripped v17 TextAsset. The tiny external tree also exercises decoding when
+// metadata contains no embedded schema and the script contains arbitrary bytes.
+fn text_fixture(dir: &Path) -> (PathBuf, PathBuf) {
+    let mut meta = b"2020.3.0f1\0".to_vec();
+    meta.extend(19i32.to_le_bytes());
+    meta.push(0);
+    meta.extend(1i32.to_le_bytes());
+    meta.extend(49i32.to_le_bytes());
+    meta.extend([0, 255, 255]);
+    meta.extend([0; 16]);
+    meta.extend(1i32.to_le_bytes());
+    meta.resize(meta.len().next_multiple_of(4), 0);
+    meta.extend((-42i64).to_le_bytes());
+    meta.extend([0; 4]);
+    meta.extend(8u32.to_le_bytes());
+    meta.extend([0; 13]);
+    let offset = (20 + meta.len()).next_multiple_of(16);
+    let mut file = Vec::new();
+    for n in [meta.len(), offset + 8, 17, offset] {
+        file.extend((n as u32).to_be_bytes())
+    }
+    file.extend([0; 4]);
+    file.extend(meta);
+    file.resize(offset, 0);
+    file.extend(b"\x03\0\0\0old\0");
+    let path = dir.join("text.assets");
+    fs::write(&path, file).unwrap();
+    let registry = dir.join("text.json");
+    fs::write(&registry,serde_json::json!({"schema":2,"entries":[{"class_id":49,"type_tree":{"nodes":[
+        {"type_name":"TextAsset","name":"Base"}, {"type_name":"string","name":"m_Script","level":1}
+    ]}}]}).to_string()).unwrap();
+    (path, registry)
+}
+#[test]
+fn edit_text_script_in_file_and_bundle() {
+    use unity_asset_binary::{BundleEdits, BundleWriter};
+    let d = tempdir().unwrap();
+    let (path, registry) = text_fixture(d.path());
+    let out = d.path().join("edited.assets");
+    run(
+        "edit-text-asset",
+        &path,
+        &[
+            "--path-id",
+            "-42",
+            "--text",
+            "new payload",
+            "--verify",
+            "--typetree-registry",
+            name(&registry),
+            "-o",
+            name(&out),
+        ],
+    );
+    let obj = json(&run(
+        "inspect-object",
+        &out,
+        &[
+            "--strict",
+            "--json",
+            "--typetree-registry",
+            name(&registry),
+            "--path-id",
+            "-42",
+        ],
+    ));
+    assert_eq!(obj["properties"]["m_Script"], "new payload");
+    let b = AssetBundle::from_bytes(fs::read(samples().join("banner_1")).unwrap()).unwrap();
+    let mut edits = BundleEdits::new();
+    edits.replace_file_bytes(&b.nodes()[0].name, fs::read(path).unwrap());
+    let bundle = d.path().join("text.ab");
+    fs::write(
+        &bundle,
+        BundleWriter::save(&b, &edits, Default::default()).unwrap(),
+    )
+    .unwrap();
+    let raw = d.path().join("binary");
+    fs::write(&raw, [0xff, 0, 0xfe]).unwrap();
+    let packed = d.path().join("packed.ab");
+    run(
+        "edit-text-asset",
+        &bundle,
+        &[
+            "--path-id",
+            "-42",
+            "--from-file",
+            name(&raw),
+            "--verify",
+            "--packer",
+            "lz4hc",
+            "--typetree-registry",
+            name(&registry),
+            "-o",
+            name(&packed),
+        ],
+    );
+    let edited = AssetBundle::from_bytes(fs::read(&packed).unwrap()).unwrap();
+    assert_eq!(edited.node_bytes(1).unwrap(), b.node_bytes(1).unwrap());
+    #[cfg(feature = "decode")]
+    for (file, ext, expected) in [
+        (&out, "txt", b"new payload".as_slice()),
+        (&packed, "bytes", &[0xff, 0, 0xfe]),
+    ] {
+        let target = d.path().join(ext);
+        run(
+            "export",
+            file,
+            &[
+                "--decode",
+                "--typetree-registry",
+                name(&registry),
+                "-o",
+                name(&target),
+            ],
+        );
+        let rows = report(&target);
+        let p = output(&rows[0]);
+        assert_eq!(p.extension().unwrap(), ext);
+        assert_eq!(fs::read(p).unwrap(), expected);
+    }
+}
+#[cfg(feature = "decode")]
+#[test]
+fn missing_stream_is_a_decode_error_and_can_be_retried() {
+    let d = tempdir().unwrap();
+    let b = AssetBundle::from_bytes(fs::read(samples().join("banner_1")).unwrap()).unwrap();
+    let path = d.path().join(&b.nodes()[0].name);
+    fs::write(&path, b.node_bytes(0).unwrap()).unwrap();
+    let out = d.path().join("out");
+    let manifest = out.join("manifest.jsonl");
+    assert!(
+        !invoke("export", &path, &["--decode", "-o", name(&out)])
+            .status
+            .success()
+    );
+    let rows = report(&out);
+    assert_eq!(rows.len(), 3);
+    assert_eq!(
+        rows.iter()
+            .filter(|r| r["status"] == "decode_error" && !r["reason"].as_str().unwrap().is_empty())
+            .count(),
+        2
+    );
+    assert_eq!(
+        rows.iter()
+            .filter(|r| r["status"] == "not_applicable")
+            .count(),
+        1
+    );
+    fs::write(d.path().join(&b.nodes()[1].name), b.node_bytes(1).unwrap()).unwrap();
+    run(
+        "export",
+        &path,
+        &[
+            "--decode",
+            "-o",
+            name(&out),
+            "--retry-failed-from",
+            name(&manifest),
+        ],
+    );
+    let rows = report(&out);
+    assert_eq!(rows.len(), 2);
+    assert!(
+        rows.iter()
+            .all(|r| r["status"] == "decoded" && output(r).is_file())
+    );
+}

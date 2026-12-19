@@ -1,64 +1,59 @@
-use crate::shared::{AppContext, cli_warn};
-use anyhow::Result;
-use std::path::PathBuf;
-use unity_asset::UnityDocument;
+use crate::{cli::YamlFormat, scan};
+use anyhow::{Context, Result};
+use rayon::prelude::*;
+use serde_json::json;
+use std::path::Path;
+use unity_asset_yaml::YamlDocument;
 
-pub(crate) fn run(
-    input: PathBuf,
-    format: String,
-    preserve_types: bool,
-    ctx: &AppContext,
-) -> Result<()> {
-    println!("Parsing YAML file: {:?}", input);
-    println!("Output format: {}", format);
-    println!("Preserve types: {}", preserve_types);
-
-    let (doc, warnings) =
-        unity_asset::YamlDocument::load_yaml_with_warnings(&input, preserve_types)?;
-    if ctx.show_warnings {
-        for w in warnings {
-            cli_warn(ctx.show_warnings, w);
+fn render(path: &Path, format: YamlFormat) -> Result<String> {
+    let doc = YamlDocument::load(path).with_context(|| path.display().to_string())?;
+    let entries = doc.entries();
+    let warnings = doc.warnings().len();
+    if matches!(format, YamlFormat::Json) {
+        let objects: Vec<_> = entries
+            .iter()
+            .map(|entry| {
+                json!({
+                    "anchor": entry.anchor,
+                    "class_id": entry.class.class_id,
+                    "class": entry.class.class_name,
+                    "stripped": entry.stripped,
+                    "properties": entry.class.properties()
+                })
+            })
+            .collect();
+        return Ok(json!({"file":path,"objects":objects,"warnings":warnings}).to_string());
+    }
+    let mut text = format!(
+        "{}: {} objects, {warnings} warnings",
+        path.display(),
+        entries.len()
+    );
+    if matches!(format, YamlFormat::Detailed) {
+        for entry in entries {
+            let stripped = if entry.stripped { " stripped" } else { "" };
+            let fields = serde_json::to_string_pretty(entry.class.properties())?;
+            text.push_str(&format!(
+                "\n&{} {}{stripped} {fields}",
+                entry.anchor, entry.class.class_name
+            ));
         }
     }
+    Ok(text)
+}
 
-    println!("✓ Successfully loaded YAML document");
-    println!("  Entries: {}", doc.entries().len());
-
-    match format.as_str() {
-        "summary" => {
-            for (i, entry) in doc.entries().iter().enumerate() {
-                println!(
-                    "  [{}]: {} (ID: {}, Anchor: {})",
-                    i, entry.class_name, entry.class_id, entry.anchor
-                );
-            }
-        }
-        "detailed" => {
-            for (i, entry) in doc.entries().iter().enumerate() {
-                println!(
-                    "  [{}]: {} (ID: {}, Anchor: {})",
-                    i, entry.class_name, entry.class_id, entry.anchor
-                );
-                let props = entry.properties();
-                println!("    Properties: {}", props.len());
-                for (key, value) in props.iter().take(5) {
-                    println!("      {}: {:?}", key, value);
-                }
-                if props.len() > 5 {
-                    println!("      ... and {} more properties", props.len() - 5);
-                }
-            }
-        }
-        "json" => {
-            println!("JSON output not yet implemented");
-        }
-        _ => {
-            println!(
-                "Unknown format: {}. Supported formats: summary, detailed, json",
-                format
-            );
-        }
+pub fn run(input: &Path, format: YamlFormat, jobs: usize) -> Result<()> {
+    let files = scan::yaml(input)?;
+    let rows = scan::pool(jobs)?.install(|| {
+        files
+            .par_iter()
+            .map(|path| render(path, format))
+            .collect::<Result<Vec<_>>>()
+    })?;
+    if matches!(format, YamlFormat::Json) && input.is_dir() {
+        println!("[{}]", rows.join(","));
+    } else {
+        println!("{}", rows.join("\n"));
     }
-
     Ok(())
 }
