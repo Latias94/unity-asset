@@ -7,7 +7,8 @@ use crate::{
     scan,
 };
 use anyhow::{Context, Result, bail, ensure};
-use std::{fs, path::Path};
+use std::{collections::BTreeSet, fs, path::Path};
+use unity_asset::save::{atomic_write, destination_key};
 use unity_asset::{ObjectId, PathId, UnityValue, YamlDocument, class_ids::ids::TEXT_ASSET};
 use unity_asset_binary::{
     AssetBundle, BundleEdits, BundleWriter, PackerOptions, ReadOptions, SerializedFile,
@@ -37,7 +38,7 @@ fn write(input: &Path, output: &Path, data: &[u8]) -> Result<()> {
     if let Some(parent) = output.parent() {
         fs::create_dir_all(parent)?
     }
-    fs::write(output, data).with_context(|| output.display().to_string())
+    atomic_write(output, data).with_context(|| output.display().to_string())
 }
 fn verify_nodes(
     old: &AssetBundle,
@@ -64,7 +65,48 @@ fn verify_nodes(
 }
 pub fn repack(a: Repack) -> Result<()> {
     let input = a.input.path();
-    for p in scan::binary(input, Kind::Bundle)? {
+    let recursive = input.is_dir();
+    if recursive && let Some(out) = &a.output {
+        ensure!(
+            !destination_key(out)?.starts_with(destination_key(input)?),
+            "recursive output must be outside input directory"
+        );
+    }
+    let files = scan::binary(input, Kind::Bundle)?;
+    let inputs = files
+        .iter()
+        .map(|p| destination_key(p))
+        .collect::<unity_asset::Result<BTreeSet<_>>>()?;
+    let mut outputs = BTreeSet::new();
+    let mut plan = Vec::new();
+    for p in files {
+        let mut output = a.output.clone();
+        if let Some(out) = &mut output {
+            if recursive {
+                out.push(p.strip_prefix(input)?);
+            } else if out.is_dir() {
+                out.push(p.file_name().context("missing filename")?);
+            }
+            let key = destination_key(out)?;
+            ensure!(
+                !inputs.contains(&key),
+                "output would overwrite input {}",
+                out.display()
+            );
+            ensure!(outputs.insert(key), "duplicate output {}", out.display());
+        }
+        plan.push((p, output));
+    }
+    for key in &outputs {
+        ensure!(
+            !key.ancestors()
+                .skip(1)
+                .any(|parent| outputs.contains(parent)),
+            "conflicting output {}",
+            key.display()
+        );
+    }
+    for (p, output) in plan {
         let b = AssetBundle::from_bytes(fs::read(&p)?).with_context(|| p.display().to_string())?;
         let bytes = BundleWriter::save(&b, &BundleEdits::new(), a.packer.into())?;
         println!(
@@ -77,40 +119,34 @@ pub fn repack(a: Repack) -> Result<()> {
             verify_nodes(&b, &AssetBundle::from_bytes(bytes.clone())?, None)?
         }
         if !a.dry_run {
-            let mut out = a.output.clone().context("missing output")?;
-            if input.is_dir() {
-                out.push(p.strip_prefix(input)?)
-            } else if out.is_dir() {
-                out.push(p.file_name().context("missing filename")?)
-            }
-            write(&p, &out, &bytes)?;
+            write(&p, output.as_deref().context("missing output")?, &bytes)?;
         }
     }
     Ok(())
 }
 pub fn yaml(a: YamlEdit) -> Result<()> {
     let input = a.input.path();
+    ensure!(input.is_file(), "edit-yaml requires a single YAML file");
+    let bytes = fs::read(input)?;
+    ensure!(
+        unity_asset_binary::sniff_unity_file_kind_with_len(&bytes, bytes.len() as u64).is_none()
+            && !bytes.contains(&0),
+        "expected YAML, found binary input"
+    );
+    let mut doc = YamlDocument::from_bytes(&bytes)?;
     let value = serde_json::from_str::<UnityValue>(&a.value).unwrap_or_else(|_| a.value.into());
-    if a.in_place && !a.dry_run {
-        let mut env = unity_asset::Environment::load(input)?;
-        let id = unique(&env, a.anchor)?;
-        let mut session = env.edit();
-        session.set_path(id, &a.field, value)?;
-        let changes = session.finish();
-        env.commit_in_place(&changes)?;
+    doc.set_path(PathId(a.anchor), &a.field, value)?;
+    let text = doc.to_yaml_string();
+    if a.dry_run {
+        print!("{text}");
+    } else if a.in_place {
+        atomic_write(&input.canonicalize()?, text.as_bytes())?;
     } else {
-        let mut doc = YamlDocument::load(input)?;
-        doc.set_path(PathId(a.anchor), &a.field, value)?;
-        let text = doc.to_yaml_string();
-        if a.dry_run {
-            print!("{text}")
-        } else {
-            write(
-                input,
-                a.output.as_deref().context("missing output")?,
-                text.as_bytes(),
-            )?
-        }
+        write(
+            input,
+            a.output.as_deref().context("missing output")?,
+            text.as_bytes(),
+        )?;
     }
     Ok(())
 }

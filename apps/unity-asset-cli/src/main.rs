@@ -30,7 +30,7 @@ fn main() -> Result<()> {
         Stats(a) => stats::run(a, false, jobs),
         StatsPathid(a) => stats::run(a, true, jobs),
         DumpRegistry { input, output } => registry::dump(input.path(), &output),
-        Export(a) => export::run(a, jobs, resolver),
+        Export(a) => export::run(a, jobs, resolver, &cli.typetree_registry),
         Repack(a) => edit::repack(a),
         EditYaml(a) => edit::yaml(a),
         EditTextAsset(a) => edit::text(a, resolver),

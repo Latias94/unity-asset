@@ -10,7 +10,9 @@ use unity_asset_decode::{
     texture::Texture2D,
 };
 
-struct Resources<'a>(&'a Environment, ObjectId);
+use std::{cell::RefCell, collections::BTreeSet, path::PathBuf};
+type Streams = RefCell<BTreeSet<PathBuf>>;
+struct Resources<'a>(&'a Environment, ObjectId, &'a Streams);
 impl ResourceResolver for Resources<'_> {
     fn resolve(&self, info: &StreamingInfo) -> unity_asset::Result<Vec<u8>> {
         let src = self.0.source(self.1.source())?;
@@ -21,19 +23,36 @@ impl ResourceResolver for Resources<'_> {
             }
         }
         if src.origin.entry().is_some() {
-            return self.0.snapshot().read_stream_data(
+            let bytes = self.0.snapshot().read_stream_data(
                 self.1,
                 &info.path,
                 info.offset,
                 info.size.into(),
-            );
+            )?;
+            let name = info.path.rsplit(['/', '\\']).next().unwrap_or_default();
+            let sibling = src.origin.path().with_file_name(name);
+            if sibling.is_file() {
+                self.2.borrow_mut().insert(sibling);
+            }
+            return Ok(bytes);
         }
         let dir = src
             .origin
             .path()
             .parent()
             .ok_or_else(|| UnityAssetError::not_found("resource directory"))?;
-        DirResourceResolver::new(dir).resolve(info)
+        let bytes = DirResourceResolver::new(dir).resolve(info)?;
+        let path = if info.path.starts_with("archive:/") {
+            info.path
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or_default()
+                .into()
+        } else {
+            info.path.replace('\\', "/")
+        };
+        self.2.borrow_mut().insert(dir.join(path));
+        Ok(bytes)
     }
 }
 fn version(env: &Environment, id: ObjectId) -> Result<&str> {
@@ -93,15 +112,16 @@ pub(super) fn decode(
     env: &Environment,
     id: ObjectId,
     cid: i32,
+    streams: &Streams,
 ) -> Result<Option<Artifact<'static>>> {
     let view = env.snapshot();
-    let resolver = Resources(env, id);
+    let resolver = Resources(env, id, streams);
     let texture = |target| -> Result<_> {
         let c = view.get_object(target)?;
         ensure!(c.class_id.0 == TEXTURE_2D, "expected Texture2D");
         Ok(Texture2D::from_class(c)?
             .with_version(version(env, target)?)?
-            .decode_to_image(Some(&Resources(env, target)))?)
+            .decode_to_image(Some(&Resources(env, target, streams)))?)
     };
     let artifact = match cid {
         TEXTURE_2D | SPRITE => {

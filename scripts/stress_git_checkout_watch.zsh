@@ -58,10 +58,11 @@ echo "Resolving refs..."
 )
 
 echo "Building release binaries..."
-cargo build -q -p unity-asset-search-daemon -p unity-asset-search-cli --release
+target_dir="$(cargo metadata --manifest-path tools/search/Cargo.toml --no-deps --format-version 1 | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')"
+cargo build --manifest-path tools/search/Cargo.toml -q -p unity-asset-search-daemon -p unity-asset-search-cli --release
 
 echo "Starting daemon..."
-target/release/unity-asset-search-daemon \
+"$target_dir/release/unity-asset-search-daemon" \
   --project-root "${project_root}" \
   --index-dir "${index_dir}" \
   --listen "127.0.0.1:${port}" \
@@ -75,7 +76,7 @@ trap "kill ${pid} 2>/dev/null || true; rm -rf ${index_dir} 2>/dev/null || true" 
 
 echo "Waiting for daemon to become ready..."
 for i in {1..200}; do
-  if target/release/unity-asset-search-cli --base-url "${base_url}" health >/dev/null 2>&1; then
+  if "$target_dir/release/unity-asset-search-cli" --base-url "${base_url}" health >/dev/null 2>&1; then
     break
   fi
   sleep 0.05
@@ -85,7 +86,7 @@ wait_idle() {
   local label="$1"
   for i in {1..80}; do
     local json
-    json="$(target/release/unity-asset-search-cli --base-url "${base_url}" status)"
+    json="$("$target_dir/release/unity-asset-search-cli" --base-url "${base_url}" status)"
     local ok
     ok="$(echo "${json}" | python3 -c 'import json,sys; st=json.load(sys.stdin); print(int(st.get(\"indexing\") is False))')"
     if [[ "${ok}" == "1" ]]; then
@@ -96,7 +97,7 @@ wait_idle() {
   done
 
   echo "timeout waiting for idle after ${label}" >&2
-  target/release/unity-asset-search-cli --base-url "${base_url}" status >&2 || true
+  "$target_dir/release/unity-asset-search-cli" --base-url "${base_url}" status >&2 || true
   if [[ -f "${index_dir}/daemon.log" ]]; then
     echo "daemon log (tail):" >&2
     tail -120 "${index_dir}/daemon.log" >&2 || true
@@ -127,10 +128,10 @@ baseline_for_ref() {
   )
 
   echo "Full reindex for baseline (${ref})..."
-  target/release/unity-asset-search-cli --base-url "${base_url}" --token "${token}" reindex --full >/dev/null
+  "$target_dir/release/unity-asset-search-cli" --base-url "${base_url}" --token "${token}" reindex --full >/dev/null
   wait_idle "baseline-${ref//\//_}"
 
-  target/release/unity-asset-search-cli --base-url "${base_url}" status \
+  "$target_dir/release/unity-asset-search-cli" --base-url "${base_url}" status \
     | python3 -c 'import json,sys; st=json.load(sys.stdin); print(int(st.get("indexed_docs") or 0))'
 }
 
@@ -140,7 +141,7 @@ baseline_b="$(baseline_for_ref "${ref_b}")"
 echo "baseline_a(${ref_a})=${baseline_a}"
 echo "baseline_b(${ref_b})=${baseline_b}"
 
-fallback_count_before="$(target/release/unity-asset-search-cli --base-url "${base_url}" status | python3 -c 'import json,sys; st=json.load(sys.stdin); print(int(st.get(\"fallback_count\") or 0))')"
+fallback_count_before="$("$target_dir/release/unity-asset-search-cli" --base-url "${base_url}" status | python3 -c 'import json,sys; st=json.load(sys.stdin); print(int(st.get(\"fallback_count\") or 0))')"
 
 echo "Switching between refs for ${iter} iterations (watcher-driven incremental)..."
 durations_path="${metrics_dir}/durations_ms.txt"
@@ -156,7 +157,7 @@ for i in $(seq 1 "${iter}"); do
   wait_idle "checkout-${i}-A"
   echo "$(extract_ms "${metrics_dir}/checkout-${i}-A.status.json" "last_index_duration_ms")" >> "${durations_path}"
   echo "$(extract_ms "${metrics_dir}/checkout-${i}-A.status.json" "last_scan_ms")" >> "${scan_ms_path}"
-  cur_a="$(target/release/unity-asset-search-cli --base-url "${base_url}" status | python3 -c 'import json,sys; st=json.load(sys.stdin); print(int(st.get(\"indexed_docs\") or 0))')"
+  cur_a="$("$target_dir/release/unity-asset-search-cli" --base-url "${base_url}" status | python3 -c 'import json,sys; st=json.load(sys.stdin); print(int(st.get(\"indexed_docs\") or 0))')"
   if [[ "${cur_a}" -ne "${baseline_a}" ]]; then
     echo "indexed_docs mismatch after checkout ${ref_a}: got ${cur_a}, expected ${baseline_a}" >&2
     exit 1
@@ -170,14 +171,14 @@ for i in $(seq 1 "${iter}"); do
   wait_idle "checkout-${i}-B"
   echo "$(extract_ms "${metrics_dir}/checkout-${i}-B.status.json" "last_index_duration_ms")" >> "${durations_path}"
   echo "$(extract_ms "${metrics_dir}/checkout-${i}-B.status.json" "last_scan_ms")" >> "${scan_ms_path}"
-  cur_b="$(target/release/unity-asset-search-cli --base-url "${base_url}" status | python3 -c 'import json,sys; st=json.load(sys.stdin); print(int(st.get(\"indexed_docs\") or 0))')"
+  cur_b="$("$target_dir/release/unity-asset-search-cli" --base-url "${base_url}" status | python3 -c 'import json,sys; st=json.load(sys.stdin); print(int(st.get(\"indexed_docs\") or 0))')"
   if [[ "${cur_b}" -ne "${baseline_b}" ]]; then
     echo "indexed_docs mismatch after checkout ${ref_b}: got ${cur_b}, expected ${baseline_b}" >&2
     exit 1
   fi
 done
 
-fallback_count_after="$(target/release/unity-asset-search-cli --base-url "${base_url}" status | python3 -c 'import json,sys; st=json.load(sys.stdin); print(int(st.get(\"fallback_count\") or 0))')"
+fallback_count_after="$("$target_dir/release/unity-asset-search-cli" --base-url "${base_url}" status | python3 -c 'import json,sys; st=json.load(sys.stdin); print(int(st.get(\"fallback_count\") or 0))')"
 fallback_count_delta="$(( fallback_count_after - fallback_count_before ))"
 
 echo "Summary (checkout indexing latency):"

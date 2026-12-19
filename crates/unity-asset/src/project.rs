@@ -1,7 +1,7 @@
 //! Metadata only. No class projections or source text survive the walk.
 use crate::{
     Error, Guid, Result,
-    binary::{UnityFileKind, sniff_unity_file_kind_prefix},
+    binary::{UnityFileKind, sniff_unity_file_kind_with_len},
 };
 use ignore::{WalkBuilder, WalkState};
 use std::{
@@ -24,7 +24,7 @@ pub enum FileKind {
     Other,
 }
 impl FileKind {
-    pub(crate) fn sniff(path: &Path, prefix: &[u8]) -> Self {
+    pub(crate) fn sniff(path: &Path, prefix: &[u8], len: u64) -> Self {
         let b = prefix
             .strip_prefix(&[239, 187, 191])
             .unwrap_or(prefix)
@@ -43,9 +43,8 @@ impl FileKind {
         if prefix.starts_with(b"PK\x03\x04") && matches!(ext.as_str(), "zip" | "apk") {
             return Self::Archive;
         }
-        match sniff_unity_file_kind_prefix(prefix) {
-            Some(UnityFileKind::SerializedFile) if plausible_header(prefix) => Self::SerializedFile,
-            Some(UnityFileKind::SerializedFile) => Self::Other,
+        match sniff_unity_file_kind_with_len(prefix, len) {
+            Some(UnityFileKind::SerializedFile) => Self::SerializedFile,
             Some(UnityFileKind::AssetBundle) => Self::Bundle,
             Some(UnityFileKind::WebFile) => Self::WebFile,
             None if matches!(ext.as_str(), "yaml" | "yml" | "meta") => Self::Yaml,
@@ -72,7 +71,7 @@ fn header(path: &Path, n: u64) -> Result<Vec<u8>> {
 impl AssetRecord {
     fn read(path: PathBuf) -> Result<Self> {
         let meta = fs::metadata(&path)?;
-        let kind = FileKind::sniff(&path, &header(&path, 128)?);
+        let kind = FileKind::sniff(&path, &header(&path, 128)?, meta.len());
         let mut sidecar = path.as_os_str().to_owned();
         sidecar.push(".meta");
         let guid = match header(Path::new(&sidecar), 4096) {
@@ -156,10 +155,10 @@ impl ProjectIndex {
         Ok(index)
     }
     fn insert(&mut self, asset: AssetRecord) -> Result<()> {
-        if let Some(g) = asset.guid {
-            if self.guids.get(&g).is_some_and(|old| old != &asset.path) {
-                return Err(Error::conflict(format!("duplicate GUID {}", g.to_hex())));
-            }
+        if let Some(g) = asset.guid
+            && self.guids.get(&g).is_some_and(|old| old != &asset.path)
+        {
+            return Err(Error::conflict(format!("duplicate GUID {}", g.to_hex())));
         }
         self.remove(&asset.path);
         if let Some(g) = asset.guid {
@@ -200,26 +199,4 @@ impl ProjectIndex {
 }
 fn is_meta(p: &Path) -> bool {
     p.extension().is_some_and(|s| s == "meta")
-}
-
-// The binary prefix detector checks the version word alone. PNG's IHDR
-// length is 13 at that same position. Reject impossible header ranges before
-// reading the rest of an unrelated project file or compressed archive entry.
-fn plausible_header(bytes: &[u8]) -> bool {
-    let word = |at| u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap()) as u64;
-    let version = word(8);
-    if version < 9 {
-        return word(0) > 0 && word(12) >= 16 && word(12) + word(0) <= word(4);
-    }
-    if bytes.get(16).is_none_or(|flag| *flag > 1) {
-        return false;
-    }
-    if version < 22 {
-        return 20 + word(0) <= word(12) && word(12) <= word(4);
-    }
-    if bytes.len() < 48 {
-        return false;
-    }
-    let wide = |at| u64::from_be_bytes(bytes[at..at + 8].try_into().unwrap());
-    48 + word(20) <= wide(32) && wide(32) <= wide(24)
 }

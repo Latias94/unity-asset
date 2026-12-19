@@ -182,6 +182,10 @@ fn real_bundle_stream_transaction_and_container_overlay() -> Result<()> {
     assert!(view.find_by_container("pending/*")?.is_empty());
     edit.set_path(texture, "m_Name", "Updated")?;
     assert_eq!(edit.write_stream_data(texture, stream, b"abc")?, 0);
+    assert_eq!(
+        edit.view().read_stream_data(texture, "NEW.ress", 0, 3)?,
+        b"abc"
+    );
     assert_eq!(edit.write_stream_data(texture, stream, b"next")?, 3);
     assert_eq!(
         edit.view().read_stream_data(texture, stream, 0, 7)?,
@@ -254,5 +258,209 @@ fn existing_cab_append_preserves_shared_prefix_and_failed_append_is_invisible() 
     let b = env.sources()[0].bundle().unwrap();
     assert_eq!(b.nodes()[index].flags, 0);
     assert_eq!(b.node_bytes(index)?, expected);
+    Ok(())
+}
+
+#[test]
+fn commit_discovers_new_sibling_and_rejects_disk_changes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("a.assets");
+    fs::write(&path, opaque())?;
+    fs::write(dir.path().join("b.assets"), opaque())?;
+    let mut env = Environment::load(&path)?;
+    env.set_schema_resolver(Some(Arc::new(Resolver(SchemaCoverage::Complete))));
+    assert_eq!(env.sources().len(), 1);
+    let a = env.objects()?[0];
+    let mut edit = env.edit();
+    let file = edit.add_external(
+        a,
+        FileIdentifier {
+            path: "b.assets".into(),
+            ..Default::default()
+        },
+    )?;
+    let p = PPtr::new(file, -42);
+    edit.set_path(a, "link", p.to_unity_value())?;
+    env.commit_in_place(&edit.finish())?;
+    let target = env.snapshot().resolve_pptr(a, p)?.unwrap();
+    assert!(env.source(target.source())?.is_dependency);
+    assert_eq!(
+        env.build_graph()?.outgoing(&a),
+        &[(target, Reference::Binary(p))]
+    );
+    let mut edit = env.edit();
+    edit.set_path(a, "value", 45)?;
+    let mut changed = fs::read(&path)?;
+    *changed.last_mut().unwrap() ^= 1;
+    fs::write(&path, &changed)?;
+    assert!(matches!(
+        env.commit_in_place(&edit.finish()),
+        Err(UnityAssetError::Conflict(_))
+    ));
+    assert_eq!(fs::read(path)?, changed);
+    Ok(())
+}
+
+#[test]
+fn stream_edits_preserve_distinct_directory_nodes() -> Result<()> {
+    use binary::{AssetBundle, BundleEdits, BundleWriter};
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("streams.ab");
+    let bundle = AssetBundle::from_bytes(fs::read(sample())?)?;
+    let mut changes = BundleEdits::new();
+    let a = "dirA/data.resS";
+    let b = "dirB/data.resS";
+    changes.add_file_bytes(a, vec![1], 0);
+    changes.add_file_bytes(b, vec![2, 3], 0);
+    fs::write(
+        &path,
+        BundleWriter::save(&bundle, &changes, Default::default())?,
+    )?;
+    let mut env = Environment::load(path)?;
+    let id = env
+        .objects()?
+        .into_iter()
+        .find(|&id| env.snapshot().get_object(id).unwrap().class_id.0 == 28)
+        .unwrap();
+    assert!(
+        env.snapshot()
+            .read_stream_data(id, "data.resS", 0, 1)
+            .is_err()
+    );
+    let mut edit = env.edit();
+    assert!(edit.write_stream_data(id, "data.resS", &[9]).is_err());
+    assert_eq!(
+        edit.write_stream_data(id, "archive:/dirB/data.resS", &[4])?,
+        2
+    );
+    assert_eq!(edit.write_stream_data(id, a, &[5])?, 1);
+    for (path, byte) in [("dirA/new.resS", 6), ("dirB/new.resS", 7)] {
+        assert_eq!(edit.write_stream_data(id, path, &[byte])?, 0);
+        assert_eq!(edit.view().read_stream_data(id, path, 0, 1)?, [byte]);
+    }
+    assert!(edit.view().read_stream_data(id, "new.resS", 0, 1).is_err());
+    assert_eq!(edit.view().read_stream_data(id, b, 0, 3)?, [2, 3, 4]);
+    assert_eq!(edit.view().read_stream_data(id, a, 0, 2)?, [1, 5]);
+    env.commit_in_place(&edit.finish())?;
+    assert_eq!(env.snapshot().read_stream_data(id, b, 0, 3)?, [2, 3, 4]);
+    assert_eq!(env.snapshot().read_stream_data(id, a, 0, 2)?, [1, 5]);
+    Ok(())
+}
+
+#[test]
+fn pending_graph_does_not_invent_links_from_struct_fields() -> Result<()> {
+    use binary::typetree::*;
+    struct Plain;
+    impl SchemaResolver for Plain {
+        fn resolve(&self, _: &SchemaKey) -> Result<Option<ResolvedSchema>> {
+            Ok(Some(ResolvedSchema {
+                tree: Arc::new(TypeTree::new(vec![
+                    TypeNode::new(0, "TextAsset", "Base"),
+                    TypeNode::new(1, "int", "value"),
+                    TypeNode::new(1, "Pair", "pair"),
+                    TypeNode::new(2, "int", "m_FileID"),
+                    TypeNode::new(2, "SInt64", "m_PathID"),
+                ])?),
+                coverage: SchemaCoverage::Complete,
+            }))
+        }
+    }
+    let mut bytes = opaque();
+    let start = bytes.len() - 8;
+    bytes[start..].copy_from_slice(&(-42i64).to_le_bytes());
+    let mut env = Environment::new();
+    env.load_bytes("plain.assets", bytes)?;
+    env.set_schema_resolver(Some(Arc::new(Plain)));
+    let id = env.objects()?[0];
+    assert!(env.build_graph()?.outgoing(&id).is_empty());
+    let mut edit = env.edit();
+    edit.set_path(id, "value", 5)?;
+    assert!(ObjectGraph::binary(&edit.view())?.outgoing(&id).is_empty());
+    Ok(())
+}
+
+#[test]
+fn export_rejects_file_directory_prefixes_and_normalizes_missing_paths() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let out = dir.path().join("missing/out");
+    assert_eq!(
+        save::destination_key(&out.join("../out/a"))?,
+        save::destination_key(&out.join("a"))?
+    );
+    let mut env = Environment::new();
+    let yaml = b"--- !u!1 &1\nGameObject:\n  m_Name: Old\n";
+    env.load_bytes("a.split0", yaml.to_vec())?;
+    let mut web = b"UnityWebData1.0\0".to_vec();
+    let offset = web.len() as u32 + 17;
+    for v in [offset, offset, yaml.len() as u32, 1] {
+        web.extend(v.to_le_bytes());
+    }
+    web.push(b'b');
+    web.extend(yaml);
+    env.load_bytes("a", web)?;
+    let mut edit = env.edit();
+    let ids = env.objects()?;
+    assert_eq!(ids.len(), 2);
+    for id in ids {
+        edit.set_path(id, "m_Name", "New")?;
+    }
+    assert!(matches!(
+        env.plan_save(edit.changes(), SaveTarget::ExportDir(out.clone())),
+        Err(UnityAssetError::Conflict(_))
+    ));
+    assert!(!out.exists());
+    Ok(())
+}
+
+#[test]
+fn batch_stages_every_file_and_reports_partial_replacement() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let project = dir.path().join("project");
+    let out = dir.path().join("out");
+    fs::create_dir_all(project.join("b"))?;
+    for rel in ["a.asset", "b/last.asset"] {
+        fs::write(
+            project.join(rel),
+            "--- !u!1 &1\nGameObject:\n  m_Name: Old\n",
+        )?;
+    }
+    let env = Environment::load(&project)?;
+    let mut edit = env.edit();
+    for id in env.objects()? {
+        edit.set_path(id, "m_Name", "New")?;
+    }
+    let plan = env.plan_save(edit.changes(), SaveTarget::ExportDir(out.clone()))?;
+    fs::create_dir(&out)?;
+    let first = out.join("a.asset");
+    fs::write(&first, "unchanged")?;
+    fs::write(out.join("b"), "blocks staging")?;
+    assert!(plan.write().is_err());
+    assert_eq!(fs::read(&first)?, b"unchanged");
+    assert_eq!(fs::read_dir(&out)?.count(), 2);
+    fs::remove_file(out.join("b"))?;
+    fs::create_dir_all(out.join("b/last.asset"))?;
+    let message = plan.write().unwrap_err().to_string();
+    assert!(
+        message.contains("a.asset")
+            && message.contains("last.asset")
+            && message.contains("already committed"),
+        "{message}"
+    );
+    assert_eq!(fs::read(&first)?, plan.bytes(&first).unwrap());
+    assert_eq!(fs::read_dir(out.join("b"))?.count(), 1);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn destination_resolves_links_above_missing_components() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    fs::create_dir(root.join("real"))?;
+    std::os::unix::fs::symlink(root.join("real"), root.join("alias"))?;
+    assert_eq!(
+        save::destination_key(&root.join("alias/missing/file"))?,
+        save::destination_key(&root.join("real/missing/file"))?
+    );
     Ok(())
 }

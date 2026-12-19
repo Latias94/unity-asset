@@ -50,8 +50,19 @@ jobs:
                       if plan.index(dep["name"]) >= plan.index(name):
                           raise SystemExit(f"Publish {dep['name']} before {name}")
       - run: cargo fmt --all -- --check
+      - name: Verify workspace MSRV declarations
+        shell: python
+        run: |
+          import pathlib, tomllib
+          for path in ("Cargo.toml", "tools/search/Cargo.toml"):
+              package = tomllib.loads(pathlib.Path(path).read_text())["workspace"]["package"]
+              if package["rust-version"] != "1.98":
+                  raise SystemExit(f"{path} must declare rust-version 1.98")
       - name: Lint default and optional feature sets
         run: |
+          cargo check -p unity-asset --no-default-features --locked
+          cargo check -p unity-asset-cli --no-default-features --locked
+          cargo clippy -p unity-asset --features decode --all-targets --locked -- -D warnings
           cargo clippy --workspace --all-targets --locked -- -D warnings
           cargo clippy -p unity-asset-binary --no-default-features --locked -- -D warnings
           cargo clippy -p unity-asset-decode --all-features --all-targets --locked -- -D warnings

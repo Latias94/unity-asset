@@ -511,3 +511,253 @@ fn missing_stream_is_a_decode_error_and_can_be_retried() {
             .all(|r| r["status"] == "decoded" && output(r).is_file())
     );
 }
+
+#[test]
+fn recursive_binary_commands_include_ignored_bundles_and_skip_png() {
+    let d = tempdir().unwrap();
+    let root = d.path().join("Builds");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(root.join(".git")).unwrap();
+    fs::write(root.join(".git/invalid.ab"), b"bad").unwrap();
+    fs::write(root.join(".gitignore"), "*.ab\n").unwrap();
+    fs::copy(samples().join("banner_1"), root.join("banner.ab")).unwrap();
+    // A complete 1x1 PNG, including its IHDR length of 13.
+    let png = [
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 4,
+        0, 0, 0, 181, 28, 12, 2, 0, 0, 0, 11, 73, 68, 65, 84, 120, 218, 99, 100, 248, 15, 0, 1, 5,
+        1, 1, 39, 24, 227, 102, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+    ];
+    fs::write(root.join("image.png"), png).unwrap();
+    for cmd in ["stats", "stats-pathid"] {
+        let result = json(&run(cmd, &root, &["--json"]));
+        assert_eq!(result["files"], 1);
+        assert_eq!(result["bundles"], 1);
+    }
+    let out = d.path().join("out");
+    run("export", &root, &["-o", name(&out)]);
+    assert_eq!(report(&out).len(), 3);
+}
+
+#[test]
+fn yaml_modes_agree_on_empty_key_and_reject_binary() {
+    let d = tempdir().unwrap();
+    let p = d.path().join("a.asset");
+    let out = d.path().join("out.asset");
+    let text =
+        "--- !u!114 &1\nMonoBehaviour:\n  defines:\n    \"\": Old # keep\n    Android: Other\n";
+    fs::write(&p, text).unwrap();
+    let mut args = vec![
+        "--anchor",
+        "1",
+        "--field",
+        "defines.",
+        "--value",
+        "New",
+        "-o",
+        name(&out),
+    ];
+    run("edit-yaml", &p, &args);
+    args.truncate(6);
+    args.extend(["--in-place", "--dry-run"]);
+    let preview = run("edit-yaml", &p, &args);
+    let mut dry_only = args[..6].to_vec();
+    dry_only.push("--dry-run");
+    assert_eq!(preview, run("edit-yaml", &p, &dry_only));
+    assert_eq!(preview, text.replace("Old", "New"));
+    assert_eq!(fs::read(&out).unwrap(), preview.as_bytes());
+    assert_eq!(fs::read(&p).unwrap(), text.as_bytes());
+    args.pop();
+    run("edit-yaml", &p, &args);
+    assert_eq!(fs::read(&p).unwrap(), preview.as_bytes());
+    assert!(!invoke("edit-yaml", d.path(), &args).status.success());
+    let bundle = fs::read(samples().join("banner_1")).unwrap();
+    let serialized = AssetBundle::from_bytes(bundle.clone())
+        .unwrap()
+        .node_bytes(0)
+        .unwrap();
+    for bytes in [bundle, serialized] {
+        fs::write(&p, &bytes).unwrap();
+        let result = invoke(
+            "edit-yaml",
+            &p,
+            &[
+                "--anchor",
+                "-3875358842991402074",
+                "--field",
+                "m_Name",
+                "--value",
+                "Changed",
+                "--in-place",
+            ],
+        );
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("expected YAML"));
+        assert_eq!(fs::read(&p).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn recursive_repack_rejects_nested_output_before_writing() {
+    let d = tempdir().unwrap();
+    let out = d.path().join("out");
+    fs::create_dir(&out).unwrap();
+    let a = d.path().join("a.ab");
+    let b = out.join("a.ab");
+    fs::copy(samples().join("banner_1"), &a).unwrap();
+    fs::copy(samples().join("char_118_yuki.ab"), &b).unwrap();
+    let original = [fs::read(&a).unwrap(), fs::read(&b).unwrap()];
+    for target in [&out, d.path()] {
+        assert!(
+            !invoke("repack", d.path(), &["-o", name(target), "--verify"])
+                .status
+                .success()
+        );
+        assert_eq!([fs::read(&a).unwrap(), fs::read(&b).unwrap()], original);
+    }
+    assert!(!out.join("out").exists());
+}
+
+#[test]
+fn manifest_preflight_protects_existing_outputs_before_resume_or_overwrite() {
+    let d = tempdir().unwrap();
+    let input = samples().join("banner_1");
+    let out = d.path();
+    run("export", &input, &["-o", name(out)]);
+    let rows = report(out);
+    let first = output(&rows[0]);
+    let last = output(rows.last().unwrap());
+    fs::remove_file(first).unwrap();
+    fs::write(last, b"protected").unwrap();
+    let manifest = out.join("manifest.jsonl");
+    let mut args = vec!["-o", name(out), "--manifest", name(last), "--overwrite"];
+    for _ in 0..2 {
+        let result = invoke("export", &input, &args);
+        assert!(!result.status.success());
+        assert!(!first.exists());
+        assert_eq!(fs::read(last).unwrap(), b"protected");
+        args.extend(["--resume", name(&manifest)]);
+    }
+}
+
+#[test]
+fn retry_reports_disappeared_sources_and_objects() {
+    let d = tempdir().unwrap();
+    let input = d.path().join("input");
+    fs::create_dir(&input).unwrap();
+    let p = input.join("a.ab");
+    fs::copy(samples().join("banner_1"), &p).unwrap();
+    let out = d.path().join("out");
+    run("export", &input, &["-o", name(&out)]);
+    let mut row = report(&out).remove(0);
+    row["status"] = "decode_error".into();
+    row["key"] = "lost-object".into();
+    let retry = d.path().join("retry.jsonl");
+    fs::write(&retry, row.to_string()).unwrap();
+    for _ in 0..2 {
+        assert!(
+            !invoke(
+                "export",
+                &input,
+                &["-o", name(&out), "--retry-failed-from", name(&retry)]
+            )
+            .status
+            .success()
+        );
+        let rows = report(&out);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["key"], "lost-object");
+        assert_eq!(rows[0]["status"], "source_error");
+        assert!(rows[0]["reason"].as_str().unwrap().contains("not found"));
+        if p.exists() {
+            fs::remove_file(&p).unwrap();
+        }
+    }
+}
+
+#[cfg(feature = "decode")]
+#[test]
+fn resume_refreshes_pixels_when_only_stream_changes() {
+    let d = tempdir().unwrap();
+    let b = AssetBundle::from_bytes(fs::read(samples().join("banner_1")).unwrap()).unwrap();
+    let p = d.path().join("main.assets");
+    let stream = d.path().join(&b.nodes()[1].name);
+    fs::write(&p, b.node_bytes(0).unwrap()).unwrap();
+    let data = b.node_bytes(1).unwrap();
+    fs::write(&stream, &data).unwrap();
+    let out = d.path().join("out");
+    let manifest = out.join("manifest.jsonl");
+    let mut args = vec!["-o", name(&out), "--decode", "--class-id", "28"];
+    run("export", &p, &args);
+    let before = report(&out).remove(0);
+    let image = fs::read(output(&before)).unwrap();
+    fs::write(&stream, vec![0; data.len()]).unwrap();
+    args.extend(["--resume", name(&manifest)]);
+    run("export", &p, &args);
+    let after = report(&out).remove(0);
+    assert_eq!(after["fingerprint"], before["fingerprint"]);
+    assert_ne!(after["streams"], before["streams"]);
+    let fresh = fs::read(output(&after)).unwrap();
+    assert_ne!(image, fresh);
+    let check = d.path().join("clean");
+    run(
+        "export",
+        &p,
+        &["-o", name(&check), "--decode", "--class-id", "28"],
+    );
+    assert_eq!(fresh, fs::read(output(&report(&check)[0])).unwrap());
+}
+
+#[test]
+fn resume_invalidates_on_registry_and_sibling_replacement() {
+    use unity_asset_binary::{
+        FileIdentifier, SerializedFile, SerializedFileEdits, SerializedFileWriter,
+    };
+    let d = tempdir().unwrap();
+    let (path, registry) = text_fixture(d.path());
+    let sibling = d.path().join("other.assets");
+    fs::copy(&path, &sibling).unwrap();
+    let file = SerializedFile::from_bytes(fs::read(&path).unwrap()).unwrap();
+    let mut edits = SerializedFileEdits::new();
+    edits.add_external(FileIdentifier {
+        path: "other.assets".into(),
+        ..Default::default()
+    });
+    fs::write(&path, SerializedFileWriter::save(&file, &edits).unwrap()).unwrap();
+    let out = d.path().join("out");
+    let manifest = out.join("manifest.jsonl");
+    let mut args = vec!["-o", name(&out), "--typetree-registry", name(&registry)];
+    run("export", &path, &args);
+    let rows = report(&out);
+    let artifact = output(&rows[0]);
+    let expected = fs::read(artifact).unwrap();
+    args.extend(["--resume", name(&manifest)]);
+    for file in [registry.as_path(), sibling.as_path()] {
+        fs::write(artifact, b"stale").unwrap();
+        let mut bytes = fs::read(file).unwrap();
+        if file == registry {
+            bytes.push(b' ');
+        } else {
+            let i = bytes.len() - 2;
+            bytes[i] ^= 1;
+        }
+        fs::write(file, bytes).unwrap();
+        run("export", &path, &args);
+        assert_eq!(fs::read(artifact).unwrap(), expected);
+    }
+}
+
+#[test]
+fn parallel_errors_follow_sorted_input_paths() {
+    let d = tempdir().unwrap();
+    for name in ["z", "a"] {
+        fs::write(d.path().join(format!("{name}.ab")), b"invalid").unwrap();
+        fs::write(d.path().join(format!("{name}.yaml")), [255, 255]).unwrap();
+    }
+    for (command, first) in [("stats", "a.ab"), ("parse-yaml", "a.yaml")] {
+        for jobs in ["1", "4"] {
+            let result = invoke(command, d.path(), &["--jobs", jobs]);
+            assert!(!result.status.success());
+            assert!(String::from_utf8_lossy(&result.stderr).contains(first));
+        }
+    }
+}

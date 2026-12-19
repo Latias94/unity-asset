@@ -35,6 +35,54 @@ fn link(id: ObjectId, target: Option<ObjectId>) -> V {
         _ => PPtr::new(0, path).to_unity_value(),
     }
 }
+fn scene_roots(view: &dyn ObjectView, child: ObjectId) -> Result<Option<ObjectId>> {
+    let mut roots = None;
+    let source = view.environment().source(child.source())?;
+    const SCENE_ROOTS: i32 = 1660057539;
+    match child {
+        ObjectId::Yaml { source: s, .. } => {
+            for entry in source.document()?.entries() {
+                let id = ObjectId::Yaml {
+                    source: s,
+                    anchor: entry.anchor,
+                };
+                let class = view.get_object(id)?;
+                if (class.class_id.0 == SCENE_ROOTS || class.has_property("m_Roots"))
+                    && roots.replace(id).is_some()
+                {
+                    return Err(Error::conflict("multiple SceneRoots"));
+                }
+            }
+        }
+        ObjectId::Binary {
+            source: s,
+            file_index,
+            ..
+        } => {
+            for h in source.serialized_file(file_index)?.handles() {
+                if h.info().class_id.0 == SCENE_ROOTS
+                    || h.schema(view.environment().options()).is_ok_and(|schema| {
+                        schema
+                            .tree
+                            .nodes()
+                            .iter()
+                            .any(|n| n.level == 1 && n.name == "m_Roots")
+                    })
+                {
+                    let id = ObjectId::Binary {
+                        source: s,
+                        file_index,
+                        path_id: h.info().path_id,
+                    };
+                    if roots.replace(id).is_some() {
+                        return Err(Error::conflict("multiple SceneRoots"));
+                    }
+                }
+            }
+        }
+    }
+    Ok(roots)
+}
 impl Hierarchy {
     /// Resolve slash-separated child names to a GameObject.
     pub fn find_child(view: &dyn ObjectView, mut go: ObjectId, path: &str) -> Result<ObjectId> {
@@ -89,15 +137,23 @@ impl Hierarchy {
             }
             cursor = father(&view, id)?;
         }
+        let roots = if old.is_none() || parent.is_none() {
+            scene_roots(&view, child)?
+        } else {
+            None
+        };
+        ids.extend(roots);
         session.edit_many(&ids, |id, c| {
             if id == child {
                 *c.get_mut("m_Father")
                     .ok_or_else(|| Error::not_found("m_Father"))? = link(id, parent);
             } else {
+                let is_roots = Some(id) == roots;
+                let field = if is_roots { "m_Roots" } else { "m_Children" };
                 let list = c
-                    .get_mut("m_Children")
+                    .get_mut(field)
                     .and_then(V::as_array_mut)
-                    .ok_or_else(|| Error::not_found("m_Children"))?;
+                    .ok_or_else(|| Error::not_found(field))?;
                 let matches = |v: &V| match id {
                     ObjectId::Yaml { .. } => YamlRef::from_unity_value(v)
                         .is_some_and(|r| r.guid.is_none() && r.file_id == child.path_id()),
@@ -105,10 +161,12 @@ impl Hierarchy {
                 };
                 let before = list.len();
                 list.retain(|v| !matches(v));
-                if Some(id) == old && list.len() == before {
-                    return Err(Error::conflict("old parent does not contain child"));
+                if Some(id) == old.or(roots) && list.len() == before {
+                    return Err(Error::conflict(
+                        "old parent or SceneRoots does not contain child",
+                    ));
                 }
-                if Some(id) == parent {
+                if Some(id) == parent.or(roots) {
                     list.push(link(id, Some(child)))
                 }
             }

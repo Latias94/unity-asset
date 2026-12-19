@@ -72,3 +72,21 @@ fn prefab_targeted_override_roundtrip() -> Result<()> {
     assert!(view.is_stripped(ids[1])?);
     Ok(())
 }
+
+#[test]
+fn empty_key_edit_matches_direct_yaml() -> Result<()> {
+    let text =
+        "--- !u!114 &1\nMonoBehaviour:\n  defines:\n    \"\": Old # keep\n    Android: Other\n";
+    let mut doc = YamlDocument::parse(text)?;
+    doc.set_path(1, "defines.", "New")?;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("a.asset");
+    fs::write(&path, text)?;
+    let mut env = Environment::load(&path)?;
+    let mut edit = env.edit();
+    edit.set_path(env.objects()?[0], "defines.", "New")?;
+    env.commit_in_place(&edit.finish())?;
+    assert_eq!(doc.to_yaml_string(), text.replace("Old", "New"));
+    assert_eq!(fs::read(path)?, doc.to_yaml_string().as_bytes());
+    Ok(())
+}

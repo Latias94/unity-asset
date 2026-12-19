@@ -22,6 +22,37 @@ impl ChangeSet {
     pub fn changed_objects(&self) -> impl Iterator<Item = ObjectId> + '_ {
         self.objects.keys().copied()
     }
+    /// For existing nodes the bundle supplies the exact directory spelling.
+    /// New CABs only exist in the overlay until the next save.
+    pub(crate) fn resource_name(
+        &self,
+        source: SourceId,
+        path: &str,
+        creating: bool,
+    ) -> Result<String> {
+        let path = store::resource_path(path);
+        let mut fallback = None;
+        let mut ambiguous = false;
+        for (id, name) in self.cabs.keys() {
+            if *id != source {
+                continue;
+            }
+            if name.eq_ignore_ascii_case(&path) {
+                return Ok(name.clone());
+            }
+            if store::basename(name).eq_ignore_ascii_case(store::basename(&path)) {
+                ambiguous |= fallback.replace(name).is_some();
+            }
+        }
+        // Explicit directory names can create distinct new nodes in one edit.
+        if creating && path.contains('/') {
+            return Ok(path);
+        }
+        if ambiguous {
+            return Err(Error::conflict(format!("ambiguous bundle resource {path}")));
+        }
+        Ok(fallback.cloned().unwrap_or(path))
+    }
     pub(crate) fn validate(&self, env: &Environment) -> Result<()> {
         if !Arc::ptr_eq(&self.identity, &env.identity)
             || self.revision != (env.source_revision(), env.schema_revision())
@@ -135,6 +166,7 @@ impl<'a> EditSession<'a> {
         }
         Ok((self.env.snapshot().get_object(id)? != &candidate).then_some(candidate))
     }
+    /// Shares UnityClass path parsing with YamlDocument, including empty keys.
     pub fn set_path(
         &mut self,
         id: ObjectId,
@@ -177,22 +209,22 @@ impl<'a> EditSession<'a> {
             .source(source)?
             .bundle()
             .ok_or_else(|| Error::unsupported("stream writes require a bundle"))?;
-        let key = (source, name.to_owned());
+        let node = bundle.find_resource_node(path)?;
+        let name = match node {
+            Some(i) => bundle.nodes()[i].name.clone(),
+            None => self.changes.resource_name(source, path, true)?,
+        };
+        let key = (source, name.clone());
         let mut fresh = None;
         let offset = if let Some(cab) = self.changes.cabs.get(&key) {
             cab.len()
         } else {
             let mut cab = WritableCab::new(name, 0);
-            if let Some((i, n)) = bundle
-                .nodes()
-                .iter()
-                .enumerate()
-                .find(|(_, n)| store::basename(&n.name) == name)
-            {
-                if n.is_serialized_file() {
+            if let Some(i) = node {
+                let n = &bundle.nodes()[i];
+                if bundle.node_is_serialized_file(i) {
                     return Err(Error::conflict("cannot append to serialized file"));
                 }
-                cab.name = n.name.clone();
                 cab.flags = n.flags;
                 cab.append(&bundle.node_bytes(i)?)?;
             }

@@ -34,11 +34,40 @@ struct CachedObject {
     pointers: OnceLock<Vec<PPtr>>,
 }
 
+#[cfg(feature = "write")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Fingerprint {
+    Content(u64),
+    // Project YAML is indexed without opening the full document.
+    Metadata(u64, std::time::SystemTime),
+}
+#[cfg(feature = "write")]
+impl Fingerprint {
+    fn content(data: &[u8]) -> Self {
+        use std::hash::{DefaultHasher, Hasher};
+        let mut hash = DefaultHasher::new();
+        hash.write(data);
+        Self::Content(hash.finish())
+    }
+    pub(crate) fn matches(self, path: &Path) -> std::io::Result<bool> {
+        Ok(self
+            == match self {
+                Self::Content(_) => Self::content(&std::fs::read(path)?),
+                Self::Metadata(..) => {
+                    let meta = path.metadata()?;
+                    Self::Metadata(meta.len(), meta.modified()?)
+                }
+            })
+    }
+}
+
 pub struct Source {
     pub id: SourceId,
     pub origin: BinarySource,
     pub is_dependency: bool,
     pub kind: FileKind,
+    #[cfg(feature = "write")]
+    pub(crate) fingerprint: Option<Fingerprint>,
     pub(crate) memory_only: bool,
     pub(crate) files: BTreeMap<usize, SerializedFile>,
     bundle: Option<Box<AssetBundle>>,
@@ -53,6 +82,8 @@ impl Source {
             origin,
             kind,
             is_dependency: false,
+            #[cfg(feature = "write")]
+            fingerprint: None,
             memory_only: false,
             files: BTreeMap::new(),
             bundle: None,
@@ -118,8 +149,12 @@ impl Source {
         Ok(cell.get_or_init(|| pointers))
     }
     pub(crate) fn parse(origin: BinarySource, data: DataView) -> Result<Self> {
-        let kind = FileKind::sniff(Path::new(origin.name()), &data);
+        let kind = FileKind::sniff(Path::new(origin.name()), &data, data.len() as u64);
         let mut s = Self::new(origin, kind);
+        #[cfg(feature = "write")]
+        if s.origin.entry().is_none() {
+            s.fingerprint = Some(Fingerprint::content(&data));
+        }
         match kind {
             FileKind::Yaml if s.origin.entry().is_some() => s.yaml.input = Some(data),
             FileKind::Yaml => {
@@ -127,13 +162,10 @@ impl Source {
             }
             FileKind::Bundle => {
                 let b = AssetBundle::from_view(data)?;
-                for (i, _) in b
-                    .nodes()
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, n)| n.is_serialized_file())
-                {
-                    s.files.insert(i, b.serialized_file(i)?);
+                for i in 0..b.nodes().len() {
+                    if b.node_is_serialized_file(i) {
+                        s.files.insert(i, b.serialized_file(i)?);
+                    }
                 }
                 s.bundle = Some(Box::new(b));
             }
@@ -216,12 +248,13 @@ impl SourceStore {
             for (i, n) in web.files().iter().enumerate() {
                 let view = web.entry(i)?;
                 if matches!(
-                    FileKind::sniff(Path::new(&n.name), &view),
+                    FileKind::sniff(Path::new(&n.name), &view, view.len() as u64),
                     FileKind::SerializedFile | FileKind::Bundle | FileKind::Yaml
                 ) {
                     let mut child = Source::parse(
                         BinarySource::WebEntry {
                             web_path: src.origin.path().to_owned(),
+                            archive_entry: src.origin.entry().map(str::to_owned),
                             entry_name: n.name.clone(),
                         },
                         view,
@@ -294,22 +327,19 @@ impl SourceStore {
                     break;
                 };
                 let mut entry = archive.by_index(index).map_err(zip_error)?;
-                if data.len() < 128 {
+                if data.len() < 128 && split.is_none() {
                     entry
                         .by_ref()
                         .take(128 - data.len() as u64)
                         .read_to_end(&mut data)?;
-                    if data.len() < 128 && split.is_some() {
-                        continue;
-                    }
-                    if !FileKind::sniff(Path::new(&entry_name), &data).loadable() {
+                    if !FileKind::sniff(Path::new(&entry_name), &data, entry.size()).loadable() {
                         break;
                     }
                 }
                 entry.read_to_end(&mut data)?;
             }
             if !matches!(
-                FileKind::sniff(Path::new(&entry_name), &data),
+                FileKind::sniff(Path::new(&entry_name), &data, data.len() as u64),
                 FileKind::Yaml | FileKind::Bundle | FileKind::SerializedFile | FileKind::WebFile
             ) {
                 continue;
@@ -339,4 +369,18 @@ pub(crate) fn sibling(path: &Path, name: &str) -> Result<PathBuf> {
         return Err(Error::invalid_data("invalid resource name"));
     }
     Ok(path.with_file_name(name))
+}
+
+#[cfg(feature = "write")]
+pub(crate) fn resource_path(path: &str) -> String {
+    let path = path.trim_start_matches(['/', '\\']);
+    let path = if path
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("archive:"))
+    {
+        &path[8..]
+    } else {
+        path
+    };
+    path.trim_start_matches(['/', '\\']).replace('\\', "/")
 }

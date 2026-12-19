@@ -7,7 +7,7 @@ pub fn run(path: &Path, json: bool) -> Result<()> {
     let bundle = AssetBundle::from_bytes(fs::read(path)?)?;
     let mut rows = vec![];
     for (i, n) in bundle.nodes().iter().enumerate() {
-        let kind = if n.is_serialized_file() {
+        let kind = if bundle.node_is_serialized_file(i) {
             "SerializedFile"
         } else {
             "Resource"

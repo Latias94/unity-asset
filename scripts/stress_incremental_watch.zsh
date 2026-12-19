@@ -28,10 +28,11 @@ trap "rm -rf ${index_dir} 2>/dev/null || true" EXIT
 rm -rf "${work_dir}"
 
 echo "Building release binaries..."
-cargo build -q -p unity-asset-search-daemon -p unity-asset-search-cli --release
+target_dir="$(cargo metadata --manifest-path tools/search/Cargo.toml --no-deps --format-version 1 | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')"
+cargo build --manifest-path tools/search/Cargo.toml -q -p unity-asset-search-daemon -p unity-asset-search-cli --release
 
 echo "Starting daemon..."
-target/release/unity-asset-search-daemon \
+"$target_dir/release/unity-asset-search-daemon" \
   --project-root "${project_root}" \
   --index-dir "${index_dir}" \
   --listen "127.0.0.1:${port}" \
@@ -45,16 +46,16 @@ trap "kill ${pid} 2>/dev/null || true; rm -rf ${index_dir} 2>/dev/null || true" 
 
 echo "Waiting for daemon to become ready..."
 for i in {1..200}; do
-  if target/release/unity-asset-search-cli --base-url "${base_url}" health >/dev/null 2>&1; then
+  if "$target_dir/release/unity-asset-search-cli" --base-url "${base_url}" health >/dev/null 2>&1; then
     break
   fi
   sleep 0.05
 done
 
 echo "Full reindex (baseline)..."
-target/release/unity-asset-search-cli --base-url "${base_url}" --token "${token}" reindex --full >/dev/null
+"$target_dir/release/unity-asset-search-cli" --base-url "${base_url}" --token "${token}" reindex --full >/dev/null
 
-status_json="$(target/release/unity-asset-search-cli --base-url "${base_url}" status)"
+status_json="$("$target_dir/release/unity-asset-search-cli" --base-url "${base_url}" status)"
 echo "${status_json}" | python3 -c 'import json,sys; st=json.load(sys.stdin); print("Baseline:", json.dumps({"indexed_docs": st.get("indexed_docs"), "indexed_ref_sources": st.get("indexed_ref_sources"), "indexed_scripts": st.get("indexed_scripts"), "last_index_duration_ms": st.get("last_index_duration_ms"), "last_scan_ms": st.get("last_scan_ms")}, ensure_ascii=False))'
 baseline_indexed_docs="$(echo "${status_json}" | python3 -c 'import json,sys; st=json.load(sys.stdin); print(int(st.get("indexed_docs") or 0))')"
 
@@ -87,7 +88,7 @@ wait_idle() {
   local require_metrics="${3:-1}"
   for i in {1..40}; do
     local json
-    json="$(target/release/unity-asset-search-cli --base-url "${base_url}" status)"
+    json="$("$target_dir/release/unity-asset-search-cli" --base-url "${base_url}" status)"
     local match
     match="$(echo "${json}" | python3 -c "import json,sys; st=json.load(sys.stdin); ok=True; \
 d=st.get('indexed_docs'); indexing=st.get('indexing'); ls=st.get('last_scan_ms'); u=st.get('updated_docs'); r=st.get('removed_docs'); \
@@ -105,7 +106,7 @@ print(int(ok))")"
   done
 
   echo "timeout waiting for idle after ${label}" >&2
-  target/release/unity-asset-search-cli --base-url "${base_url}" status >&2 || true
+  "$target_dir/release/unity-asset-search-cli" --base-url "${base_url}" status >&2 || true
   if [[ -f "${index_dir}/daemon.log" ]]; then
     echo "daemon log (tail):" >&2
     tail -80 "${index_dir}/daemon.log" >&2 || true

@@ -203,3 +203,35 @@ fn component_signatures_do_not_match_other_controls() {
         assert_eq!(matches, [expected]);
     }
 }
+
+#[test]
+fn scene_roots_follow_parenting_and_detaching() -> Result<()> {
+    let env = scene(
+        "--- !u!4 &1
+Transform:
+  m_Father: {fileID: 0}
+  m_Children: []
+--- !u!4 &2
+Transform:
+  m_Father: {fileID: 0}
+  m_Children: []
+--- !u!1660057539 &3
+SceneRoots:
+  m_Roots: [{fileID: 1}, {fileID: 2}]
+",
+    )?;
+    let ids = env.objects()?;
+    let mut edit = env.edit();
+    Hierarchy::reparent(&mut edit, ids[1], Some(ids[0]))?;
+    let view = edit.view();
+    let roots = view
+        .get_object(ids[2])?
+        .get("m_Roots")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    assert_eq!(roots, &[YamlRef::local(1).to_unity_value()]);
+    Hierarchy::reparent(&mut edit, ids[1], None)?;
+    assert!(edit.changes().is_empty());
+    Ok(())
+}
