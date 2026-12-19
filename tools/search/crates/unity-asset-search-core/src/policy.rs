@@ -116,7 +116,9 @@ impl SearchPolicy {
             .split_whitespace()
             .map(str::to_owned)
             .collect::<Vec<_>>();
-        let query_text = if spec.free_text.is_empty() {
+        let query_text = if !spec.tokens.is_empty() {
+            spec.tokens.join(" ")
+        } else if spec.free_text.is_empty() {
             spec.raw.trim().to_owned()
         } else {
             spec.free_text.clone()
@@ -336,6 +338,28 @@ mod tests {
 
         let unclosed = parse_query("\"Start Button");
         assert!(unclosed.diagnostics.unclosed_quotes);
+    }
+
+    #[test]
+    fn policy_ranks_quoted_terms_without_literal_quotes() {
+        let policy = SearchPolicy::default();
+        let prepared = policy.prepare("t:Prefab \"Start Button\"");
+        assert_eq!(prepared.query_text, "Start Button");
+        let execution = policy.execute(
+            &prepared,
+            &[CandidateFacts {
+                stable_id: "path:Assets/UI/Start Button.prefab".to_string(),
+                path: "Assets/UI/Start Button.prefab".to_string(),
+                name: "Start Button".to_string(),
+                kind: "Prefab".to_string(),
+                symbols: Vec::new(),
+                content: String::new(),
+                field_boost: 3.0,
+                stage: 0,
+                bm25: 1.0,
+            }],
+        );
+        assert_eq!(execution.scores[0].match_kind, MatchKind::Exact);
     }
 
     #[test]

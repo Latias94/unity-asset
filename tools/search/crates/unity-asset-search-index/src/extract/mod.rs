@@ -29,6 +29,8 @@ pub(crate) struct Extracted {
     pub containers: BTreeSet<String>,
 }
 
+const MAX_YAML_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
 pub(crate) fn extract(
     file: &ScannedFile,
     guid: Option<&str>,
@@ -41,11 +43,10 @@ pub(crate) fn extract(
     let start = String::from_utf8_lossy(prefix);
     let start = start.trim_start_matches('\u{feff}').trim_start();
     if start.starts_with("%YAML") || start.starts_with("--- !u!") || start.starts_with("%TAG !u!") {
-        let source = String::from_utf8_lossy(&read_bounded(
-            path,
-            options.extraction_limits.max_field_bytes,
-        )?)
-        .into_owned();
+        if file.fingerprint.size > MAX_YAML_FILE_BYTES {
+            return Ok(Extracted::default());
+        }
+        let source = String::from_utf8_lossy(&fs::read(path)?).into_owned();
         return yaml::scan(&source, guid, options.extraction_limits);
     }
     let mut data = Extracted::default();

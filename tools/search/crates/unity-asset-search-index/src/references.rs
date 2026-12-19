@@ -87,7 +87,7 @@ impl SearchIndex {
         let term = Term::from_field_text(field, &term_text);
         let query = TermQuery::new(term, tantivy::schema::IndexRecordOption::Basic);
         let fetch_limit = limit.clamp(1, 500).saturating_add(1024).min(10_000);
-        let (_raw_total, top_docs) =
+        let (raw_total, top_docs) =
             searcher.search(&query, &(Count, TopDocs::with_limit(fetch_limit)))?;
         let mut hits = Vec::with_capacity(top_docs.len());
         for (_score, address) in top_docs {
@@ -159,7 +159,8 @@ impl SearchIndex {
                 ))
         });
         hits.dedup_by(|left, right| left.source_path == right.source_path);
-        let total_hits = hits.len();
+        let capped = raw_total > fetch_limit;
+        let total_hits = raw_total.max(hits.len());
         let cursor = cursor.unwrap_or_default();
         let mut page = Vec::with_capacity(limit.clamp(1, 500));
         let mut truncated = false;
@@ -176,6 +177,7 @@ impl SearchIndex {
         let next_cursor = truncated
             .then(|| page.last().map(|hit| hit.stable_id.clone()))
             .flatten();
+        let truncated = truncated || capped;
         Ok(ReferencesResponse {
             guid,
             file_id,

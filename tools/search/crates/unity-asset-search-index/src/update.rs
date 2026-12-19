@@ -269,7 +269,7 @@ fn index_file(
 ) -> Result<()> {
     let fields = &inner.fields;
     let guid = scan::guid(&file.abs_path);
-    let mut data = extract::extract(file, guid.as_deref(), inner.options)?;
+    let mut data = extract::extract(file, guid.as_deref(), inner.options).unwrap_or_default();
     let mut doc = TantivyDocument::default();
     let name = data.primary_name.as_ref().unwrap_or(&file.name);
     doc.add_text(fields.id, &file.rel_path);

@@ -465,6 +465,7 @@ fn persist_endpoint(
 ) -> anyhow::Result<EndpointGuard> {
     let path = index_dir.join("endpoint.v1.json");
     let mut staged = tempfile::NamedTempFile::new_in(index_dir)?;
+    restrict_owner_only(staged.as_file())?;
     serde_json::to_writer_pretty(staged.as_file_mut(), descriptor)?;
     staged.as_file().sync_all()?;
     let _lock = lock_endpoint(index_dir)?;
@@ -822,16 +823,32 @@ fn is_authorized(headers: &HeaderMap, token: &str) -> bool {
 }
 
 fn generate_token() -> String {
-    let mut bytes = [0u8; 16];
+    let mut bytes = [0u8; 32];
     let mut rng = rand::rngs::OsRng;
     rng.try_fill_bytes(&mut bytes)
         .expect("OsRng should be available");
     hex::encode(bytes)
 }
 
+#[cfg(unix)]
+fn restrict_owner_only(file: &fs::File) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    file.set_permissions(fs::Permissions::from_mode(0o600))
+}
+
+#[cfg(not(unix))]
+fn restrict_owner_only(_file: &fs::File) -> std::io::Result<()> {
+    Ok(())
+}
+
 fn persist_token(index_dir: &std::path::Path, token: &str) -> anyhow::Result<()> {
+    use std::io::Write;
     let path = index_dir.join("token");
-    std::fs::write(path, token)?;
+    let mut staged = tempfile::NamedTempFile::new_in(index_dir)?;
+    restrict_owner_only(staged.as_file())?;
+    staged.as_file_mut().write_all(token.as_bytes())?;
+    staged.as_file().sync_all()?;
+    staged.persist(&path).map_err(|error| error.error)?;
     Ok(())
 }
 
