@@ -3,8 +3,59 @@ mod program;
 mod state;
 use crate::{Result, UnityAssetError as Error, bytes, uint};
 use program::ShaderProgram;
+use std::collections::BTreeSet;
 use std::fmt::Write;
 use unity_asset_core::{UnityClass, UnityValue as V};
+
+const PROGRAM_FIELDS: [(&str, &str); 6] = [
+    ("progVertex", "vp"),
+    ("progFragment", "fp"),
+    ("progGeometry", "gp"),
+    ("progHull", "hp"),
+    ("progDomain", "dp"),
+    ("progRayTracing", "rt"),
+];
+
+fn collect_parameter_blob_indices(form: &V) -> BTreeSet<usize> {
+    let mut indices = BTreeSet::new();
+    let push_u64 = |value: &V, out: &mut BTreeSet<usize>| {
+        if let Some(index) = value.as_u64().and_then(|v| usize::try_from(v).ok()) {
+            out.insert(index);
+        }
+    };
+    for sub in list(form, "m_SubShaders") {
+        for pass in list(sub, "m_Passes") {
+            for (field, _) in PROGRAM_FIELDS {
+                let Some(prog) = pass.get(field) else {
+                    continue;
+                };
+                let Some(raw) = prog.get("m_ParameterBlobIndices") else {
+                    continue;
+                };
+                if let Some(typed) = raw.as_typed_array() {
+                    for value in typed.to_unity_values() {
+                        push_u64(&value, &mut indices);
+                    }
+                } else if let Some(rows) = raw.as_array() {
+                    for row in rows {
+                        if let Some(typed) = row.as_typed_array() {
+                            for value in typed.to_unity_values() {
+                                push_u64(&value, &mut indices);
+                            }
+                        } else if let Some(items) = row.as_array() {
+                            for item in items {
+                                push_u64(item, &mut indices);
+                            }
+                        } else {
+                            push_u64(row, &mut indices);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    indices
+}
 
 #[derive(Debug, Clone)]
 pub struct Shader {
@@ -121,8 +172,9 @@ impl Shader {
             .unwrap_or_default()
             .to_owned();
         let mut legacy = String::new();
-        let programs = if form.is_some() {
-            program::read(c)?
+        let programs = if let Some(parsed) = form.as_ref() {
+            let parameter_blobs = collect_parameter_blob_indices(parsed);
+            program::read(c, &parameter_blobs)?
         } else {
             let script = c.get("m_Script");
             legacy = match script.and_then(V::as_str) {
@@ -182,14 +234,7 @@ impl Shader {
                     0 => {
                         out.push_str("    Pass {\n");
                         state::emit(&mut out, pass);
-                        for (field, stage) in [
-                            ("progVertex", "vp"),
-                            ("progFragment", "fp"),
-                            ("progGeometry", "gp"),
-                            ("progHull", "hp"),
-                            ("progDomain", "dp"),
-                            ("progRayTracing", "rt"),
-                        ] {
+                        for (field, stage) in PROGRAM_FIELDS {
                             let Some(prog) = pass.get(field) else {
                                 continue;
                             };
@@ -408,5 +453,64 @@ mod tests {
         );
         c.set("compressedBlob", vec![0xffu8]);
         assert!(Shader::from_class(&c).is_err());
+    }
+    #[test]
+    fn player_parameter_blobs_are_skipped_by_index() {
+        let mut c = UnityClass::new(48, "Shader");
+        let record = obj([("m_BlobIndex", 1.into()), ("m_GpuProgramType", 5.into())]);
+        let pass = obj([
+            ("m_Type", 0.into()),
+            (
+                "progVertex",
+                obj([
+                    ("m_SubPrograms", V::Array(vec![])),
+                    (
+                        "m_PlayerSubPrograms",
+                        V::Array(vec![V::Array(vec![record])]),
+                    ),
+                    (
+                        "m_ParameterBlobIndices",
+                        V::Array(vec![V::Array(vec![0u64.into()])]),
+                    ),
+                ]),
+            ),
+        ]);
+        let sub = obj([("m_Passes", V::Array(vec![pass]))]);
+        c.set(
+            "m_ParsedForm",
+            obj([
+                ("m_Name", "UI/PlayerShader".into()),
+                ("m_SubShaders", V::Array(vec![sub])),
+            ]),
+        );
+        // Directory has 2 entries (stride 12):
+        // [0] offset=28, size=28 -> 2021.2+ parameter reflection blob (not a ShaderSubProgram)
+        // [1] offset=56, size=44 -> real ShaderSubProgram with GLSL payload
+        let mut data: Vec<_> = [
+            2u32, 28, 28, 0, 56, 44, 0, // parameter blob (7 u32s = 28 bytes)
+            202012090, 1, 0, 0, 0, 0,
+            0, // subprogram (version 202012090, kind 5, 1 kw "FOG", "GLSL")
+            202012090, 5, 0, 0, 0, 0, 1, 3,
+        ]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+        data.extend(b"FOG\0");
+        data.extend(4u32.to_le_bytes());
+        data.extend(b"GLSL");
+        let compressed = lz4_flex::block::compress(&data);
+        for (key, n) in [
+            ("offsets", 0),
+            ("compressedLengths", compressed.len()),
+            ("decompressedLengths", data.len()),
+        ] {
+            c.set(key, V::Array(vec![V::Array(vec![V::UInt(n as u64)])]));
+        }
+        c.set("platforms", V::Array(vec![5.into()]));
+        c.set("compressedBlob", compressed);
+        let output = Shader::from_class(&c).unwrap().export_shaderlab().unwrap();
+        assert!(output.contains("ShaderProgram gles (1 subprograms)"));
+        assert!(output.contains("ShaderSubProgram 1: version 202012090, GPU type 5"));
+        assert!(output.contains("// GLSL"));
     }
 }

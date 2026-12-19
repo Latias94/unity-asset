@@ -1,5 +1,6 @@
 //! Per-platform LZ4 segments and legacy (8-byte) or segmented (12-byte) directories.
 use super::{Error, Result, UnityClass, V, bytes, uint};
+use std::collections::BTreeSet;
 use std::fmt::Write;
 const PLATFORMS: [&str; 21] = [
     "openGL",
@@ -27,7 +28,7 @@ const PLATFORMS: [&str; 21] = [
 #[derive(Clone, Debug)]
 pub(super) struct ShaderProgram {
     platform: String,
-    entries: Vec<ShaderSubProgram>,
+    entries: Vec<Option<ShaderSubProgram>>,
 }
 #[derive(Clone, Debug)]
 struct ShaderSubProgram {
@@ -101,11 +102,14 @@ pub(super) fn read_legacy(class: &UnityClass) -> Result<Vec<ShaderProgram>> {
     let segment = decompress(&blob, size as usize, &mut budget)?;
     Ok(vec![ShaderProgram {
         platform: "legacy".into(),
-        entries: directory(&[segment], 8)?,
+        entries: directory(&[segment], 8, &BTreeSet::new())?,
     }])
 }
 
-pub(super) fn read(c: &UnityClass) -> Result<Vec<ShaderProgram>> {
+pub(super) fn read(
+    c: &UnityClass,
+    parameter_blobs: &BTreeSet<usize>,
+) -> Result<Vec<ShaderProgram>> {
     let blob = bytes(
         c.get("compressedBlob")
             .or_else(|| c.get("m_CompressedBlob")),
@@ -144,12 +148,17 @@ pub(super) fn read(c: &UnityClass) -> Result<Vec<ShaderProgram>> {
             .get(id as usize)
             .map(|s| s.to_string())
             .unwrap_or_else(|| format!("platform-{id}"));
-        let entries = directory(&segments, 12).or_else(|_| directory(&segments, 8))?;
+        let entries = directory(&segments, 12, parameter_blobs)
+            .or_else(|_| directory(&segments, 8, parameter_blobs))?;
         programs.push(ShaderProgram { platform, entries });
     }
     Ok(programs)
 }
-fn directory(segments: &[Vec<u8>], stride: usize) -> Result<Vec<ShaderSubProgram>> {
+fn directory(
+    segments: &[Vec<u8>],
+    stride: usize,
+    parameter_blobs: &BTreeSet<usize>,
+) -> Result<Vec<Option<ShaderSubProgram>>> {
     let data = &segments[0];
     let count = word(data, 0)? as usize;
     if count > (data.len() - 4) / stride {
@@ -178,7 +187,11 @@ fn directory(segments: &[Vec<u8>], stride: usize) -> Result<Vec<ShaderSubProgram
         remaining = remaining
             .checked_sub(size.max(std::mem::size_of::<ShaderSubProgram>()))
             .ok_or_else(invalid)?;
-        entries.push(ShaderSubProgram::parse(bytes)?);
+        if parameter_blobs.contains(&i) {
+            entries.push(None);
+        } else {
+            entries.push(Some(ShaderSubProgram::parse(bytes)?));
+        }
     }
     Ok(entries)
 }
@@ -261,7 +274,7 @@ fn metal_header_and_binary_library() {
             assert!(entry.source.is_none());
             let program = ShaderProgram {
                 platform: "metal".into(),
-                entries: vec![entry],
+                entries: vec![Some(entry)],
             };
             let mut summary = String::new();
             program.summary(&mut summary);
@@ -280,14 +293,15 @@ impl ShaderProgram {
         }
     }
     pub(super) fn summary(&self, out: &mut String) {
+        let subprograms = self.entries.iter().filter(|e| e.is_some()).count();
         writeln!(
             out,
             "  // ShaderProgram {} ({} subprograms)",
-            self.platform,
-            self.entries.len()
+            self.platform, subprograms
         )
         .unwrap();
         for (i, e) in self.entries.iter().enumerate() {
+            let Some(e) = e else { continue };
             writeln!(
                 out,
                 "  // ShaderSubProgram {i}: version {}, GPU type {}, {} bytes, keywords {:?}",
@@ -303,6 +317,7 @@ impl ShaderProgram {
         if let Some(entry) = self
             .entries
             .get(index)
+            .and_then(Option::as_ref)
             .filter(|e| kind == 0 || i64::from(e.kind) == kind)
         {
             writeln!(out, "      // SubProgram {:?} index {index}", self.platform).unwrap();
