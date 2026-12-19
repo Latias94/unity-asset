@@ -1,6 +1,11 @@
-//! Texture2D and Texture2DArray base mip decoding and uncompressed encoding.
+//! Texture2D and Texture2DArray base mip decoding and encoding.
+#[cfg(feature = "texture-encode")]
+mod encode;
 mod formats;
+pub mod swizzle;
 use crate::{ResourceResolver, Result, StreamingInfo, UnityAssetError as Error, bytes, uint};
+#[cfg(feature = "texture-encode")]
+pub use encode::{TextureEncodeOptions, encode_texture_image};
 use formats::Codec;
 pub use formats::TextureFormat;
 use image::{Rgba, RgbaImage};
@@ -14,6 +19,8 @@ pub struct Texture2D {
     pub height: u32,
     pub format: TextureFormat,
     pub mip_count: u32,
+    pub platform: i32,
+    pub platform_blob: Option<Vec<u8>>,
     pub image_data: Vec<u8>,
     pub stream_data: StreamingInfo,
     /// Absent version selects modern Unity Crunch. Supply the serialized file version for legacy DXT.
@@ -48,6 +55,11 @@ impl Texture2D {
             width: uint(c.get("m_Width"), "m_Width")?,
             height: uint(c.get("m_Height"), "m_Height")?,
             format,
+            platform: 0,
+            platform_blob: c
+                .get("m_PlatformBlob")
+                .map(|v| bytes(Some(v)))
+                .transpose()?,
             mip_count: c
                 .get("m_MipCount")
                 .map_or(Ok(1), |v| uint(Some(v), "m_MipCount"))?,
@@ -55,6 +67,10 @@ impl Texture2D {
             stream_data: StreamingInfo::parse(c.get("m_StreamData"))?,
             unity_version: version,
         })
+    }
+    pub fn with_platform(mut self, platform: i32) -> Self {
+        self.platform = platform;
+        self
     }
     pub fn with_version(mut self, version: &str) -> Result<Self> {
         self.unity_version = Some(UnityVersion::parse(version)?);
@@ -76,7 +92,26 @@ impl Texture2D {
             .unity_version
             .as_ref()
             .is_none_or(|v| (v.major, v.minor) >= (2017, 3));
-        decode(data, self.width, self.height, self.format, flip_y, modern)
+        let (w, h) = (self.width, self.height);
+        let blob = self.platform_blob.as_deref();
+        if swizzle::is_switch_swizzled(self.platform, blob) {
+            let gobs = swizzle::get_switch_gobs_per_block(blob.unwrap())?;
+            let (bw, bh) = swizzle::block_size(self.format)?;
+            let (pw, ph) = swizzle::get_padded_texture_size(w, h, bw, bh, gobs)?;
+            let linear = swizzle::deswizzle(data, pw, ph, bw, bh, gobs)?;
+            let image = decode(&linear, pw, ph, self.format, false, modern)?;
+            let mut cropped = image::imageops::crop_imm(&image, 0, 0, w, h).to_image();
+            if flip_y {
+                image::imageops::flip_vertical_in_place(&mut cropped)
+            }
+            return Ok(cropped);
+        }
+        if swizzle::xbox_swap(self.platform, self.format) {
+            let mut swapped = data.to_vec();
+            swizzle::swap_words(&mut swapped);
+            return decode(&swapped, w, h, self.format, flip_y, modern);
+        }
+        decode(data, w, h, self.format, flip_y, modern)
     }
     pub fn save_png(
         &self,
@@ -109,6 +144,7 @@ fn graphics_format(id: u32) -> Result<TextureFormat> {
         52 => RGBAFloat,
         57 | 59 => BGRA32,
         96 | 97 => DXT1,
+        98 | 99 => DXT3,
         100 | 101 => DXT5,
         102 => BC4,
         104 => BC5,
@@ -315,6 +351,10 @@ fn bgra_u32_to_rgba(buf: &[u32], width: u32, height: u32, flip_y: bool) -> RgbaI
     })
 }
 pub fn encode_texture2d(image: &RgbaImage, format: TextureFormat, flip_y: bool) -> Result<Vec<u8>> {
+    #[cfg(feature = "texture-encode")]
+    if !matches!(format.codec(true), Codec::Raw { .. }) {
+        return encode::compressed(image, format, flip_y);
+    }
     let Codec::Raw {
         stride,
         write: Some(write),

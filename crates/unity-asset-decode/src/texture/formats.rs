@@ -50,7 +50,13 @@ macro_rules! formats {
             }
 
             pub fn can_encode(self) -> bool {
-                matches!(self.codec(true), Codec::Raw { write: Some(_), .. })
+                if matches!(self.codec(true), Codec::Raw { write: Some(_), .. }) {
+                    return true;
+                }
+                #[cfg(feature = "texture-encode")]
+                { super::encode::supports(self) }
+                #[cfg(not(feature = "texture-encode"))]
+                { false }
             }
         }
     };
@@ -123,12 +129,20 @@ formats! { unity_crunch;
     RGB24 = 3 => raw(3,|p|[p[0],p[1],p[2],255],Some(|p,o|o.extend(&p[..3]))),
     RGBA32 = 4 => raw(4,|p|p.try_into().unwrap(),Some(|p,o|o.extend(p))),
     ARGB32 = 5 => raw(4,|p|[p[1],p[2],p[3],p[0]],Some(|[r,g,b,a],o|o.extend([a,r,g,b]))),
+    ARGBFloat = 6 => raw(16,|p| [f(&p[4..]), f(&p[8..]), f(&p[12..]), f(p)],None),
     RGB565 = 7 => raw(2,rgb565,Some(pack565)),
+    BGR24 = 8 => raw(3,|p| [p[2],p[1],p[0],255],None),
     R16 = 9 => raw(2,|p|[high(p),0,0,255],Some(|p,o|o.extend([p[0];2]))),
     DXT1 = 10 => block!(decode_bc1, Layout::Square(4, 8)),
+    DXT3 = 11 => {
+        #[cfg(feature = "texture-advanced")]
+        { Codec::Blocks(decode_dxt::<true>, Layout::Square(4, 16)) }
+        #[cfg(not(feature = "texture-advanced"))]
+        { Codec::Unsupported }
+    },
     DXT5 = 12 => {
         #[cfg(feature = "texture-advanced")]
-        { Codec::Blocks(decode_bc3, Layout::Square(4, 16)) }
+        { Codec::Blocks(decode_dxt::<false>, Layout::Square(4, 16)) }
         #[cfg(not(feature = "texture-advanced"))]
         { Codec::Unsupported }
     },
@@ -153,10 +167,12 @@ formats! { unity_crunch;
     PVRTC_RGB4 = 32 => block!(decode_pvrtc_4bpp, Layout::Pvrtc { block_width: 4, opaque: true }),
     PVRTC_RGBA4 = 33 => block!(decode_pvrtc_4bpp, Layout::Pvrtc { block_width: 4, opaque: false }),
     ETC_RGB4 = 34 => block!(decode_etc1, Layout::Square(4, 8)),
-    EAC_R = 41 => block!(decode_eacr, Layout::Square(4, 8)),
-    EAC_R_SIGNED = 42 => block!(decode_eacr_signed, Layout::Square(4, 8)),
-    EAC_RG = 43 => block!(decode_eacrg, Layout::Square(4, 16)),
-    EAC_RG_SIGNED = 44 => block!(decode_eacrg_signed, Layout::Square(4, 16)),
+    ATC_RGB4 = 35 => block!(decode_atc_rgb4, Layout::Square(4,8)),
+    ATC_RGBA8 = 36 => block!(decode_atc_rgba8, Layout::Square(4,16)),
+    EAC_R = 41 => eac::<1,false>(),
+    EAC_R_SIGNED = 42 => eac::<1,true>(),
+    EAC_RG = 43 => eac::<2,false>(),
+    EAC_RG_SIGNED = 44 => eac::<2,true>(),
     ETC2_RGB = 45 => block!(decode_etc2_rgb, Layout::Square(4, 8)),
     ETC2_RGBA1 = 46 => block!(decode_etc2_rgba1, Layout::Square(4, 8)),
     ETC2_RGBA8 = 47 => block!(decode_etc2_rgba8, Layout::Square(4, 16)),
@@ -178,6 +194,8 @@ formats! { unity_crunch;
     ASTC_HDR_8x8 = 69 => block!(decode_astc_8_8, Layout::Square(8, 16)),
     ASTC_HDR_10x10 = 70 => block!(decode_astc_10_10, Layout::Square(10, 16)),
     ASTC_HDR_12x12 = 71 => block!(decode_astc_12_12, Layout::Square(12, 16)),
+    ETC_RGB4_3DS = 60 => block!(decode_etc1, Layout::Square(4,8)),
+    ETC_RGBA8_3DS = 61 => block!(decode_etc1, Layout::Square(4,8)),
     RG16 = 62 => raw(2,|p|[p[0],p[1],0,255],Some(|p,o|o.extend(&p[..2]))),
     R8 = 63 => raw(1,|p|[p[0],0,0,255],Some(|p,o|o.push(p[0]))),
     ETC_RGB4Crunched = 64 => block!(decode_unity_crunch, Layout::Crunch),
@@ -185,6 +203,22 @@ formats! { unity_crunch;
     RG32 = 72 => raw(4,|p|[high(p),high(&p[2..]),0,255],None),
     RGB48 = 73 => raw(6,|p|[high(p),high(&p[2..]),high(&p[4..]),255],None),
     RGBA64 = 74 => raw(8,|p|std::array::from_fn(|i|high(&p[i*2..])),None),
+    R8_SIGNED = 75 => raw(1,signed::<1>,None),
+    RG16_SIGNED = 76 => raw(2,signed::<1>,None),
+    RGB24_SIGNED = 77 => raw(3,signed::<1>,None),
+    RGBA32_SIGNED = 78 => raw(4,signed::<1>,None),
+    R16_SIGNED = 79 => raw(2,signed::<2>,None),
+    RG32_SIGNED = 80 => raw(4,signed::<2>,None),
+    RGB48_SIGNED = 81 => raw(6,signed::<2>,None),
+    RGBA64_SIGNED = 82 => raw(8,signed::<2>,None),
+}
+// Bias the sign bit, then take the high byte of the resulting UNORM value.
+fn signed<const WIDTH: usize>(p: &[u8]) -> [u8; 4] {
+    let mut out = [0, 0, 0, 255];
+    for (dst, src) in out.iter_mut().zip(p.as_chunks::<WIDTH>().0) {
+        *dst = src[WIDTH - 1] ^ 0x80;
+    }
+    out
 }
 // texture2ddecoder 0.1.2 exposes only decoded pixels for both Crunch variants.
 // Its private unpackers send DXT5 through its BC1-style color path, so the
@@ -198,7 +232,7 @@ fn crunch(unity: bool) -> Codec {
 }
 
 #[cfg(feature = "texture-advanced")]
-fn decode_bc3(
+fn decode_dxt<const EXPLICIT: bool>(
     data: &[u8],
     width: usize,
     height: usize,
@@ -207,14 +241,14 @@ fn decode_bc3(
     let mut blocks = data.as_chunks::<16>().0.iter();
     for y in (0..height).step_by(4) {
         for x in (0..width).step_by(4) {
-            let b = blocks.next().ok_or("truncated BC3 block")?;
+            let b = blocks.next().ok_or("truncated DXT block")?;
             let (a0, a1) = (u16::from(b[0]), u16::from(b[1]));
             let mut alpha = [b[0], b[1], 0, 0, 0, 0, 0, 255];
             let steps = if a0 > a1 { 7 } else { 5 };
             for i in 1..steps {
                 alpha[i as usize + 1] = (((steps - i) * a0 + i * a1) / steps) as u8;
             }
-            // BC3 always has four colors, even for equal or reversed endpoints.
+            // BC2 and BC3 always have four colors, even for equal or reversed endpoints.
             let c0 = rgb565(&b[8..]);
             let c1 = rgb565(&b[10..]);
             let blend = |weight: u16| {
@@ -228,12 +262,77 @@ fn decode_bc3(
             for row in 0..4.min(height - y) {
                 for col in 0..4.min(width - x) {
                     let i = row * 4 + col;
-                    let [r, g, b, _] = colors[((ci >> (2 * i)) & 3) as usize];
-                    let a = alpha[((ai >> (3 * i)) & 7) as usize];
-                    pixels[(y + row) * width + x + col] = u32::from_le_bytes([b, g, r, a]);
+                    let [r, g, blue, _] = colors[((ci >> (2 * i)) & 3) as usize];
+                    let a = if EXPLICIT {
+                        ((b[i / 2] >> ((i % 2) * 4)) & 15) * 17
+                    } else {
+                        alpha[((ai >> (3 * i)) & 7) as usize]
+                    };
+                    pixels[(y + row) * width + x + col] = u32::from_le_bytes([blue, g, r, a]);
                 }
             }
         }
     }
     Ok(())
+}
+
+#[cfg(any(feature = "texture-advanced", feature = "texture-encode"))]
+pub(super) const EAC_MOD: [[i32; 8]; 16] = [
+    [-3, -6, -9, -15, 2, 5, 8, 14],
+    [-3, -7, -10, -13, 2, 6, 9, 12],
+    [-2, -5, -8, -13, 1, 4, 7, 12],
+    [-2, -4, -6, -13, 1, 3, 5, 12],
+    [-3, -6, -8, -12, 2, 5, 7, 11],
+    [-3, -7, -9, -11, 2, 6, 8, 10],
+    [-4, -7, -8, -11, 3, 6, 7, 10],
+    [-3, -5, -8, -11, 2, 4, 7, 10],
+    [-2, -6, -8, -10, 1, 5, 7, 9],
+    [-2, -5, -8, -10, 1, 4, 7, 9],
+    [-2, -4, -8, -10, 1, 3, 7, 9],
+    [-2, -5, -7, -10, 1, 4, 6, 9],
+    [-3, -4, -7, -10, 2, 3, 6, 9],
+    [-1, -2, -3, -10, 0, 1, 2, 9],
+    [-4, -6, -8, -9, 3, 5, 7, 8],
+    [-3, -5, -7, -9, 2, 4, 6, 8],
+];
+fn eac<const N: usize, const SIGNED: bool>() -> Codec {
+    #[cfg(not(feature = "texture-advanced"))]
+    {
+        Codec::Unsupported
+    }
+    #[cfg(feature = "texture-advanced")]
+    {
+        Codec::Blocks(
+            |data, w, h, out| {
+                for (i, block) in data
+                    .chunks_exact(N * 8)
+                    .take(w.div_ceil(4) * h.div_ceil(4))
+                    .enumerate()
+                {
+                    let x = i % w.div_ceil(4) * 4;
+                    let y = i / w.div_ceil(4) * 4;
+                    for (c, bytes) in block.as_chunks::<8>().0.iter().enumerate() {
+                        let bits = u64::from_be_bytes(*bytes);
+                        let base = if SIGNED {
+                            (bytes[0] as i8).max(-127) as i32 * 8 + 1023
+                        } else {
+                            bytes[0] as i32 * 8 + 4
+                        };
+                        let mul = ((bytes[1] >> 4) as i32 * 8).max(1);
+                        let table = EAC_MOD[bytes[1] as usize & 15];
+                        for dx in 0..4.min(w - x) {
+                            for dy in 0..4.min(h - y) {
+                                let code = (bits >> (45 - 3 * (dx * 4 + dy))) & 7;
+                                let value =
+                                    (base + mul * table[code as usize]).clamp(0, 2047) as u32 >> 3;
+                                out[(y + dy) * w + x + dx] |= 0xff000000 | value << (16 - 8 * c);
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            },
+            Layout::Square(4, 8 * N),
+        )
+    }
 }

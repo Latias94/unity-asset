@@ -144,9 +144,7 @@ fn compressed_or_truncated_geometry_never_becomes_placeholders() {
         "m_CompressedMesh",
         object([("m_Vertices", object([("m_NumItems", V::UInt(12))]))]),
     );
-    assert!(
-        matches!(Mesh::from_class(&c,"2022.1.0",None),Err(UnityAssetError::Unsupported(msg)) if msg=="CompressedMesh unpacking not implemented")
-    );
+    assert!(Mesh::from_class(&c, "2022.1.0", None).is_err());
 }
 
 #[test]
@@ -179,4 +177,89 @@ fn unity_four_uses_explicit_padded_streams_and_tangent_slot() {
     assert!(m.uv[2].is_empty());
     *c.get_path_mut("m_VertexData.m_Streams[1].stride").unwrap() = V::UInt(12);
     assert!(matches!(read(&c), Err(UnityAssetError::Unsupported(_))));
+}
+
+#[test]
+fn compressed_attributes_indices_and_obj() {
+    fn packed(values: &[u32], bits: usize) -> V {
+        let mut data = vec![0; (values.len() * bits).div_ceil(8)];
+        for (i, &v) in values.iter().enumerate() {
+            for j in 0..bits {
+                let pos = i * bits + j;
+                data[pos / 8] |= (((v >> j) & 1) as u8) << (pos % 8);
+            }
+        }
+        object([
+            ("m_NumItems", V::UInt(values.len() as u64)),
+            ("m_BitSize", V::UInt(bits as u64)),
+            ("m_Data", V::Bytes(data)),
+            ("m_Start", V::Int(0)),
+            ("m_Range", V::Int(1)),
+        ])
+    }
+    let mut c = UnityClass::new(43, "Mesh");
+    c.set(
+        "m_CompressedMesh",
+        object([
+            ("m_Vertices", packed(&[0, 0, 0, 31, 0, 0, 0, 31, 0], 5)),
+            ("m_Normals", packed(&[0, 0, 3, 0, 0, 7], 3)),
+            ("m_NormalSigns", packed(&[1, 0, 1], 1)),
+            ("m_Tangents", packed(&[0; 6], 0)),
+            ("m_TangentSigns", packed(&[0, 1, 1, 1, 1, 0], 1)),
+            ("m_UV", packed(&[0, 0, 31, 0, 0, 31, 13, 20, 7], 5)),
+            ("m_UVInfo", V::UInt(0x40000005)),
+            ("m_Weights", packed(&[31, 11, 10, 5, 31], 5)),
+            ("m_BoneIndices", packed(&[0, 1, 2, 3, 4, 5], 3)),
+            ("m_FloatColors", packed(&[15; 12], 4)),
+            ("m_Triangles", packed(&[0, 1, 2], 2)),
+        ]),
+    );
+    let m = Mesh::from_class(&c, "2022.1.0", None).unwrap();
+    assert_eq!(m.vertices, [[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]]);
+    assert_eq!(m.uv[0][1], [1., 0., 0., 1.]);
+    assert!((m.uv[7][0][0] - 13. / 31.).abs() < 1e-6);
+    assert_eq!(m.normals[0], [0., 0., 1.]);
+    assert!((m.normals[1][2] + (40f32 / 49.).sqrt()).abs() < 1e-6);
+    assert_eq!(m.tangents[0], [0., 0., -1., 1.]);
+    assert_eq!(m.colors[1], [1.; 4]);
+    assert_eq!(m.bone_indices[1], [1, 2, 3, 4]);
+    assert_eq!(m.bone_weights[1][3], 5. / 31.);
+    assert_eq!(m.triangles().next(), Some(&[0, 1, 2]));
+    let obj = m.to_obj().unwrap();
+    assert!(obj.contains("v -1 0 0"));
+    assert!(obj.contains("vt 0 1"));
+    assert!(obj.contains("f 3/3/3 2/2/2 1/1/1"));
+}
+
+#[test]
+fn packed_positions_can_coexist_with_raw_normals() {
+    let data = [0f32, 1., 0.]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    let mut c = mesh(1, vec![channel(0, 0, 0, 0), channel(0, 0, 0, 3)], data);
+    c.set(
+        "m_CompressedMesh",
+        object([(
+            "m_Vertices",
+            object([
+                ("m_NumItems", 3.into()),
+                ("m_BitSize", 32.into()),
+                ("m_Start", (-1).into()),
+                ("m_Range", 2.into()),
+                (
+                    "m_Data",
+                    V::typed_array(TypedArray::U32(vec![0, 1 << 31, u32::MAX])),
+                ),
+            ]),
+        )]),
+    );
+    let m = Mesh::from_class(&c, "2022.1.0", None).unwrap();
+    assert_eq!(m.normals, [[0., 1., 0.]]);
+    let [x, y, z] = m.vertices[0];
+    assert_eq!([x, z], [-1., 1.]);
+    assert!(y.abs() < 1e-6);
+    *c.get_path_mut("m_CompressedMesh.m_Vertices.m_Data")
+        .unwrap() = V::Bytes(vec![0; 11]);
+    assert!(Mesh::from_class(&c, "2022.1.0", None).is_err());
 }

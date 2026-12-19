@@ -219,12 +219,7 @@ impl Fsb5Subsound<'_> {
             Pcm16 => 2,
             Pcm24 => 3,
             Pcm32 | PcmFloat => 4,
-            ImaAdpcm | Mpeg => 0,
-            Vorbis => {
-                return Err(Error::unsupported(
-                    "FSB5 Vorbis decoding requires FMOD Vorbis setup reconstruction",
-                ));
-            }
+            ImaAdpcm | Mpeg | Vorbis => 0,
             other => return Err(Error::unsupported(format!("FSB5 {other:?}"))),
         };
         if self.frequency == 0 || self.channels == 0 || self.samples == 0 {
@@ -234,14 +229,18 @@ impl Fsb5Subsound<'_> {
             .checked_mul(self.channels as usize)
             .ok_or_else(|| Error::invalid_data("FSB5 sample count overflow"))?;
         let samples = match self.codec {
-            Mpeg => {
-                let mut audio = decode_stream(self.payload)?;
+            Mpeg | Vorbis => {
+                let mut audio = if self.codec == Vorbis {
+                    decode_stream(&super::fsb5_vorbis::mux(self)?)?
+                } else {
+                    decode_stream(self.payload)?
+                };
                 if audio.channels != self.channels
                     || audio.sample_rate != self.frequency
                     || audio.samples.len() < count
                 {
                     return Err(Error::invalid_data(
-                        "FSB5 MPEG stream does not match header",
+                        "FSB5 encoded stream does not match header",
                     ));
                 }
                 audio.samples.truncate(count);

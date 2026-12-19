@@ -1,8 +1,10 @@
 //! Container-aware audio extraction. FMOD banks retain their native payloads.
 mod fsb5;
+mod fsb5_vorbis;
 mod ima;
 use crate::{ResourceResolver, Result, StreamingInfo, UnityAssetError as Error, bytes, uint};
 pub use fsb5::{Fsb5, Fsb5Codec, Fsb5Header, Fsb5Subsound, extract_fsb5, inspect_fsb5};
+pub use fsb5_vorbis::extract_fsb5_vorbis_ogg;
 use std::{
     borrow::Cow,
     io::{Cursor, ErrorKind},
@@ -11,6 +13,9 @@ use symphonia::core::{
     audio::SampleBuffer, errors::Error as SymphoniaError, io::MediaSourceStream, probe::Hint,
 };
 use unity_asset_core::UnityClass;
+
+/// An individual sample in a multi-subsound bank.
+pub type Fsb5Sample<'a> = Fsb5Subsound<'a>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AudioContainer {

@@ -6,12 +6,18 @@ pub use unity_asset_core::{Result, UnityAssetError};
 
 #[cfg(feature = "audio")]
 pub mod audio;
+#[cfg(feature = "font")]
+pub mod font;
 #[cfg(feature = "mesh")]
 pub mod mesh;
+#[cfg(feature = "shader")]
+pub mod shader;
 #[cfg(feature = "sprite")]
 pub mod sprite;
 #[cfg(feature = "texture")]
 pub mod texture;
+#[cfg(feature = "video")]
+pub mod video;
 
 #[cfg(any(feature = "texture", feature = "mesh"))]
 fn half(bits: u16) -> f32 {
@@ -25,7 +31,13 @@ fn half(bits: u16) -> f32 {
     }
 }
 
-#[cfg(any(feature = "texture", feature = "mesh", feature = "audio"))]
+#[cfg(any(
+    feature = "texture",
+    feature = "mesh",
+    feature = "audio",
+    feature = "video",
+    feature = "shader"
+))]
 fn uint(value: Option<&unity_asset_core::UnityValue>, field: &str) -> Result<u32> {
     value
         .and_then(|v| v.as_u64())
@@ -33,7 +45,14 @@ fn uint(value: Option<&unity_asset_core::UnityValue>, field: &str) -> Result<u32
         .ok_or_else(|| UnityAssetError::invalid_data(format!("invalid or missing {field}")))
 }
 
-#[cfg(any(feature = "texture", feature = "mesh", feature = "audio"))]
+#[cfg(any(
+    feature = "texture",
+    feature = "mesh",
+    feature = "audio",
+    feature = "font",
+    feature = "shader",
+    feature = "video"
+))]
 fn bytes(value: Option<&unity_asset_core::UnityValue>) -> Result<Vec<u8>> {
     use unity_asset_core::TypedArray;
     let Some(v) = value else {
