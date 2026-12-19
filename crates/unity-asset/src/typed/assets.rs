@@ -30,6 +30,21 @@ impl Texture2DMut<'_> {
         target: unity_asset_decode::texture::TextureFormat,
         options: &unity_asset_decode::texture::TextureEncodeOptions,
     ) -> Result<unity_asset_decode::texture::TextureFormat> {
+        let blob = options.platform_blob.as_deref();
+        let stored = self.0.get("m_PlatformBlob");
+        let has_blob = stored.is_some_and(|value| {
+            !value.as_raw_bytes().is_some_and(<[u8]>::is_empty)
+                && !value.as_array().is_some_and(<[V]>::is_empty)
+        });
+        let supplied = blob.is_some_and(|data| !data.is_empty());
+        if (has_blob && !supplied) || (supplied && options.platform != 38) {
+            return Err(Error::invalid_data(
+                "pass matching Switch platform (38) and platform_blob, or clear m_PlatformBlob explicitly for linear encoding",
+            ));
+        }
+        if stored.is_none() && supplied {
+            return Err(Error::invalid_data("texture has no m_PlatformBlob field"));
+        }
         let (bytes, format) =
             unity_asset_decode::texture::encode_texture_image(image, target, options)?;
         let size =
@@ -53,6 +68,9 @@ impl Texture2DMut<'_> {
             *stream.get_mut("offset").unwrap() = 0u64.into();
             *stream.get_mut("size").unwrap() = 0u32.into();
             *stream.get_mut("path").unwrap() = "".into();
+        }
+        if let (Some(data), Some(field)) = (blob, self.0.get_mut("m_PlatformBlob")) {
+            *field = V::Bytes(data.to_vec());
         }
         for (key, value) in [
             (data_key, V::Bytes(bytes)),

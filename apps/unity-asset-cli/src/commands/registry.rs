@@ -18,7 +18,6 @@ pub struct Resolver {
     pub limits: BundleLimits,
     pub builtin: bool,
     pub inputs: Vec<PathBuf>,
-    generator: Option<Arc<AssemblyTypeTreeGenerator>>,
 }
 fn parse_key(key: &str) -> Result<[u8; 16]> {
     if let Some(hex) = key.strip_prefix("hex:") {
@@ -60,32 +59,31 @@ pub fn load(cli: &crate::cli::Cli) -> Result<Resolver> {
         .flatten()
         .cloned()
         .collect();
-    let generator = if inputs.is_empty() {
-        None
-    } else {
-        let mut generator = AssemblyTypeTreeGenerator::new("2021.3.0f1");
-        if let Some(dir) = &cli.managed_dir {
-            generator.load_managed_dir(dir)?;
-        }
-        if let Some(path) = &cli.il2cpp_metadata {
-            let metadata = fs::read(path)?;
-            if let Some(binary) = &cli.il2cpp_binary {
-                generator.load_il2cpp(&fs::read(binary)?, &metadata)?;
-            } else {
-                generator.load_il2cpp_metadata(&metadata)?;
-            }
-        }
-        let shared = Arc::new(generator);
-        registry.0.push(shared.clone());
-        Some(shared)
-    };
+    if !inputs.is_empty() && !matches!(cli.command, crate::cli::Command::DumpRegistry { .. }) {
+        registry.0.push(Arc::new(generator(cli, "")?));
+    }
     Ok(Resolver {
         schema: (!registry.0.is_empty()).then(|| Arc::new(registry) as Arc<dyn SchemaResolver>),
         limits,
         builtin: !cli.no_builtin_tpk,
         inputs,
-        generator,
     })
+}
+fn generator(cli: &crate::cli::Cli, version: &str) -> Result<AssemblyTypeTreeGenerator> {
+    let mut generator =
+        AssemblyTypeTreeGenerator::new(version).with_builtin_tpk(!cli.no_builtin_tpk);
+    if let Some(dir) = &cli.managed_dir {
+        generator.load_managed_dir(dir)?;
+    }
+    if let Some(path) = &cli.il2cpp_metadata {
+        let metadata = fs::read(path)?;
+        if let Some(binary) = &cli.il2cpp_binary {
+            generator.load_il2cpp(&fs::read(binary)?, &metadata)?;
+        } else {
+            generator.load_il2cpp_metadata(&metadata)?;
+        }
+    }
+    Ok(generator)
 }
 pub fn environment(input: &Path, resolver: Resolver) -> Result<Environment> {
     let mut env = Environment::new();
@@ -100,21 +98,51 @@ pub fn environment(input: &Path, resolver: Resolver) -> Result<Environment> {
     .with_context(|| input.display().to_string())?;
     Ok(env)
 }
-pub fn dump(input: Option<&Path>, output: &Path, resolver: Resolver) -> Result<()> {
+pub fn dump(
+    cli: &crate::cli::Cli,
+    input: Option<&Path>,
+    output: &Path,
+    version: Option<&str>,
+    resolver: Resolver,
+) -> Result<()> {
+    let generate = !resolver.inputs.is_empty();
     ensure!(
-        input.is_some() || resolver.generator.is_some(),
+        input.is_some() || generate,
         "supply INPUT, --managed-dir or --il2cpp-metadata"
     );
-    let mut entries = vec![];
-    if let Some(generator) = &resolver.generator {
-        for (assembly, full_name, tree) in generator.generate_all() {
-            entries.push(json!({"class_id":114,"assembly":assembly,"full_name":full_name,"mode":"Release","type_tree":{"nodes":tree.nodes()}}));
-        }
-    }
     let env = match input {
         Some(path) => environment(path, resolver)?,
         None => Environment::new(),
     };
+    let mut entries = vec![];
+    if generate {
+        let mut versions = std::collections::BTreeSet::new();
+        if let Some(version) = version {
+            versions.insert(version);
+        } else {
+            for source in env.sources().iter().filter(|source| !source.is_dependency) {
+                for (_, file) in source.serialized_files() {
+                    if !file.unity_version().is_empty() {
+                        versions.insert(file.unity_version());
+                    }
+                }
+            }
+        }
+        if versions.is_empty() {
+            versions.insert("2021.3.0f1");
+        }
+        for version in versions {
+            unity_asset_binary::UnityVersion::parse(version)?;
+            let registry = generator(cli, version)?.to_json_registry();
+            let mut bytes = Vec::new();
+            registry.to_writer(&mut bytes)?;
+            #[derive(serde::Deserialize)]
+            struct Dump {
+                entries: Vec<serde_json::Value>,
+            }
+            entries.extend(serde_json::from_slice::<Dump>(&bytes)?.entries);
+        }
+    }
     for src in env.sources().iter().filter(|s| !s.is_dependency) {
         for (_, f) in src.serialized_files() {
             for t in f.types() {

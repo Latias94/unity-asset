@@ -7,6 +7,29 @@ use unity_asset::{
     *,
 };
 #[test]
+fn typed_pointer_checks_the_target_class() -> Result<()> {
+    let mut env = Environment::new();
+    env.set_use_builtin_tpk(false);
+    let registry = binary::typetree::JsonTypeTreeRegistry::from_reader(
+        &br#"{
+        "schema":2,"entries":[{"class_id":1,"type_tree":{"nodes":[
+            {"type_name":"GameObject","name":"Base"},
+            {"type_name":"int","name":"value","level":1},
+            {"type_name":"int","name":"x","level":1},
+            {"type_name":"int","name":"y","level":1},
+            {"type_name":"int","name":"z","level":1}
+        ]}}]}"#[..],
+    )?;
+    env.set_schema_resolver(Some(Arc::new(registry)));
+    env.load_bytes("game.assets", opaque_class(1))?;
+    let id = env.objects()?[0];
+    env.get_typed::<typed::GameObjectRef>(id)?;
+    let pointer = typed::TypedPPtr::<typed::Texture2DRef>::from_pptr(PPtr::new(0, -42));
+    assert_eq!(pointer.resolve_untyped(&env, id)?, Some(id));
+    assert!(pointer.resolve(&env, id).is_err());
+    Ok(())
+}
+#[test]
 fn rollback_schema_changes_and_encode_failure() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("main.assets");

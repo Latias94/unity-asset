@@ -23,12 +23,10 @@ impl ResourceResolver for Resources<'_> {
             }
         }
         if src.origin.entry().is_some() {
-            let bytes = self.0.snapshot().read_stream_data(
-                self.1,
-                &info.path,
-                info.offset,
-                info.size.into(),
-            )?;
+            let bytes =
+                self.0
+                    .snapshot()
+                    .read_stream_data(self.1, &info.path, info.offset, info.size)?;
             let name = info.path.rsplit(['/', '\\']).next().unwrap_or_default();
             let sibling = src.origin.path().with_file_name(name);
             if sibling.is_file() {
@@ -114,7 +112,8 @@ pub(super) fn decode(
     cid: i32,
     streams: &Streams,
     audio_format: crate::cli::AudioFormat,
-) -> Result<Option<Artifact<'static>>> {
+    options: unity_asset_binary::ReadOptions<'_>,
+) -> Result<Option<Artifact>> {
     let view = env.snapshot();
     let resolver = Resources(env, id, streams);
     let texture = |target| -> Result<_> {
@@ -156,12 +155,20 @@ pub(super) fn decode(
                     }
                 })?
             };
-            Artifact {
-                extension: "png",
-                status: Status::Decoded,
-                save: Box::new(move |path| Ok(image.save(path)?)),
-                reason: None,
-            }
+            let mut png = std::io::Cursor::new(Vec::new());
+            image.write_to(&mut png, unity_asset_decode::image::ImageFormat::Png)?;
+            Artifact::bytes("png", Status::Decoded, png.into_inner())
+        }
+        23 | 137 => {
+            let plan = unity_asset::export_renderer::plan_mesh_renderer(env, id, |target| {
+                Resources(env, target, streams)
+            })?;
+            let mut artifact = Artifact::bytes("obj", Status::Decoded, plan.obj);
+            artifact.related = plan.textures;
+            artifact
+                .related
+                .insert("renderer.mtl".into(), plan.mtl.into_bytes());
+            artifact
         }
         MESH => {
             let mesh = Mesh::from_class(view.get_object(id)?, version(env, id)?, Some(&resolver))?;
@@ -206,7 +213,28 @@ pub(super) fn decode(
             let payload = data.into_owned();
             Artifact::bytes(ext, Status::Decoded, payload)
         }
-        114 | 1 => Artifact::bytes(
+        114 => {
+            let (source, file_index) = id.file()?;
+            let object = env
+                .source(source)?
+                .serialized_file(file_index)?
+                .object(id.path_id())
+                .context("missing MonoBehaviour")?
+                .read_with_options(options)?;
+            let mut json = Artifact::bytes(
+                "json",
+                Status::Decoded,
+                serde_json::to_vec_pretty(object.class.properties())?,
+            );
+            if object.coverage != unity_asset_binary::typetree::SchemaCoverage::Complete {
+                json.status = Status::Partial;
+                json.reason = Some(
+                    "partial script schema: only resolved MonoBehaviour fields exported".into(),
+                );
+            }
+            json
+        }
+        1 => Artifact::bytes(
             "json",
             Status::Decoded,
             serde_json::to_vec_pretty(view.get_object(id)?.properties())?,
@@ -217,20 +245,17 @@ pub(super) fn decode(
             let container = sniff_audio_container(&data);
             use unity_asset_decode::audio::{Fsb5Codec, extract_fsb5, extract_fsb5_vorbis_ogg};
             let index = clip.subsound_index as usize;
-            if audio_format == crate::cli::AudioFormat::Ogg
-                && container == AudioContainer::Fsb5
-                && extract_fsb5(&data, index)?.codec == Fsb5Codec::Vorbis
-            {
-                return Ok(Some(Artifact::bytes(
-                    "ogg",
-                    Status::Decoded,
-                    extract_fsb5_vorbis_ogg(&data, index)?,
-                )));
-            }
-            match decode_audio(&data, index) {
-                Ok(decoded) => {
-                    Artifact::bytes("wav", Status::Decoded, decoded.to_wav(WavFormat::Pcm16)?)
+            let decoded = (|| -> unity_asset::Result<_> {
+                if audio_format == crate::cli::AudioFormat::Ogg
+                    && container == AudioContainer::Fsb5
+                    && extract_fsb5(&data, index)?.codec == Fsb5Codec::Vorbis
+                {
+                    return Ok(("ogg", extract_fsb5_vorbis_ogg(&data, index)?));
                 }
+                Ok(("wav", decode_audio(&data, index)?.to_wav(WavFormat::Pcm16)?))
+            })();
+            match decoded {
+                Ok((extension, data)) => Artifact::bytes(extension, Status::Decoded, data),
                 Err(e @ UnityAssetError::Unsupported(_)) if container == AudioContainer::Fsb5 => {
                     let payload = data.into_owned();
                     let mut bank = Artifact::bytes("fsb", Status::ExtractedContainer, payload);

@@ -68,7 +68,21 @@ impl<T> TypedPPtr<T> {
     pub fn is_null(&self) -> bool {
         self.0.is_null()
     }
-    pub fn resolve(
+    pub fn resolve<'a>(
+        &self,
+        view: &'a impl crate::ObjectView,
+        context: crate::ObjectId,
+    ) -> Result<Option<crate::ObjectId>>
+    where
+        T: FromClass<'a>,
+    {
+        let target = self.resolve_untyped(view, context)?;
+        if let Some(id) = target {
+            view.get_typed::<T>(id)?;
+        }
+        Ok(target)
+    }
+    pub fn resolve_untyped(
         &self,
         view: &impl crate::ObjectView,
         context: crate::ObjectId,

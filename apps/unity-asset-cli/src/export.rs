@@ -16,6 +16,7 @@ use unity_asset::{ObjectId, class_name, save::destination_key};
 use unity_asset_binary::{ReadOptions, sniff_unity_file_kind_with_len};
 #[cfg(feature = "decode")]
 mod media;
+mod publish;
 
 /// Allocate before dispatching workers. Append extensions to the complete stem,
 /// including any dots in the original name and the signed identity suffix.
@@ -64,6 +65,7 @@ enum Status {
     Raw,
     NotApplicable,
     Decoded,
+    Partial,
     ExtractedContainer,
     DecodeError,
     SourceError,
@@ -151,55 +153,28 @@ fn registry_fingerprints(paths: &[PathBuf]) -> Result<Vec<(PathBuf, String)>> {
     Ok(fingerprints)
 }
 
-type Save<'a> = Box<dyn FnOnce(&Path) -> Result<()> + 'a>;
-struct Artifact<'a> {
+struct Artifact {
     extension: &'static str,
     status: Status,
-    save: Save<'a>,
+    data: Vec<u8>,
+    related: BTreeMap<String, Vec<u8>>,
     reason: Option<String>,
 }
-impl<'a> Artifact<'a> {
-    fn bytes(extension: &'static str, status: Status, data: impl AsRef<[u8]> + 'a) -> Self {
+impl Artifact {
+    fn bytes(extension: &'static str, status: Status, data: impl Into<Vec<u8>>) -> Self {
         Self {
             extension,
             status,
-            save: Box::new(move |p| Ok(fs::write(p, data)?)),
+            data: data.into(),
+            related: BTreeMap::new(),
             reason: None,
         }
     }
 }
-
-fn publish(path: &Path, replace: bool, save: Save<'_>) -> Result<()> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let parent = path.parent().context("missing output directory")?;
-    fs::create_dir_all(parent)?;
-    ensure!(
-        !parent.is_symlink() && !path.is_symlink(),
-        "refusing symlink output"
-    );
-    let extension = path.extension().unwrap_or_default().to_string_lossy();
-    let temp = loop {
-        let next = NEXT.fetch_add(1, Ordering::Relaxed);
-        let candidate = parent.join(format!(".unity-{}-{next}.{extension}", std::process::id()));
-        match fs::File::create_new(&candidate) {
-            Ok(_) => break candidate,
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error.into()),
-        }
-    };
-    let result = save(&temp).and_then(|()| {
-        if replace {
-            fs::rename(&temp, path)?;
-        } else {
-            fs::hard_link(&temp, path)?;
-        }
-        Ok(())
-    });
-    if !replace || result.is_err() {
-        let _ = fs::remove_file(temp);
-    }
-    result
+struct Planned {
+    row: Record,
+    artifact: Option<Artifact>,
+    stale: Vec<PathBuf>,
 }
 
 type History = HashMap<PathBuf, HashMap<String, Record>>;
@@ -207,8 +182,6 @@ struct Batch<'a> {
     args: &'a Export,
     history: History,
     resolver: Resolver,
-    manifest: PathBuf,
-    planning: bool,
     settings: String,
     hashes: std::sync::Mutex<HashMap<PathBuf, String>>,
 }
@@ -224,7 +197,7 @@ impl Batch<'_> {
             .insert(path.into(), hash.clone());
         Ok(hash)
     }
-    fn process(&self, path: &Path, dir: &Path) -> Vec<Record> {
+    fn process(&self, path: &Path, dir: &Path) -> Vec<Planned> {
         let mut rows = vec![];
         let mut source = Record {
             source: path.into(),
@@ -315,30 +288,25 @@ impl Batch<'_> {
                             &name,
                             &format!("_{}_{}_{}", src.id.0, file_index, o.path_id),
                         );
-                        #[cfg(feature = "decode")]
-                        if self.args.decode && matches!(cid, 23 | 137) {
-                            let folder = dir.join(&stem);
-                            self.emit(&mut rows, row, &folder, "renderer", |_| {
-                                Ok(Artifact {
-                                    extension: "obj",
-                                    status: Status::Decoded,
-                                    reason: None,
-                                    save: Box::new(|path| {
-                                        let root = path.parent().context("renderer folder")?;
-                                        unity_asset::export_mesh_renderer(&env, id, root)?;
-                                        Ok(())
-                                    }),
-                                })
-                            });
-                            continue;
-                        }
-                        self.emit(&mut rows, row, dir, &stem, |_row| {
+                        let folder;
+                        let (dir, stem) = if self.args.decode && matches!(cid, 23 | 137) {
+                            folder = dir.join(&stem);
+                            (folder.as_path(), "renderer")
+                        } else {
+                            (dir, stem.as_str())
+                        };
+                        self.emit(&mut rows, row, dir, stem, |_row| {
                             #[cfg(feature = "decode")]
                             if self.args.decode {
                                 let streams = Default::default();
-                                if let Some(artifact) =
-                                    media::decode(&env, id, cid, &streams, self.args.audio_format)?
-                                {
+                                if let Some(artifact) = media::decode(
+                                    &env,
+                                    id,
+                                    cid,
+                                    &streams,
+                                    self.args.audio_format,
+                                    opts,
+                                )? {
                                     for path in streams.into_inner() {
                                         _row.streams.insert(path.clone(), self.hash(&path)?);
                                     }
@@ -379,17 +347,21 @@ impl Batch<'_> {
         })();
         if let Err(e) = result {
             source.fail(Status::SourceError, e);
-            rows.push(source)
+            rows.push(Planned {
+                row: source,
+                artifact: None,
+                stale: vec![],
+            });
         }
         rows
     }
-    fn emit<'a>(
+    fn emit(
         &self,
-        rows: &mut Vec<Record>,
+        rows: &mut Vec<Planned>,
         mut row: Record,
         dir: &Path,
         stem: &str,
-        make: impl FnOnce(&mut Record) -> Result<Artifact<'a>>,
+        make: impl FnOnce(&mut Record) -> Result<Artifact>,
     ) {
         let records = self.history.get(&row.source);
         let old = records.and_then(|h| h.get(&row.key));
@@ -401,102 +373,68 @@ impl Batch<'_> {
         {
             return;
         }
-        if let Some(r) = old.filter(|r| {
-            !self.planning
-                && self.args.resume.is_some()
-                && !r.status.failed()
-                && r.fingerprint == row.fingerprint
-                && r.decode == row.decode
-                && r.settings == row.settings
-                && r.dependencies == row.dependencies
-                && r.streams.iter().all(|(path, hash)| {
-                    row.source
-                        .parent()
-                        .is_some_and(|root| path.canonicalize().is_ok_and(|p| p.starts_with(root)))
-                        && self.hash(path).is_ok_and(|current| current == *hash)
-                })
-                && r.related
-                    .iter()
-                    .all(|path| path.parent() == Some(dir) && path.is_file())
-                && r.output
-                    .as_ref()
-                    .and_then(|path| path.file_stem())
-                    .is_some_and(|name| name == stem)
-                && r.output
-                    .as_ref()
-                    .is_some_and(|p| p.parent() == Some(dir) && p.is_file())
-        }) {
-            rows.push(r.clone());
-            return;
-        }
-        match make(&mut row) {
-            Err(e) => row.fail(Status::DecodeError, e),
-            Ok(artifact) => {
-                let path = dir.join(format!("{stem}.{}", artifact.extension));
-                row.status = artifact.status;
-                row.reason = artifact.reason;
-                if !self.args.dry_run && !self.planning {
-                    let replace = self.args.overwrite
-                        || old.is_some_and(|r| {
-                            r.output.as_ref() == Some(&path)
-                                && self.args.resume.is_some()
-                                && !r.status.failed()
-                        });
-                    let result = (|| -> Result<()> {
-                        ensure!(path != self.manifest, "output collides with manifest");
-                        if matches!(row.class_id, Some(23 | 137)) && artifact.extension == "obj" {
-                            let parent = dir.parent().context("renderer output parent")?;
-                            fs::create_dir_all(parent)?;
-                            ensure!(
-                                !parent.is_symlink() && !dir.is_symlink(),
-                                "refusing symlink output"
-                            );
-                            let stage = parent.join(format!(
-                                ".renderer-{}-{}",
-                                std::process::id(),
-                                dir.file_name().unwrap().to_string_lossy()
-                            ));
-                            fs::create_dir(&stage)?;
-                            let result = (|| -> Result<()> {
-                                (artifact.save)(&stage.join("renderer.obj"))?;
-                                let files =
-                                    fs::read_dir(&stage)?.collect::<std::io::Result<Vec<_>>>()?;
-                                for file in &files {
-                                    let dest = dir.join(file.file_name());
-                                    ensure!(
-                                        dest != self.manifest
-                                            && !dest.is_symlink()
-                                            && (replace || !dest.exists()),
-                                        "renderer output collision"
-                                    );
-                                    if dest != path {
-                                        row.related.push(dest);
-                                    }
-                                }
-                                if !dir.exists() {
-                                    fs::rename(&stage, dir)?;
-                                } else {
-                                    for file in files {
-                                        fs::rename(file.path(), dir.join(file.file_name()))?;
-                                    }
-                                }
-                                Ok(())
-                            })();
-                            if stage.exists() {
-                                let _ = fs::remove_dir_all(stage);
-                            }
-                            return result;
-                        }
-                        publish(&path, replace, artifact.save)
-                    })();
-                    if let Err(e) = result {
-                        row.fail(Status::WriteError, e.context(path.display().to_string()))
-                    }
-                }
-                row.output = Some(path);
+        let artifact = match make(&mut row) {
+            Err(error) => {
+                row.fail(Status::DecodeError, error);
+                None
             }
+            Ok(mut artifact) => {
+                row.output = Some(dir.join(format!("{stem}.{}", artifact.extension)));
+                row.related = artifact.related.keys().map(|name| dir.join(name)).collect();
+                row.status = artifact.status;
+                row.reason = artifact.reason.take();
+                Some(artifact)
+            }
+        };
+        rows.push(Planned {
+            row,
+            artifact,
+            stale: vec![],
+        });
+    }
+    fn finish(&self, planned: Planned) -> Record {
+        let Planned {
+            mut row,
+            artifact,
+            stale,
+        } = planned;
+        let (Some(artifact), Some(path)) = (artifact, row.output.as_deref()) else {
+            return row;
+        };
+        if self.args.dry_run {
+            return row;
         }
-        rows.push(row)
+        let previous = self
+            .history
+            .get(&row.source)
+            .and_then(|records| records.get(&row.key))
+            .filter(|old| {
+                self.args.resume.is_some() && !old.status.failed() && old.output == row.output
+            });
+        if previous.is_some_and(|old| {
+            old.fingerprint == row.fingerprint
+                && old.settings == row.settings
+                && old.decode == row.decode
+                && old.dependencies == row.dependencies
+                && old.streams == row.streams
+                && old.related == row.related
+                && old.status == row.status
+                && row
+                    .related
+                    .iter()
+                    .chain(&row.output)
+                    .all(|file| file.is_file() && !file.is_symlink())
+        }) {
+            return row;
+        }
+        let replace = self.args.overwrite || previous.is_some();
+        if let Err(error) = publish::artifact(path, artifact, replace, stale) {
+            row.fail(
+                Status::WriteError,
+                error.context(path.display().to_string()),
+            );
+        }
+        row
     }
 }
 
@@ -572,71 +510,60 @@ pub fn run(args: Export, jobs: usize, resolver: Resolver, registries: &[PathBuf]
         args.cascade,
     ))?;
     let settings = checksum(&settings[..])?;
-    let mut batch = Batch {
+    let batch = Batch {
         args: &args,
         history,
         resolver,
-        manifest,
         settings,
         hashes: Default::default(),
-        planning: true,
     };
-    // Only directories that could contain the manifest need an extra pass
-    // to determine decoded file extensions. Never publish during this pass.
-    for (path, dir) in &inputs {
-        let key = destination_key(dir)?;
-        ensure!(
-            !key.starts_with(&manifest_key),
-            "manifest conflicts with export directory"
-        );
-        // A pre-existing file symlink can point outside its source directory.
-        let mut alias = false;
-        if dir.is_dir() {
-            for entry in fs::read_dir(dir)? {
-                let entry = entry?;
-                if entry.file_type()?.is_symlink()
-                    && destination_key(&entry.path())? == manifest_key
-                {
-                    alias = true;
-                    break;
-                }
-            }
-        }
-        if !alias && !manifest_key.starts_with(&key) {
-            continue;
-        }
-        for row in batch.process(path, dir) {
-            if let Some(output) = row.output {
-                ensure!(
-                    !manifest_key.starts_with(destination_key(&output)?),
-                    "output collides with manifest: {}",
-                    output.display()
-                );
-            }
-        }
-        if args.resume.is_some()
-            && let Some(records) = batch.history.get(path)
-        {
-            for output in records
-                .values()
-                .filter_map(|r| r.output.as_ref())
-                .filter(|p| p.parent() == Some(dir))
-            {
-                ensure!(
-                    destination_key(output)? != manifest_key,
-                    "resume output collides with manifest"
-                );
-            }
-        }
-    }
-    batch.planning = false;
-    let reports = scan::pool(jobs)?.install(|| {
+    let pool = scan::pool(jobs)?;
+    let mut plans = pool.install(|| {
         inputs
             .par_iter()
             .map(|(path, dir)| batch.process(path, dir))
             .collect::<Vec<_>>()
     });
-    let mut rows: Vec<_> = reports.into_iter().flatten().collect();
+    for ((path, dir), planned) in inputs.iter().zip(&mut plans) {
+        ensure!(
+            !destination_key(dir)?.starts_with(&manifest_key),
+            "manifest conflicts with export directory"
+        );
+        for item in planned.iter_mut() {
+            if (args.overwrite || args.resume.is_some())
+                && let (Some(output), Some(artifact)) = (&item.row.output, &item.artifact)
+            {
+                item.stale = publish::stale_textures(output, artifact)?;
+                for file in &item.stale {
+                    ensure!(
+                        destination_key(file)? != manifest_key,
+                        "stale output collides with manifest"
+                    );
+                }
+            }
+        }
+        let previous = batch
+            .history
+            .get(path)
+            .into_iter()
+            .flat_map(|records| records.values());
+        for row in planned.iter().map(|item| &item.row).chain(previous) {
+            for output in row.output.iter().chain(&row.related) {
+                let key = destination_key(output)?;
+                ensure!(
+                    !manifest_key.starts_with(&key) && !key.starts_with(&manifest_key),
+                    "output collides with manifest: {}",
+                    output.display()
+                );
+            }
+        }
+    }
+    let mut rows = pool.install(|| {
+        plans
+            .into_par_iter()
+            .flat_map_iter(|items| items.into_iter().map(|item| batch.finish(item)))
+            .collect::<Vec<_>>()
+    });
     let mut missing = BTreeMap::new();
     if args.retry_failed_from.is_some() {
         for row in batch
@@ -679,11 +606,7 @@ pub fn run(args: Export, jobs: usize, resolver: Resolver, registries: &[PathBuf]
     if args.dry_run {
         std::io::stdout().write_all(&records)?;
     } else {
-        publish(
-            &batch.manifest,
-            true,
-            Box::new(|temp| Ok(fs::write(temp, &records)?)),
-        )?;
+        publish::single(&manifest, &records, true)?;
     }
     ensure!(
         missing.is_empty() && (failed == 0 || args.continue_on_error),

@@ -83,9 +83,12 @@ pub enum Command {
     /// Count signed object IDs in each serialized file.
     #[command(name = "stats-pathid")]
     StatsPathid(Stats),
-    /// Write embedded type trees as a schema 2 JSON registry.
+    /// Write embedded and generated type trees as a schema 2 JSON registry.
     #[command(name = "dump-typetree-registry")]
     DumpRegistry {
+        /// Unity version for generated trees (defaults to INPUT's version or 2021.3.0f1).
+        #[arg(long, value_name = "VER")]
+        unity_version: Option<String>,
         #[arg(value_name = "INPUT", conflicts_with = "input")]
         path: Option<PathBuf>,
         #[arg(short, long)]

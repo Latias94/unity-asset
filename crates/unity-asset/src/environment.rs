@@ -42,7 +42,8 @@ impl Environment {
         load: impl FnOnce(&mut binary::typetree::AssemblyTypeTreeGenerator) -> Result<T>,
     ) -> Result<T> {
         use binary::typetree::{AssemblyTypeTreeGenerator, CompositeTypeTreeRegistry};
-        let mut generator = AssemblyTypeTreeGenerator::new("");
+        let mut generator =
+            AssemblyTypeTreeGenerator::new("").with_builtin_tpk(self.options().use_builtin_tpk);
         let result = load(&mut generator)?;
         let mut chain: Vec<_> = self.resolver.take().into_iter().collect();
         chain.push(Arc::new(generator));

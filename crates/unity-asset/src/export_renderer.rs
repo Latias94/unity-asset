@@ -103,7 +103,7 @@ struct Resources<'a>(&'a Environment, ObjectId);
 impl ResourceResolver for Resources<'_> {
     fn resolve(&self, info: &StreamingInfo) -> Result<Vec<u8>> {
         self.0
-            .read_stream_data(self.1, &info.path, info.offset, info.size.into())
+            .read_stream_data(self.1, &info.path, info.offset, info.size)
     }
 }
 fn version(env: &Environment, id: ObjectId) -> Result<(&str, i32)> {
@@ -216,17 +216,23 @@ pub struct MeshRendererExport {
     pub mtl: PathBuf,
     pub textures: Vec<PathBuf>,
 }
-pub fn export_mesh_renderer(
+pub struct MeshRendererPlan {
+    pub obj: String,
+    pub mtl: String,
+    pub textures: BTreeMap<String, Vec<u8>>,
+}
+
+pub fn plan_mesh_renderer<R: ResourceResolver>(
     env: &Environment,
     renderer_id: ObjectId,
-    output_dir: &Path,
-) -> Result<MeshRendererExport> {
+    resources: impl Fn(ObjectId) -> R,
+) -> Result<MeshRendererPlan> {
     let renderer = env.get_object(renderer_id)?;
     let id = mesh_id(env, renderer_id)?;
     let mut mesh = Mesh::from_class(
         env.get_object(id)?,
         version(env, id)?.0,
-        Some(&Resources(env, id)),
+        Some(&resources(id)),
     )?;
     let selected = subsets(renderer, mesh.sub_meshes.len())?;
     mesh.sub_meshes = selected
@@ -257,36 +263,65 @@ pub fn export_mesh_renderer(
     }
     let mut obj = String::from("mtllib renderer.mtl\n");
     let mut groups = 0;
+    let mut needs_default = false;
     for line in mesh.to_obj()?.lines() {
         writeln!(obj, "{line}").unwrap();
         if line.starts_with("g ") {
-            if groups > 0
-                && let Some(Some(name)) = materials.get(groups - 1)
-            {
+            if groups > 0 {
+                let name = materials
+                    .get(groups - 1)
+                    .and_then(Option::as_deref)
+                    .unwrap_or_else(|| {
+                        needs_default = true;
+                        "__default__"
+                    });
                 writeln!(obj, "usemtl {name}").unwrap();
             }
             groups += 1;
         }
     }
+    let mut mtl = library.into_values().collect::<String>();
+    if needs_default {
+        mtl.push_str("newmtl __default__\nKd 1 1 1\n");
+    }
+    let mut images = BTreeMap::new();
+    for (filename, target) in textures {
+        let (version, platform) = version(env, target)?;
+        let texture = Texture2D::from_class(env.get_object(target)?)?
+            .with_platform(platform)
+            .with_version(version)?;
+        let mut png = std::io::Cursor::new(Vec::new());
+        texture
+            .decode_to_image(Some(&resources(target)))?
+            .write_to(&mut png, decode::image::ImageFormat::Png)
+            .map_err(|error| Error::invalid_data(error.to_string()))?;
+        images.insert(filename, png.into_inner());
+    }
+    Ok(MeshRendererPlan {
+        obj,
+        mtl,
+        textures: images,
+    })
+}
+
+pub fn export_mesh_renderer(
+    env: &Environment,
+    renderer_id: ObjectId,
+    output_dir: &Path,
+) -> Result<MeshRendererExport> {
+    let plan = plan_mesh_renderer(env, renderer_id, |id| Resources(env, id))?;
     let mut result = MeshRendererExport {
         obj: output_dir.join("renderer.obj"),
         mtl: output_dir.join("renderer.mtl"),
         textures: vec![],
     };
     fs::create_dir_all(output_dir)?;
-    for (filename, target) in textures {
-        let (version, platform) = version(env, target)?;
-        let texture = Texture2D::from_class(env.get_object(target)?)?
-            .with_platform(platform)
-            .with_version(version)?;
+    for (filename, bytes) in plan.textures {
         let path = output_dir.join(filename);
-        texture
-            .decode_to_image(Some(&Resources(env, target)))?
-            .save(&path)
-            .map_err(|error| Error::invalid_data(error.to_string()))?;
+        fs::write(&path, bytes)?;
         result.textures.push(path);
     }
-    fs::write(&result.mtl, library.into_values().collect::<String>())?;
-    fs::write(&result.obj, obj)?;
+    fs::write(&result.mtl, plan.mtl)?;
+    fs::write(&result.obj, plan.obj)?;
     Ok(result)
 }
