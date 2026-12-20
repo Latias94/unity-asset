@@ -13,10 +13,12 @@ Synchronous Rust SDK, CLI, local search daemon, and Unity Editor UPM client for 
 
 ## Install & Try the CLI
 
-Install from crates.io, download prebuilt archives from [GitHub Releases](https://github.com/Latias94/unity-asset/releases), or build from a checkout with stable Rust (MSRV 1.98). Enable `decode` for media export.
+Install prebuilt binaries with [`cargo-binstall`](https://github.com/cargo-bins/cargo-binstall) or [GitHub Releases](https://github.com/Latias94/unity-asset/releases), or build from crates.io with stable Rust (MSRV 1.98). Enable `decode` for media export.
 
 ```sh
-cargo install unity-asset-cli --locked --features decode
+cargo binstall unity-asset-cli
+# Or build from source:
+# cargo install unity-asset-cli --locked --features decode
 unity-asset list-bundle tests/samples/banner_1
 unity-asset find-object tests/samples/banner_1 --pattern '*banner_1.png' --json
 unity-asset inspect-object tests/samples/banner_1 --path-id -3875358842991402074 --strict --json
@@ -47,7 +49,7 @@ unity-asset-search refs Assets/UI/ShopPanel.prefab -d outgoing --all
 ```
 
 - **Prebuilt binaries**: Download `unity-asset-search-<target>.{zip,tar.xz}` from [GitHub Releases](https://github.com/Latias94/unity-asset/releases) or build from source (`cargo build --manifest-path tools/search/Cargo.toml --release --locked`).
-- **AI Agent Skill**: Reusable skill instructions live at [tools/search/skills/unity-asset-search/SKILL.md](tools/search/skills/unity-asset-search/SKILL.md).
+- **AI Agent Skills**: Install both skills (`unity-asset` and `unity-asset-search`) online via `npx skills add Latias94/unity-asset`, or offline straight from the binaries via `unity-asset-search skill install` and `unity-asset skill install` (supports `--target agents|claude|codex`, `--project`, and `--dir`). Skill definitions live under [skills/](skills/).
 - **Unity Editor UPM Package**: Add via Unity Package Manager **Git URL** (`https://github.com/Latias94/unity-asset.git?path=tools/unity-editor`) or download `com.latias94.unity-asset-search-<version>.tgz` from [GitHub Releases](https://github.com/Latias94/unity-asset/releases) and use **Add package from tarball...**. See [tools/unity-editor/README.md](tools/unity-editor/README.md).
 
 ## Edit YAML

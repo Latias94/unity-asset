@@ -107,6 +107,8 @@ pub enum Command {
     EditTextAsset(TextEdit),
     #[cfg(feature = "decode")]
     EditTexture(TextureEdit),
+    /// Install or print the embedded AI agent SKILL.md for unity-asset.
+    Skill(SkillArgs),
 }
 #[derive(Clone, Copy, ValueEnum)]
 pub enum YamlFormat {
@@ -305,4 +307,44 @@ pub struct TextEdit {
     pub packer: Packer,
     #[arg(long)]
     pub verify: bool,
+}
+#[derive(Clone, Copy, ValueEnum)]
+pub enum SkillTarget {
+    /// Universal Agent Skills directory (~/.agents/skills or ./.agents/skills).
+    Agents,
+    /// Claude Code skills directory (~/.claude/skills or ./.claude/skills).
+    Claude,
+    /// Codex skills directory (~/.codex/skills or ./.codex/skills).
+    Codex,
+}
+impl SkillTarget {
+    pub fn rel_dir(self) -> &'static str {
+        match self {
+            Self::Agents => ".agents/skills",
+            Self::Claude => ".claude/skills",
+            Self::Codex => ".codex/skills",
+        }
+    }
+}
+#[derive(Args)]
+pub struct SkillArgs {
+    #[command(subcommand)]
+    pub command: SkillCommand,
+}
+#[derive(Subcommand)]
+pub enum SkillCommand {
+    /// Install the embedded SKILL.md into an AI agent skills directory.
+    Install {
+        /// Target agent skills layout.
+        #[arg(long, value_enum, default_value_t = SkillTarget::Agents)]
+        target: SkillTarget,
+        /// Install into the current directory instead of the user's home directory.
+        #[arg(long)]
+        project: bool,
+        /// Override the parent skills directory directly.
+        #[arg(long, value_name = "DIR")]
+        dir: Option<PathBuf>,
+    },
+    /// Print the embedded SKILL.md to stdout.
+    Print,
 }

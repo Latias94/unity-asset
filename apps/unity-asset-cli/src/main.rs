@@ -13,9 +13,13 @@ fn main() -> Result<()> {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
     let cli = Cli::parse();
+    if let Skill(args) = cli.command {
+        return skill::run(args);
+    }
     let resolver = registry::load(&cli)?;
     let jobs = cli.jobs;
     match cli.command {
+        Skill(_) => unreachable!(),
         ParseYaml { input, format } => parse_yaml::run(input.path(), format, jobs),
         ListBundle { input, json } => list_bundle::run(input.path(), json, resolver.limits),
         ListObjects(a) => inspect::list(a, resolver),

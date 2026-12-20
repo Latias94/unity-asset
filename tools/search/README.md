@@ -51,6 +51,7 @@ JSON output contains the API payload for single requests, merged hits for
 | `suggest PREFIX` | Return up to 10 suggestions by default. |
 | `health`, `status` | Query API health or project indexing and watcher state. |
 | `reindex` (alias `index`) | Incremental scan by default. `--full` rebuilds, `--path PATH...` scopes updates, `--no-wait` queues work and returns immediately. |
+| `skill` | `skill install [--target agents\|claude\|codex] [--project] [--dir DIR]` installs the embedded `SKILL.md` offline; `skill print` writes it to stdout. |
 | `bench` | Repeat `--query` or supply `--query-file`. Inline queries work when `scripts/bench_queries.txt` is absent. `--warmup` and `--repeat` default to 1. Prints JSON timings. |
 
 Use `-n/--limit` for search, references, suggestions and benchmarks. Pass the

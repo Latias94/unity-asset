@@ -51,6 +51,12 @@ pub fn render(args: &Args, value: &Value) -> Result<String> {
                 "stopped".to_owned()
             }
         }
+        Cmd::Skill(_) => format!(
+            "{} {} -> {}",
+            value["status"].as_str().unwrap_or_default(),
+            value["skill"].as_str().unwrap_or_default(),
+            value["path"].as_str().unwrap_or_default()
+        ),
         Cmd::Bench { .. } => unreachable!(),
     };
     Ok(text)

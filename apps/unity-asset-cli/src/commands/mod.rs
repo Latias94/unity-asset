@@ -4,6 +4,7 @@ pub mod inspect;
 pub mod list_bundle;
 pub mod parse_yaml;
 pub mod registry;
+pub mod skill;
 pub mod stats;
 
 use anyhow::{Context, Result};

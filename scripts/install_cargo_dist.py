@@ -12,13 +12,13 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-VERSION = "0.30.3"
+VERSION = "0.34.0"
 INSTALLER = "cargo-dist-installer.sh"
 URL = f"https://github.com/axodotdev/cargo-dist/releases/download/v{VERSION}/{INSTALLER}"
-INSTALLER_SHA256 = "611710171d9c963884ea53a45d63dc7e8a22ee9c86f20f3767818fadc076d04e"
+INSTALLER_SHA256 = "abb014a8486f08a3c2d9dd8bbf2c646c62fab61b1f1c9ff5bf2811ab305d17b1"
 WINDOWS_ARCHIVE = "cargo-dist-x86_64-pc-windows-msvc.zip"
 WINDOWS_URL = f"https://github.com/axodotdev/cargo-dist/releases/download/v{VERSION}/{WINDOWS_ARCHIVE}"
-WINDOWS_ARCHIVE_SHA256 = "8fe2d2ce1be4e6e2efe26700490b1765dff203595544bddf3e67378b72c0e228"
+WINDOWS_ARCHIVE_SHA256 = "7bb53fbc998321f77a3bbb044084a52747c8ed041cf6d6a604802aa57b9c80c6"
 
 
 def install_windows():

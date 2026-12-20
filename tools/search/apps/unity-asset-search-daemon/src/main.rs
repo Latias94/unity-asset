@@ -26,7 +26,7 @@ use unity_asset_search_index::{
 };
 
 #[derive(Debug, Parser)]
-#[command(name = "unity-asset-search-daemon")]
+#[command(name = "unity-asset-search-daemon", version)]
 struct Args {
     #[arg(long)]
     project_root: PathBuf,

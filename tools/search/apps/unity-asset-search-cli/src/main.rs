@@ -9,7 +9,9 @@ use unity_asset_search_core::{
 };
 mod daemon;
 mod output;
+mod skill;
 use daemon::DaemonCommand;
+use skill::SkillArgs;
 
 const DEFAULT_URL: &str = "http://127.0.0.1:9781";
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
@@ -22,7 +24,7 @@ enum OutputFormat {
 }
 
 #[derive(Debug, Parser)]
-#[command(name = "unity-asset-search")]
+#[command(name = "unity-asset-search", version)]
 struct Args {
     #[arg(
         short = 'p',
@@ -93,6 +95,8 @@ enum Cmd {
     },
     #[command(subcommand)]
     Daemon(DaemonCommand),
+    /// Install or print the embedded AI agent SKILL.md for unity-asset-search.
+    Skill(SkillArgs),
     Health,
     Bench {
         #[arg(long)]
@@ -140,8 +144,24 @@ async fn main() -> Result<()> {
 }
 
 async fn run(args: Args) -> Result<()> {
+    if let Cmd::Skill(skill_args) = &args.cmd {
+        return match skill::run(&args, skill_args)? {
+            skill::SkillOutcome::Printed(text) => {
+                print!("{text}");
+                Ok(())
+            }
+            skill::SkillOutcome::Installed(value) => {
+                let result = output::render(&args, &value)?;
+                if !result.is_empty() {
+                    println!("{result}");
+                }
+                Ok(())
+            }
+        };
+    }
     let client = ApiClient::discover(&args)?;
     let value = match &args.cmd {
+        Cmd::Skill(_) => unreachable!(),
         Cmd::Daemon(command) => daemon::run(&args, &client, command).await?,
         Cmd::Search {
             query,
