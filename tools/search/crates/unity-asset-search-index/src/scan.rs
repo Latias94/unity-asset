@@ -1,5 +1,5 @@
 use crate::{IndexPaths, IndexProgressState, SearchIndexOptions};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use ignore::{WalkBuilder, WalkState};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -186,6 +186,30 @@ fn parse_guid_from_text(text: &str) -> Option<String> {
                 .ok()
                 .map(|id| id.to_hex())
         })
+}
+
+pub fn guid_for_asset_path(project_root: &Path, relative: &str) -> Result<String> {
+    use std::path::Component;
+    let path = Path::new(relative);
+    anyhow::ensure!(
+        path.file_name().is_some()
+            && path
+                .components()
+                .all(|part| matches!(part, Component::Normal(_) | Component::CurDir)),
+        "expected a project-relative asset path"
+    );
+    let root = project_root.canonicalize()?;
+    let asset = root.join(path);
+    let meta = meta_path_for_asset(&asset)
+        .canonicalize()
+        .context("missing asset metadata")?;
+    anyhow::ensure!(
+        meta.starts_with(&root)
+            && meta.is_file()
+            && canonicalize_best_effort(&asset).starts_with(&root),
+        "asset path escapes project root"
+    );
+    guid(&asset).context("asset metadata has no valid GUID")
 }
 
 pub(crate) fn guid(path: &Path) -> Option<String> {

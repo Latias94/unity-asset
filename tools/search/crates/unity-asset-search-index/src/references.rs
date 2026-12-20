@@ -6,7 +6,7 @@ use anyhow::{Result, ensure};
 use std::{collections::BTreeMap, collections::BTreeSet, path::Path, time::Instant};
 use tantivy::{
     TantivyDocument, Term,
-    collector::{Count, TopDocs},
+    collector::{Count, DocSetCollector, TopDocs},
     query::TermQuery,
     schema::Value as _,
 };
@@ -69,26 +69,66 @@ impl SearchIndex {
         let guid = normalize_guid_string(raw_guid)?;
         let view = self.snapshot();
         let searcher = &view.refs;
-        let inner = &self.inner;
         let start = Instant::now();
-        let (field, term_text) = match direction {
+        let limit = limit.clamp(1, 500);
+        let cursor = cursor.unwrap_or_default();
+        let (mut hits, total_hits, capped) = match direction {
             ReferenceDirection::Incoming => {
-                if let Some(file_id) = file_id {
-                    (
-                        inner.refs_fields.ref_guid_fileid,
-                        format!("{guid}:{file_id}"),
-                    )
-                } else {
-                    (inner.refs_fields.ref_guid, guid.clone())
-                }
+                self.incoming(searcher, &guid, file_id, enrich, limit)?
             }
-            ReferenceDirection::Outgoing => (inner.refs_fields.source_guid, guid.clone()),
+            ReferenceDirection::Outgoing => self.outgoing(&view, &guid, file_id, cursor, limit)?,
         };
-        let term = Term::from_field_text(field, &term_text);
+        hits.sort_by(|left, right| {
+            (&left.stable_id, &left.source_path, &left.source_kind).cmp(&(
+                &right.stable_id,
+                &right.source_path,
+                &right.source_kind,
+            ))
+        });
+        hits.dedup_by(|left, right| {
+            left.stable_id == right.stable_id && left.source_path == right.source_path
+        });
+        hits.retain(|hit| hit.stable_id.as_str() > cursor);
+        let more = hits.len() > limit;
+        hits.truncate(limit);
+        let next_cursor = hits
+            .last()
+            .filter(|_| more)
+            .map(|hit| hit.stable_id.clone());
+        Ok(ReferencesResponse {
+            guid,
+            file_id,
+            direction: Some(direction),
+            took_ms: start.elapsed().as_millis(),
+            total_hits,
+            generation: view.state.generation,
+            truncated: more || capped,
+            next_cursor,
+            hits,
+        })
+    }
+
+    fn incoming(
+        &self,
+        searcher: &tantivy::Searcher,
+        guid: &str,
+        file_id: Option<i64>,
+        enrich: bool,
+        limit: usize,
+    ) -> Result<(Vec<ReferenceHit>, usize, bool)> {
+        let inner = &self.inner;
+        let term = match file_id {
+            Some(id) => {
+                Term::from_field_text(inner.refs_fields.ref_guid_fileid, &format!("{guid}:{id}"))
+            }
+            None => Term::from_field_text(inner.refs_fields.ref_guid, guid),
+        };
         let query = TermQuery::new(term, tantivy::schema::IndexRecordOption::Basic);
-        let fetch_limit = limit.clamp(1, 500).saturating_add(1024).min(10_000);
-        let (raw_total, top_docs) =
-            searcher.search(&query, &(Count, TopDocs::with_limit(fetch_limit)))?;
+        let fetch_limit = limit + 1024;
+        let (raw_total, top_docs) = searcher.search(
+            &query,
+            &(Count, TopDocs::with_limit(fetch_limit).order_by_score()),
+        )?;
         let mut hits = Vec::with_capacity(top_docs.len());
         for (_score, address) in top_docs {
             let retrieved: TantivyDocument = searcher.doc(address)?;
@@ -113,13 +153,7 @@ impl SearchIndex {
                 for value in retrieved.get_all(inner.refs_fields.occurrences) {
                     let item: Occurrence =
                         serde_json::from_str(value.as_str().unwrap_or_default())?;
-                    let selected = match direction {
-                        ReferenceDirection::Incoming => {
-                            item.guid == guid && file_id.is_none_or(|id| item.id == id)
-                        }
-                        ReferenceDirection::Outgoing => file_id.is_none_or(|id| item.id == id),
-                    };
-                    if selected {
+                    if item.guid == guid && file_id.is_none_or(|id| item.id == id) {
                         contexts.push(item.context);
                     }
                 }
@@ -146,49 +180,107 @@ impl SearchIndex {
                 objects,
             });
         }
-        hits.sort_by(|left, right| {
-            (
-                left.stable_id.as_str(),
-                left.source_path.as_str(),
-                left.source_kind.as_str(),
-            )
-                .cmp(&(
-                    right.stable_id.as_str(),
-                    right.source_path.as_str(),
-                    right.source_kind.as_str(),
-                ))
-        });
-        hits.dedup_by(|left, right| left.source_path == right.source_path);
-        let capped = raw_total > fetch_limit;
-        let total_hits = raw_total.max(hits.len());
-        let cursor = cursor.unwrap_or_default();
-        let mut page = Vec::with_capacity(limit.clamp(1, 500));
-        let mut truncated = false;
-        for hit in hits
-            .into_iter()
-            .filter(|hit| hit.stable_id.as_str() > cursor)
-        {
-            if page.len() >= limit.clamp(1, 500) {
-                truncated = true;
+        Ok((hits, raw_total, raw_total > fetch_limit))
+    }
+
+    fn outgoing(
+        &self,
+        view: &crate::Snapshot,
+        guid: &str,
+        file_id: Option<i64>,
+        cursor: &str,
+        limit: usize,
+    ) -> Result<(Vec<ReferenceHit>, usize, bool)> {
+        let fields = &self.inner.refs_fields;
+        let query = TermQuery::new(
+            Term::from_field_text(fields.source_guid, guid),
+            tantivy::schema::IndexRecordOption::Basic,
+        );
+        let mut targets = BTreeMap::<String, BTreeMap<String, Vec<ReferenceContext>>>::new();
+        for address in view.refs.search(&query, &DocSetCollector)? {
+            let source: TantivyDocument = view.refs.doc(address)?;
+            let path = source
+                .get_first(fields.source_path)
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            for value in source.get_all(fields.occurrences) {
+                let mut item: Occurrence =
+                    serde_json::from_str(value.as_str().unwrap_or_default())?;
+                if file_id.is_some_and(|id| id != item.id) {
+                    continue;
+                }
+                item.context.target_file_id = (item.id != 0).then_some(item.id);
+                targets
+                    .entry(item.guid)
+                    .or_default()
+                    .entry(path.to_owned())
+                    .or_default()
+                    .push(item.context);
+            }
+        }
+        // GUID order is stable ID order. Resolve only this page and one lookahead.
+        let total = targets.len();
+        let mut hits = Vec::new();
+        for (target, sources) in targets {
+            let stable_id = format!("guid:{target}");
+            if stable_id.as_str() <= cursor {
+                continue;
+            }
+            let (path, kind) = resolve_target(&view.main, &self.inner.fields, &target)?;
+            let mut contexts = Vec::new();
+            let mut objects = Vec::new();
+            for (source_path, items) in sources {
+                contexts.extend(items.iter().take(10 - contexts.len()).cloned());
+                let (_, grouped) =
+                    group_reference_contexts_and_objects(items, &source_path, Some(guid));
+                objects.extend(grouped.into_iter().take(10 - objects.len()));
+            }
+            hits.push(ReferenceHit {
+                source_path: path.clone(),
+                source_kind: kind,
+                stable_id,
+                location: Location {
+                    bundle_file_index: None,
+                    path,
+                    guid: Some(target),
+                    file_id: None,
+                    class_id: None,
+                },
+                contexts,
+                objects,
+            });
+            if hits.len() > limit {
                 break;
             }
-            page.push(hit);
         }
-        let next_cursor = truncated
-            .then(|| page.last().map(|hit| hit.stable_id.clone()))
-            .flatten();
-        let truncated = truncated || capped;
-        Ok(ReferencesResponse {
-            guid,
-            file_id,
-            took_ms: start.elapsed().as_millis(),
-            total_hits,
-            generation: view.state.generation,
-            truncated,
-            next_cursor,
-            hits: page,
-        })
+        Ok((hits, total, false))
     }
+}
+
+fn resolve_target(
+    searcher: &tantivy::Searcher,
+    fields: &crate::SearchFields,
+    guid: &str,
+) -> Result<(String, String)> {
+    let query = TermQuery::new(
+        Term::from_field_text(fields.guid, guid),
+        tantivy::schema::IndexRecordOption::Basic,
+    );
+    let mut best = None;
+    for address in searcher.search(&query, &DocSetCollector)? {
+        let doc: TantivyDocument = searcher.doc(address)?;
+        let text = |field| {
+            doc.get_first(field)
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_owned()
+        };
+        let candidate = (text(fields.path), text(fields.kind));
+        if best.as_ref().is_none_or(|old| &candidate < old) {
+            best = Some(candidate);
+        }
+    }
+    Ok(best.unwrap_or_else(|| (format!("guid:{guid}"), "External".to_owned())))
 }
 
 fn normalize_guid_string(raw: &str) -> Result<String> {
@@ -261,6 +353,7 @@ pub(crate) fn group_reference_contexts_and_objects(
                 bundle_file_index: base.bundle_file_index,
                 doc_file_id: file_id,
                 doc_class_id: base.doc_class_id,
+                target_file_id: None,
                 object_name: base.object_name.clone(),
                 hierarchy_path: base.hierarchy_path.clone(),
                 field_hint: (!field_hints.is_empty()).then(|| field_hints.join(", ")),

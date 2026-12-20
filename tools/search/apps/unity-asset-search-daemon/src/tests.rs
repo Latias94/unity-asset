@@ -396,6 +396,7 @@ async fn auth_middleware_protects_every_route_and_rejects_browser_requests() {
             "/v1/references?guid=0123456789abcdef0123456789abcdef",
         ),
         ("POST", "/v1/reindex"),
+        ("POST", "/v1/shutdown"),
     ] {
         for (token, origin, host, expected) in [
             (None, None, "127.0.0.1:9781", StatusCode::UNAUTHORIZED),
@@ -615,4 +616,75 @@ fn poisoned_queue_and_watcher_status_remain_usable_during_cleanup() {
             .as_deref(),
         Some("recoverable")
     );
+}
+
+#[tokio::test]
+async fn path_resolution_rejects_escapes_and_shutdown_signals_the_server() {
+    let (_temp, paths) = project();
+    let guid = "12345678123456781234567812345678";
+    let assets = paths.project_root.join("Assets");
+    fs::write(assets.join("Icon A.png.meta"), format!("guid: {guid}\n")).unwrap();
+    fs::write(assets.join("Broken.meta"), "guid: bad").unwrap();
+    fs::write(
+        assets.join("View.prefab"),
+        format!("--- !u!114 &-1\nMonoBehaviour:\n  icon: {{fileID: -17, guid: {guid}}}\n"),
+    )
+    .unwrap();
+    let index = SearchIndex::open_or_create(&paths).unwrap();
+    index.reindex(&paths).unwrap();
+    let state = AppState::new(index, "test".into(), paths);
+    let mut signal = state.shutdown.subscribe();
+    let app = router(state.clone());
+    for (query, expected) in [
+        ("", 400),
+        ("path=", 400),
+        ("path=..%2Fescape", 400),
+        ("path=%2Fabsolute", 400),
+        ("path=Assets%2FBroken", 400),
+        ("path=Assets%2FMissing", 400),
+        ("path=Assets%2FIcon+A.png&file_id=-17", 200),
+        ("guid=12345678123456781234567812345678&path=missing", 200),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/v1/references?{query}"))
+                    .header("Host", "127.0.0.1:9781")
+                    .header("Authorization", "Bearer test")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected, "{query}");
+        let body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap();
+        if expected == 200 {
+            assert_eq!(body["guid"], guid);
+            assert_eq!(body["hits"][0]["source_path"], "Assets/View.prefab");
+            assert!(
+                body["hits"][0]["contexts"][0]
+                    .get("target_file_id")
+                    .is_none()
+            );
+        } else {
+            assert!(body["error"].is_string());
+        }
+    }
+    let response = app
+        .oneshot(
+            Request::post("/v1/shutdown")
+                .header("Host", "127.0.0.1:9781")
+                .header("Authorization", "Bearer test")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 1024).await.unwrap()).unwrap();
+    assert_eq!(body, serde_json::json!({"ok":true,"shutting_down":true}));
+    assert!(state.draining.load(Ordering::Relaxed));
+    assert!(*signal.borrow_and_update());
 }

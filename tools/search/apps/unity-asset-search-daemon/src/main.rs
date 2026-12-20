@@ -17,10 +17,13 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use clap::Parser;
 use notify::Watcher as _;
-use rand::TryRngCore;
+use rand::TryRng;
 use tower_http::trace::TraceLayer;
 
-use unity_asset_search_index::{IndexPaths, ReferenceDirection, SearchIndex, SearchIndexOptions};
+use unity_asset_search_index::registry::{register_endpoint, remove_endpoint};
+use unity_asset_search_index::{
+    IndexPaths, ReferenceDirection, SearchIndex, SearchIndexOptions, guid_for_asset_path,
+};
 
 #[derive(Debug, Parser)]
 #[command(name = "unity-asset-search-daemon")]
@@ -52,6 +55,9 @@ struct Args {
 
     #[arg(long)]
     watch: bool,
+
+    #[arg(long)]
+    no_registry: bool,
 
     #[arg(long, default_value_t = 1500)]
     watch_debounce_ms: u64,
@@ -346,7 +352,7 @@ async fn main() -> anyhow::Result<()> {
     let token = args.token.unwrap_or_else(generate_token);
     persist_token(&paths.index_root_dir, &token)?;
     persist_pid(&paths.index_root_dir)?;
-    let endpoint_guard = persist_endpoint(
+    let mut endpoint_guard = persist_endpoint(
         &paths.index_root_dir,
         &EndpointDescriptor {
             version: 1,
@@ -356,6 +362,14 @@ async fn main() -> anyhow::Result<()> {
             token: token.clone(),
         },
     )?;
+    if !args.no_registry {
+        register_endpoint(
+            &paths.project_root,
+            &paths.index_root_dir,
+            listen_addr.to_string(),
+        )?;
+        endpoint_guard.project_root = Some(paths.project_root.clone());
+    }
 
     eprintln!(
         "unity-asset-search-daemon listening on {} (index: {}, token file: {})",
@@ -415,6 +429,7 @@ struct EndpointDescriptor {
 struct EndpointGuard {
     path: PathBuf,
     instance_id: String,
+    project_root: Option<PathBuf>,
 }
 
 fn lock_endpoint(index_dir: &Path) -> std::io::Result<fs::File> {
@@ -444,6 +459,11 @@ impl Drop for EndpointGuard {
         };
         if descriptor.instance_id != self.instance_id {
             return;
+        }
+        if let Some(project_root) = &self.project_root
+            && let Err(error) = remove_endpoint(project_root, &self.path)
+        {
+            eprintln!("remove endpoint registry entry: {error}");
         }
         let deadline = Instant::now() + Duration::from_millis(500);
         loop {
@@ -487,6 +507,7 @@ fn persist_endpoint(
     Ok(EndpointGuard {
         path,
         instance_id: descriptor.instance_id.clone(),
+        project_root: None,
     })
 }
 
@@ -514,6 +535,7 @@ fn router(state: Arc<AppState>) -> axum::Router {
         .route("/v1/suggest", get(suggest))
         .route("/v1/references", get(references))
         .route("/v1/reindex", post(reindex))
+        .route("/v1/shutdown", post(shutdown))
         .layer(TraceLayer::new_for_http())
         .layer(middleware::from_fn_with_state(state.clone(), authorize))
         .with_state(state)
@@ -692,7 +714,8 @@ async fn suggest(State(state): State<Arc<AppState>>, Query(q): Query<SuggestQuer
 
 #[derive(Debug, serde::Deserialize)]
 struct ReferencesQuery {
-    guid: String,
+    guid: Option<String>,
+    path: Option<String>,
     file_id: Option<i64>,
     limit: Option<usize>,
     cursor: Option<String>,
@@ -703,7 +726,6 @@ async fn references(
     State(state): State<Arc<AppState>>,
     Query(q): Query<ReferencesQuery>,
 ) -> Response {
-    let guid = q.guid.clone();
     let file_id = q.file_id;
     let limit = q.limit.unwrap_or(50).clamp(1, 500);
     let cursor = q.cursor.clone();
@@ -722,6 +744,11 @@ async fn references(
     let project_root = state.paths.project_root.clone();
 
     match tokio::task::spawn_blocking(move || {
+        let guid = match (q.guid, q.path) {
+            (Some(guid), _) => guid,
+            (None, Some(path)) => guid_for_asset_path(&project_root, &path)?,
+            (None, None) => anyhow::bail!("guid or path is required"),
+        };
         index.references_enriched_paginated(
             &project_root,
             &guid,
@@ -737,6 +764,15 @@ async fn references(
         Ok(Err(err)) => error_json(StatusCode::BAD_REQUEST, err.to_string()).await,
         Err(err) => error_json(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).await,
     }
+}
+
+async fn shutdown(State(state): State<Arc<AppState>>) -> Response {
+    state.begin_shutdown();
+    bounded_json(
+        StatusCode::OK,
+        serde_json::json!({ "ok": true, "shutting_down": true }),
+    )
+    .await
 }
 
 struct ReindexParams {
@@ -824,9 +860,9 @@ fn is_authorized(headers: &HeaderMap, token: &str) -> bool {
 
 fn generate_token() -> String {
     let mut bytes = [0u8; 32];
-    let mut rng = rand::rngs::OsRng;
+    let mut rng = rand::rngs::SysRng;
     rng.try_fill_bytes(&mut bytes)
-        .expect("OsRng should be available");
+        .expect("SysRng should be available");
     hex::encode(bytes)
 }
 

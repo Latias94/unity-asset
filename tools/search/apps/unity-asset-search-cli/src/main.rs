@@ -1,130 +1,192 @@
-use std::{fs, io::ErrorKind, net::SocketAddr, path::PathBuf};
-
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use reqwest::{Method, RequestBuilder, Response, Url};
+use serde_json::Value;
+use std::{fs, io::ErrorKind, net::SocketAddr, path::PathBuf, time::Duration};
+use unity_asset_search_core::{
+    EndpointRegistry,
+    registry::{self, discover_project_root},
+};
+mod daemon;
+mod output;
+use daemon::DaemonCommand;
 
 const DEFAULT_URL: &str = "http://127.0.0.1:9781";
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum OutputFormat {
+    Compact,
+    Json,
+    Paths,
+}
+
 #[derive(Debug, Parser)]
 #[command(name = "unity-asset-search")]
 struct Args {
-    /// Override the discovered daemon URL.
-    #[arg(long, visible_alias = "base-url", global = true)]
-    url: Option<Url>,
-
-    /// Override the discovered bearer token.
-    #[arg(long, global = true)]
-    token: Option<String>,
-
-    /// Unity project to use for endpoint discovery.
-    #[arg(long, default_value = ".", global = true)]
-    project_root: PathBuf,
-
-    /// Discover the endpoint in a custom daemon index directory.
-    #[arg(long, global = true)]
+    #[arg(
+        short = 'p',
+        long,
+        visible_alias = "project-root",
+        value_name = "DIR",
+        env = "UNITY_SEARCH_PROJECT",
+        global = true
+    )]
+    project: Option<PathBuf>,
+    #[arg(
+        long,
+        env = "UNITY_SEARCH_INDEX_DIR",
+        value_name = "DIR",
+        global = true
+    )]
     index_dir: Option<PathBuf>,
-
+    #[arg(
+        long,
+        visible_alias = "base-url",
+        env = "UNITY_SEARCH_URL",
+        global = true
+    )]
+    url: Option<Url>,
+    #[arg(
+        long,
+        env = "UNITY_SEARCH_TOKEN",
+        hide_env_values = true,
+        global = true
+    )]
+    token: Option<String>,
+    #[arg(short = 'f', long, value_enum, default_value_t = OutputFormat::Compact, global = true)]
+    format: OutputFormat,
+    #[arg(long, global = true)]
+    json: bool,
     #[command(subcommand)]
     cmd: Cmd,
 }
 
 #[derive(Debug, Subcommand)]
 enum Cmd {
+    #[command(visible_aliases = ["s", "find"])]
     Search {
-        query: String,
-
-        /// Filter by kind (shorthand for adding `type:<KIND>` to the query).
-        ///
-        /// Examples: `Prefab`, `Scene`, `Script`, `BundleContainer`.
-        #[arg(long)]
+        query: Vec<String>,
+        #[arg(short = 't', long = "type", value_name = "KIND")]
         r#type: Option<String>,
-
-        /// Filter by path prefix (shorthand for adding `in:"<PREFIX>"` to the query).
-        ///
-        /// Examples: `Assets/UI`, `Packages/com.company.product/`.
-        #[arg(long)]
+        #[arg(long = "in", value_name = "PREFIX", visible_alias = "in-path")]
         in_path: Option<String>,
-
-        #[arg(long, default_value_t = 20)]
+        #[arg(short = 'n', long, default_value_t = 20)]
         limit: usize,
     },
-    Health,
-    References {
-        guid: String,
-
-        #[arg(long, allow_negative_numbers = true)]
-        file_id: Option<i64>,
-
-        #[arg(long, default_value_t = 50)]
-        limit: usize,
-    },
+    #[command(visible_alias = "references")]
+    Refs(RefsArgs),
     Suggest {
         prefix: String,
-
-        #[arg(long, default_value_t = 10)]
-        limit: usize,
-    },
-    Bench {
-        #[arg(long)]
-        query: Vec<String>,
-
-        #[arg(long, default_value = "scripts/bench_queries.txt")]
-        query_file: String,
-
-        #[arg(long, default_value_t = 1)]
-        warmup: usize,
-
-        #[arg(long, default_value_t = 1)]
-        repeat: usize,
-
-        #[arg(long, default_value_t = 20)]
+        #[arg(short = 'n', long, default_value_t = 10)]
         limit: usize,
     },
     Status,
+    #[command(visible_alias = "index")]
     Reindex {
         #[arg(long)]
         full: bool,
-
-        #[arg(long, value_name = "PATH")]
+        #[arg(long, num_args=1.., value_name = "PATH")]
         path: Vec<String>,
+        #[arg(long)]
+        no_wait: bool,
+    },
+    #[command(subcommand)]
+    Daemon(DaemonCommand),
+    Health,
+    Bench {
+        #[arg(long)]
+        query: Vec<String>,
+        #[arg(long, default_value = "scripts/bench_queries.txt")]
+        query_file: String,
+        #[arg(long, default_value_t = 1)]
+        warmup: usize,
+        #[arg(long, default_value_t = 1)]
+        repeat: usize,
+        #[arg(short = 'n', long, default_value_t = 20)]
+        limit: usize,
     },
 }
 
-#[tokio::main]
+#[derive(Debug, clap::Args)]
+struct RefsArgs {
+    /// GUID or project-relative asset path, optionally suffixed with #file_id.
+    target: String,
+    #[arg(long, allow_negative_numbers = true)]
+    file_id: Option<i64>,
+    #[arg(short='d', long="dir", visible_alias="direction", default_value="incoming", value_parser=["incoming", "outgoing"])]
+    direction: String,
+    #[arg(short = 'n', long, default_value_t = 50)]
+    limit: usize,
+    #[arg(long)]
+    cursor: Option<String>,
+    /// Follow at most 20 pages.
+    #[arg(long)]
+    all: bool,
+}
+
+impl Args {
+    fn project_root(&self) -> Result<PathBuf> {
+        match &self.project {
+            Some(dir) => Ok(dir.clone()),
+            None => Ok(discover_project_root(&std::env::current_dir()?)),
+        }
+    }
+}
+
+#[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     run(Args::parse()).await
 }
 
 async fn run(args: Args) -> Result<()> {
     let client = ApiClient::discover(&args)?;
-    match args.cmd {
+    let value = match &args.cmd {
+        Cmd::Daemon(command) => daemon::run(&args, &client, command).await?,
         Cmd::Search {
             query,
             r#type,
             in_path,
             limit,
         } => {
-            let query = build_search_query(&query, r#type.as_deref(), in_path.as_deref());
-            print_json(client.search(&query, limit), "GET /v1/search").await
+            let query = build_search_query(&query.join(" "), r#type.as_deref(), in_path.as_deref());
+            anyhow::ensure!(!query.is_empty(), "supply a search query, --type or --in");
+            fetch_json(client.search(&query, *limit), "GET /v1/search").await?
         }
-        Cmd::Health => {
-            print_json(client.request(Method::GET, "/v1/health"), "GET /v1/health").await
-        }
-        Cmd::References {
-            guid,
-            file_id,
-            limit,
-        } => references(&client, &guid, file_id, limit).await,
+        Cmd::Refs(options) => references(&client, options).await?,
         Cmd::Suggest { prefix, limit } => {
-            print_json(
+            fetch_json(
                 client
                     .request(Method::GET, "/v1/suggest")
-                    .query(&[("prefix", prefix), ("limit", limit.to_string())]),
+                    .query(&[("prefix", prefix.as_str()), ("limit", &limit.to_string())]),
                 "GET /v1/suggest",
             )
-            .await
+            .await?
+        }
+        Cmd::Health => {
+            fetch_json(client.request(Method::GET, "/v1/health"), "GET /v1/health").await?
+        }
+        Cmd::Status => {
+            fetch_json(client.request(Method::GET, "/v1/status"), "GET /v1/status").await?
+        }
+        Cmd::Reindex {
+            full,
+            path,
+            no_wait,
+        } => {
+            let mut params = Vec::new();
+            if *full {
+                params.push(("full", "true"));
+            }
+            if *no_wait {
+                params.push(("wait", "false"));
+            }
+            params.extend(path.iter().map(|p| ("path", p.as_str())));
+            fetch_json(
+                client.request(Method::POST, "/v1/reindex").query(&params),
+                "POST /v1/reindex",
+            )
+            .await?
         }
         Cmd::Bench {
             query,
@@ -132,12 +194,13 @@ async fn run(args: Args) -> Result<()> {
             warmup,
             repeat,
             limit,
-        } => bench(&client, &query, &query_file, warmup, repeat, limit).await,
-        Cmd::Status => {
-            print_json(client.request(Method::GET, "/v1/status"), "GET /v1/status").await
-        }
-        Cmd::Reindex { full, path } => reindex(&client, full, &path).await,
+        } => return bench(&client, query, query_file, *warmup, *repeat, *limit).await,
+    };
+    let result = output::render(&args, &value)?;
+    if !result.is_empty() {
+        println!("{result}");
     }
+    Ok(())
 }
 
 #[derive(serde::Deserialize)]
@@ -148,6 +211,7 @@ struct EndpointDescriptor {
 }
 
 struct ApiClient {
+    endpoint_path: Option<PathBuf>,
     http: reqwest::Client,
     base_url: String,
     token: Option<String>,
@@ -155,31 +219,72 @@ struct ApiClient {
 
 impl ApiClient {
     fn discover(args: &Args) -> Result<Self> {
-        let index_dirs = if let Some(dir) = &args.index_dir {
-            vec![dir.clone()]
-        } else {
-            vec![
-                args.project_root.join("Library/unity-asset-search"),
-                args.project_root.join(".unity-asset-search"),
-            ]
-        };
-        let endpoint = if args.url.is_none() || args.token.is_none() {
-            read_discovery_file(&index_dirs, "endpoint.v1.json")?
-                .map(|bytes| -> Result<EndpointDescriptor> {
-                    let endpoint: EndpointDescriptor =
-                        serde_json::from_slice(&bytes).context("parse endpoint.v1.json")?;
+        let project = args.project_root()?;
+        let defaults = [
+            project.join("Library/unity-asset-search"),
+            project.join(".unity-asset-search"),
+        ];
+        let mut endpoint_path = None;
+        let mut legacy = None;
+        if args.url.is_none() || args.token.is_none() {
+            if let Some(dir) = &args.index_dir {
+                let path = dir.join("endpoint.v1.json");
+                if path.try_exists()? {
+                    endpoint_path = Some(path);
+                } else {
+                    legacy = read_discovery_file(std::slice::from_ref(dir), "token")?;
+                }
+            } else {
+                for dir in &defaults {
+                    let path = dir.join("endpoint.v1.json");
+                    if path.try_exists()? {
+                        endpoint_path = Some(path);
+                        break;
+                    }
+                }
+                if endpoint_path.is_none()
+                    && let Some(dir) = registry::registry_dir()
+                    && let Some(bytes) = registry::read(&dir)?
+                {
+                    let registry: EndpointRegistry =
+                        serde_json::from_slice(&bytes).context("parse endpoints.v1.json")?;
                     anyhow::ensure!(
-                        endpoint.version == 1,
-                        "unsupported endpoint descriptor version: {}",
-                        endpoint.version
+                        registry.version == 1,
+                        "unsupported endpoint registry version"
                     );
-                    Ok(endpoint)
-                })
-                .transpose()?
-        } else {
-            None
-        };
-        let url = match (&args.url, &endpoint) {
+                    endpoint_path = registry
+                        .for_project(&project)
+                        .map(|entry| entry.endpoint_path.clone())
+                        .filter(|path| path.is_file());
+                }
+                if endpoint_path.is_none() {
+                    legacy = read_discovery_file(&defaults, "token")?;
+                }
+            }
+        }
+        Self::connect(endpoint_path, args.url.as_ref(), args.token.clone(), legacy)
+    }
+
+    fn connect(
+        endpoint_path: Option<PathBuf>,
+        url: Option<&Url>,
+        token: Option<String>,
+        legacy: Option<Vec<u8>>,
+    ) -> Result<Self> {
+        let endpoint = endpoint_path
+            .as_ref()
+            .map(|path| -> Result<EndpointDescriptor> {
+                let endpoint: EndpointDescriptor =
+                    serde_json::from_slice(&fs::read(path)?).context("parse endpoint.v1.json")?;
+                anyhow::ensure!(
+                    endpoint.version == 1,
+                    "unsupported endpoint descriptor version: {}",
+                    endpoint.version
+                );
+                Ok(endpoint)
+            })
+            .transpose()?;
+        let url = match (url, &endpoint) {
             (Some(url), _) => url.clone(),
             (None, Some(endpoint)) => {
                 let addr: SocketAddr = endpoint
@@ -196,9 +301,9 @@ impl ApiClient {
                 && url.fragment().is_none(),
             "daemon URL must be HTTP(S) without a query or fragment"
         );
-        let token = match (args.token.clone(), endpoint) {
+        let token = match (token, endpoint) {
             (Some(token), _) | (None, Some(EndpointDescriptor { token, .. })) => Some(token),
-            (None, None) => read_discovery_file(&index_dirs, "token")?
+            (None, None) => legacy
                 .map(|bytes| -> Result<String> {
                     Ok(std::str::from_utf8(&bytes)
                         .context("decode legacy token")?
@@ -208,10 +313,12 @@ impl ApiClient {
                 .transpose()?,
         };
         let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(2))
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
         Ok(Self {
+            endpoint_path,
             http,
             base_url: url.as_str().trim_end_matches('/').to_owned(),
             token,
@@ -267,24 +374,67 @@ fn build_search_query(raw: &str, kind: Option<&str>, in_path: Option<&str>) -> S
     parts.join(" ").trim().to_string()
 }
 
-async fn references(
-    client: &ApiClient,
-    guid: &str,
-    file_id: Option<i64>,
-    limit: usize,
-) -> Result<()> {
-    let mut params: Vec<(String, String)> = vec![
-        ("guid".to_string(), guid.to_string()),
-        ("limit".to_string(), limit.to_string()),
+fn parse_target(target: &str, explicit: Option<i64>) -> (&str, &str, Option<i64>) {
+    let (target, id) = match target.rsplit_once('#') {
+        Some((path, id)) if let Ok(id) = id.parse::<i64>() => (path, explicit.or(Some(id))),
+        _ => (target, explicit),
+    };
+    let key = if target.len() == 32 && target.bytes().all(|b| b.is_ascii_hexdigit()) {
+        "guid"
+    } else {
+        "path"
+    };
+    (key, target, id)
+}
+
+async fn references(client: &ApiClient, options: &RefsArgs) -> Result<Value> {
+    let (key, target, id) = parse_target(&options.target, options.file_id);
+    let mut params = vec![
+        (key, target.to_owned()),
+        ("limit", options.limit.to_string()),
     ];
-    if let Some(file_id) = file_id {
-        params.push(("file_id".to_string(), file_id.to_string()));
+    if let Some(id) = id {
+        params.push(("file_id", id.to_string()));
     }
-    print_json(
-        client.request(Method::GET, "/v1/references").query(&params),
-        "GET /v1/references",
-    )
-    .await
+    params.push(("direction", options.direction.clone()));
+    let mut cursor = options.cursor.clone();
+    let mut merged = Vec::new();
+    let mut generation = None;
+    for page in 1..=20 {
+        let mut request = client.request(Method::GET, "/v1/references").query(&params);
+        if let Some(cursor) = &cursor {
+            request = request.query(&[("cursor", cursor)]);
+        }
+        let mut response = fetch_json(request, "GET /v1/references").await?;
+        if !options.all {
+            return Ok(response);
+        }
+        let current = response["generation"].as_u64();
+        if page == 1 {
+            generation = current;
+        }
+        anyhow::ensure!(
+            current == generation,
+            "index changed during pagination, retry the query"
+        );
+        merged.append(
+            response["hits"]
+                .as_array_mut()
+                .context("missing reference hits")?,
+        );
+        cursor = response["next_cursor"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if cursor.is_none() || page == 20 {
+            if response["total_hits"].is_null() {
+                response["total_hits"] = merged.len().into();
+            }
+            response["hits"] = merged.into();
+            return Ok(response);
+        }
+    }
+    unreachable!()
 }
 
 async fn bench(
@@ -297,7 +447,15 @@ async fn bench(
 ) -> Result<()> {
     let mut queries = Vec::new();
     queries.extend(inline_queries.iter().cloned());
-    queries.extend(load_queries_from_file(query_file).unwrap_or_default());
+    match load_queries_from_file(query_file) {
+        Ok(extra) => queries.extend(extra),
+        Err(err)
+            if !inline_queries.is_empty()
+                && err
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|err| err.kind() == ErrorKind::NotFound) => {}
+        Err(err) => return Err(err),
+    }
     queries.retain(|q| !q.trim().is_empty());
 
     if queries.is_empty() {
@@ -368,25 +526,6 @@ fn percentile(sorted: &[u128], p: f64) -> u128 {
     let p = p.clamp(0.0, 1.0);
     let idx = ((sorted.len() - 1) as f64 * p).round() as usize;
     sorted[idx]
-}
-
-async fn reindex(client: &ApiClient, full: bool, paths: &[String]) -> Result<()> {
-    let mut params = Vec::new();
-    if full {
-        params.push(("full", "true"));
-    }
-    params.extend(paths.iter().map(|path| ("path", path.as_str())));
-    print_json(
-        client.request(Method::POST, "/v1/reindex").query(&params),
-        "POST /v1/reindex",
-    )
-    .await
-}
-
-async fn print_json(req: RequestBuilder, ctx: &str) -> Result<()> {
-    let json = fetch_json(req, ctx).await?;
-    println!("{}", serde_json::to_string_pretty(&json)?);
-    Ok(())
 }
 
 async fn fetch_json(req: RequestBuilder, ctx: &str) -> Result<serde_json::Value> {

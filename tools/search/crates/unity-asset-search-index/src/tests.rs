@@ -133,6 +133,7 @@ Transform:
 #[test]
 fn group_reference_contexts_merges_hints_for_same_object() {
     let a = ReferenceContext {
+        target_file_id: None,
         bundle_file_index: None,
         doc_file_id: Some(10),
         doc_class_id: Some(1),
@@ -143,6 +144,7 @@ fn group_reference_contexts_merges_hints_for_same_object() {
         source_column: None,
     };
     let b = ReferenceContext {
+        target_file_id: None,
         bundle_file_index: None,
         doc_file_id: Some(10),
         doc_class_id: Some(1),
@@ -170,6 +172,7 @@ fn group_reference_contexts_merges_hints_for_same_object() {
 #[test]
 fn group_reference_contexts_keeps_objects_separate() {
     let a = ReferenceContext {
+        target_file_id: None,
         bundle_file_index: None,
         doc_file_id: Some(10),
         doc_class_id: Some(1),
@@ -180,6 +183,7 @@ fn group_reference_contexts_keeps_objects_separate() {
         source_column: None,
     };
     let b = ReferenceContext {
+        target_file_id: None,
         bundle_file_index: None,
         doc_file_id: Some(11),
         doc_class_id: Some(1),
@@ -1300,4 +1304,62 @@ fn parallel_batch_reindex_produces_deterministic_docs_scripts_and_refs() {
     assert_eq!(inc.indexed_files, 72);
     assert_eq!(inc.updated_docs, Some(0));
     assert_eq!(inc.removed_docs, Some(0));
+}
+
+#[test]
+fn outgoing_groups_targets_and_paginates_source_contexts() {
+    let (_temp, paths, index) = project();
+    let assets = paths.project_root.join("Assets");
+    let local = "11111111111111111111111111111111";
+    let external = "ffffffffffffffffffffffffffffffff";
+    fs::write(assets.join("Source.prefab.meta"), format!("guid: {GUID}\n")).unwrap();
+    fs::write(assets.join("Icon.png"), b"").unwrap();
+    fs::write(assets.join("Icon.png.meta"), format!("guid: {local}\n")).unwrap();
+    let mut yaml =
+        format!("--- !u!114 &-3\nMonoBehaviour:\n  other: {{fileID: 42, guid: {external}}}\n");
+    for i in 1..=12 {
+        yaml.push_str(&format!(
+            "--- !u!114 &{i}\nMonoBehaviour:\n  icon: {{fileID: -{i}, guid: {local}}}\n"
+        ));
+    }
+    fs::write(assets.join("Source.prefab"), yaml).unwrap();
+    index.reindex(&paths).unwrap();
+    let query = |id, cursor| {
+        index
+            .references_enriched_paginated(
+                &paths.project_root,
+                GUID,
+                id,
+                1,
+                cursor,
+                ReferenceDirection::Outgoing,
+            )
+            .unwrap()
+    };
+    let first = query(None, None);
+    assert_eq!(first.direction, Some(ReferenceDirection::Outgoing));
+    assert_eq!(first.total_hits, 2);
+    assert!(first.truncated);
+    let hit = &first.hits[0];
+    assert_eq!(hit.stable_id, format!("guid:{local}"));
+    assert_eq!(hit.source_path, "Assets/Icon.png");
+    assert_eq!(hit.source_kind, "Texture");
+    assert_eq!(hit.location.guid.as_deref(), Some(local));
+    assert_eq!(hit.location.path, hit.source_path);
+    assert_eq!(hit.location.file_id, None);
+    assert_eq!(hit.contexts.len(), 10);
+    assert_eq!(hit.objects.len(), 10);
+    assert_eq!(hit.objects[0].location.path, "Assets/Source.prefab");
+    assert_eq!(hit.objects[0].location.guid.as_deref(), Some(GUID));
+    let next = query(None, first.next_cursor.as_deref());
+    assert_eq!(next.hits[0].source_path, format!("guid:{external}"));
+    assert_eq!(next.hits[0].source_kind, "External");
+    assert_eq!(next.hits[0].contexts[0].target_file_id, Some(42));
+    assert!(!next.truncated);
+    assert!(next.next_cursor.is_none());
+    let filtered = query(Some(-11), None);
+    assert_eq!(filtered.total_hits, 1);
+    assert_eq!(filtered.hits[0].contexts[0].target_file_id, Some(-11));
+    assert_eq!(filtered.hits[0].contexts[0].doc_file_id, Some(11));
+    assert_eq!(query(Some(99), None).total_hits, 0);
 }

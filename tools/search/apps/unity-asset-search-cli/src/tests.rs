@@ -103,6 +103,20 @@ fn discovers_custom_index_and_rejects_unsupported_endpoint_versions() {
             .to_string()
             .contains("version")
     );
+
+    // Explicit empty --index-dir must not fall back to default project legacy tokens.
+    let empty_custom = temp.path().join("EmptyCustomIndex");
+    fs::create_dir_all(&empty_custom).unwrap();
+    let default_dir = temp.path().join("Library/unity-asset-search");
+    fs::create_dir_all(&default_dir).unwrap();
+    fs::write(default_dir.join("token"), "stale-default-token").unwrap();
+    let isolated = ApiClient::discover(&args(
+        temp.path(),
+        &["--index-dir", empty_custom.to_str().unwrap(), "status"],
+    ))
+    .unwrap();
+    assert!(isolated.token.is_none());
+    assert!(isolated.endpoint_path.is_none());
 }
 
 async fn serve(
@@ -141,6 +155,33 @@ async fn every_subcommand_discovers_endpoint_and_sends_capability() {
     let cases: &[(&[&str], &str, usize)] = &[
         (&["health"], "GET /v1/health", 1),
         (&["status"], "GET /v1/status", 1),
+        (
+            &["index", "--no-wait", "--path", "Assets/A", "Assets/B"],
+            "POST /v1/reindex?wait=false&path=Assets%2FA&path=Assets%2FB",
+            1,
+        ),
+        (
+            &["s", "Red", "Button", "-n", "3"],
+            "GET /v1/search?q=Red+Button&limit=3",
+            1,
+        ),
+        (
+            &["find", "-t", "Prefab", "--in", "Assets/UI"],
+            "GET /v1/search?q=type%3APrefab+in%3A%22Assets%2FUI%22&limit=20",
+            1,
+        ),
+        (
+            &[
+                "refs",
+                "Assets/A B.png#-17",
+                "-d",
+                "outgoing",
+                "--cursor",
+                "guid:a",
+            ],
+            "GET /v1/references?path=Assets%2FA+B.png&limit=50&file_id=-17&direction=outgoing&cursor=guid%3Aa",
+            1,
+        ),
         (&["search", "Button"], "GET /v1/search?q=Button&limit=20", 1),
         (
             &["suggest", "But"],
@@ -309,10 +350,10 @@ fn accepts_signed_reference_ids() {
     .unwrap();
     assert!(matches!(
         parsed.cmd,
-        Cmd::References {
+        Cmd::Refs(RefsArgs {
             file_id: Some(i64::MIN),
             ..
-        }
+        })
     ));
 }
 
@@ -322,4 +363,77 @@ fn percentile_handles_empty_and_endpoints() {
     let sorted = [10u128, 20, 30, 40];
     assert_eq!(percentile(&sorted, 0.0), 10);
     assert_eq!(percentile(&sorted, 1.0), 40);
+}
+
+#[test]
+fn target_suffix_and_explicit_id_precedence() {
+    assert_eq!(
+        parse_target("Assets/UI/Icon.png#-17", None),
+        ("path", "Assets/UI/Icon.png", Some(-17))
+    );
+    assert_eq!(
+        parse_target("Assets/Q#1#2", Some(9)),
+        ("path", "Assets/Q#1", Some(9))
+    );
+    assert_eq!(
+        parse_target("Assets/Q#large", None),
+        ("path", "Assets/Q#large", None)
+    );
+    let guid = "0123456789ABCDEF0123456789abcdef";
+    assert_eq!(parse_target(guid, None), ("guid", guid, None));
+}
+
+#[test]
+fn output_modes_preserve_rank_and_json_overrides_paths() {
+    let data = serde_json::json!({"total_hits":3,"hits":[{"path":"B","kind":"Scene"},{"source_path":"A","source_kind":"Script"},{"location":{"path":"B"},"kind":"Scene"}],"next_cursor":"guid:abc"});
+    let mut options = Args::try_parse_from(["search", "refs", "Assets/Q"]).unwrap();
+    assert_eq!(
+        output::render(&options, &data).unwrap(),
+        "B\tScene\nA\tScript\nB\tScene\n3/3 hits next_cursor=guid:abc"
+    );
+    options.format = OutputFormat::Paths;
+    assert_eq!(output::render(&options, &data).unwrap(), "B\nA");
+    options.json = true;
+    assert_eq!(
+        output::render(&options, &data).unwrap(),
+        serde_json::to_string_pretty(&data).unwrap()
+    );
+    let options = Args::try_parse_from(["search", "suggest", "A"]).unwrap();
+    assert_eq!(
+        output::render(&options, &serde_json::json!({"suggestions":["A","AB"]})).unwrap(),
+        "A\nAB"
+    );
+}
+
+#[tokio::test]
+async fn all_caps_requests_and_retains_the_resume_cursor_and_total() {
+    let body =
+        r#"{"total_hits":25,"hits":[{"source_path":"A"}],"next_cursor":"more","truncated":true}"#;
+    let (address, server) = serve(
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes(),
+        20,
+    )
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    endpoint(
+        &tmp.path().join(".unity-asset-search"),
+        &address.to_string(),
+        "test",
+    );
+    let args = args(tmp.path(), &["refs", "Assets/Icon", "--all"]);
+    let client = ApiClient::discover(&args).unwrap();
+    let Cmd::Refs(options) = args.cmd else {
+        unreachable!()
+    };
+    let merged = references(&client, &options).await.unwrap();
+    let requests = server.await.unwrap();
+    assert!(!requests[0].contains("cursor="));
+    assert!(requests[19].contains("cursor=more"));
+    assert_eq!(merged["total_hits"], 25);
+    assert_eq!(merged["hits"].as_array().unwrap().len(), 20);
+    assert_eq!(merged["next_cursor"], "more");
 }

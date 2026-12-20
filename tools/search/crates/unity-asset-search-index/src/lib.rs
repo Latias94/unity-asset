@@ -4,6 +4,7 @@ mod extract;
 mod models;
 mod query;
 mod references;
+pub mod registry;
 mod scan;
 mod schema;
 mod state;
@@ -26,6 +27,8 @@ use std::{
     },
 };
 use tantivy::{Index, IndexReader, IndexWriter, Searcher};
+
+pub use scan::guid_for_asset_path;
 
 #[derive(Clone)]
 pub struct SearchIndex {

@@ -101,8 +101,10 @@ impl SearchIndex {
             .candidate_budget
             .min(searcher.num_docs() as usize)
             .max(1);
-        let (strict_total, strict_docs) =
-            searcher.search(&strict_query, &(Count, TopDocs::with_limit(strict_limit)))?;
+        let (strict_total, strict_docs) = searcher.search(
+            &strict_query,
+            &(Count, TopDocs::with_limit(strict_limit).order_by_score()),
+        )?;
         diagnostics.candidate_budget_truncated = strict_total > strict_docs.len();
 
         let mut candidates = Vec::with_capacity(strict_docs.len() + policy.fuzzy_candidate_budget);
@@ -139,8 +141,10 @@ impl SearchIndex {
                 .min(searcher.num_docs() as usize)
                 .max(1);
             let fallback_query = with_filters(Box::new(AllQuery));
-            let (fuzzy_total, fuzzy_docs) =
-                searcher.search(&fallback_query, &(Count, TopDocs::with_limit(fuzzy_limit)))?;
+            let (fuzzy_total, fuzzy_docs) = searcher.search(
+                &fallback_query,
+                &(Count, TopDocs::with_limit(fuzzy_limit).order_by_score()),
+            )?;
             diagnostics.fuzzy_budget_truncated = fuzzy_total > fuzzy_docs.len();
             for (bm25, address) in fuzzy_docs {
                 let retrieved: TantivyDocument = searcher.doc(address)?;

@@ -83,6 +83,8 @@ pub struct ReferenceContext {
     pub doc_file_id: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub doc_class_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_file_id: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub object_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -119,6 +121,8 @@ pub struct ReferencesResponse {
     pub guid: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direction: Option<ReferenceDirection>,
     pub took_ms: u128,
     pub total_hits: usize,
     pub generation: u64,
@@ -283,8 +287,8 @@ impl IndexPaths {
         };
         let scan_roots = normalize_scan_roots(&project_root, scan_roots)?;
 
-        let index_data_dir = index_root_dir.join("tantivy-v4");
-        let refs_index_data_dir = index_root_dir.join("refs-tantivy-v2");
+        let index_data_dir = index_root_dir.join("tantivy-v5");
+        let refs_index_data_dir = index_root_dir.join("refs-tantivy-v3");
         let state_path = index_root_dir.join("state-v5.json");
 
         Ok(Self {
