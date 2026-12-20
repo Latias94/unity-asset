@@ -1,0 +1,23 @@
+{
+  "name": "com.latias94.unity-asset-search",
+  "version": "0.3.0",
+  "displayName": "Unity Asset Search",
+  "description": "Fast local asset search and reverse-reference inspector backed by unity-asset-search-daemon (survives Domain Reload, zero runtime footprint).",
+  "unity": "2021.3",
+  "license": "MIT",
+  "author": {
+    "name": "Mingzhen Zhuang",
+    "url": "https://github.com/Latias94/unity-asset"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Latias94/unity-asset.git"
+  },
+  "keywords": [
+    "search",
+    "references",
+    "asset",
+    "editor",
+    "tooling"
+  ]
+}

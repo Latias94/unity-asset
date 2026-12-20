@@ -76,7 +76,7 @@ fn main() -> Result<()> {
 }
 ```
 
-## v0.4 SDK workflows
+## Typed SDK workflows
 
 The default SDK enables the embedded `lzma.tpk` fallback, UnityCN bundle reading, pure Rust .NET and IL2CPP script generation, and `generated-classes`. The checked-in layer contains 389 classes with direct field accessors. Regenerate it with `cargo run --locked -p unity-asset --no-default-features --features builtin-tpk --example generate_typed_classes`. Each class uses its newest available TPK layout. Getters return `None` for fields absent from older objects.
 
@@ -111,6 +111,6 @@ Configure the environment before loading files. See [UnityCN keys](docs/UNITYCN_
 | `unity-asset` | Project indexing, environments, object views, graphs and transactional editing |
 | `unity-asset-cli` | One `unity-asset` executable |
 
-The search index, daemon and client have a separate workspace and lockfile under [tools/search](tools/search/). For format versions, command recipes and release checks, see the [documentation](docs/README.md) and [architecture](ARCHITECTURE.md).
+The search index, HTTP daemon (`unity-asset-search-daemon`), and CLI (`unity-asset-search`) live in a separate workspace and lockfile under [tools/search](tools/search/). An Editor-only Unity Package Manager (UPM) client for quick search and fast incoming/outgoing reference inspection lives under [tools/unity-editor](tools/unity-editor/). For format versions, command recipes and release checks, see the [documentation](docs/README.md) and [architecture](ARCHITECTURE.md).
 
 Inspired by [UnityPy](https://github.com/K0lb3/UnityPy). Licensed under [MIT](LICENSE).

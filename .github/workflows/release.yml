@@ -27,7 +27,7 @@ jobs:
       - name: Validate inherited versions and local dependency requirements
         shell: python
         run: |
-          import json, os, re, subprocess
+          import json, os, pathlib, re, subprocess, tomllib
 
           version = os.environ["GITHUB_REF_NAME"].removeprefix("v")
           if not re.fullmatch(r"\d+\.\d+\.\d+", version):
@@ -43,6 +43,13 @@ jobs:
                   if dep.get("path") and dep["name"] in packages and dep["kind"] != "dev":
                       if dep["req"] not in ("^" + version, "=" + version):
                           raise SystemExit(f"Check {name} dependency {dep['name']} {dep['req']}")
+          search_ver = tomllib.loads(pathlib.Path("tools/search/Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
+          if search_ver != version:
+              raise SystemExit(f"tools/search workspace version {search_ver} does not match {version}")
+          subprocess.run(
+              ["python", "scripts/package_unity_editor.py", "--check", "tools/unity-editor", version],
+              check=True,
+          )
 
   test:
     runs-on: ubuntu-24.04
@@ -63,6 +70,11 @@ jobs:
           cargo nextest run -p unity-asset --all-features --locked
           cargo nextest run -p unity-asset-cli --all-features --locked
       - run: python scripts/verify_workspace_packages.py
+      - name: Test search workspace
+        run: |
+          cargo fmt --manifest-path tools/search/Cargo.toml --all -- --check
+          cargo clippy --manifest-path tools/search/Cargo.toml --workspace --all-targets --locked -- -D warnings
+          cargo nextest run --manifest-path tools/search/Cargo.toml --workspace --locked
 
   dist:
     name: Build release binaries (cargo-dist)
@@ -106,10 +118,13 @@ jobs:
         shell: bash
         env:
           DIST_TARGETS: ${{ matrix.targets }}
+          CC_x86_64_unknown_linux_musl: musl-gcc
         run: |
           IFS=',' read -ra TARGETS <<< "$DIST_TARGETS"
           for target in "${TARGETS[@]}"; do
             cargo dist build --artifacts=local --tag "$GITHUB_REF_NAME" --target "$target"
+            cargo build --manifest-path tools/search/Cargo.toml --release --locked --target "$target" -p unity-asset-search-cli -p unity-asset-search-daemon
+            python scripts/package_search_binaries.py "$target" "tools/search/target/$target/release" "target/distrib"
           done
 
       - name: Upload dist artifacts
@@ -139,8 +154,16 @@ jobs:
           pattern: dist-*
           path: dist-artifacts
           merge-multiple: false
+      - name: Package Unity Editor UPM tarball
+        shell: bash
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          python scripts/package_unity_editor.py tools/unity-editor dist-artifacts/dist-unity-editor "$version"
       - name: Verify archives and assemble release bundle
-        run: python scripts/assemble_release_assets.py dist-artifacts release-bundle
+        shell: bash
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          python scripts/assemble_release_assets.py dist-artifacts release-bundle --with-search --unity-package-version "$version"
       - uses: actions/attest-build-provenance@v2
         with:
           subject-path: release-bundle/*

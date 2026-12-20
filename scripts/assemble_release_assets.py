@@ -1,22 +1,29 @@
 #!/usr/bin/env python3
-"""Verify cargo-dist archives and assemble the files for a GitHub Release."""
+"""Verify release archives and assemble the files for a GitHub Release."""
 
+import argparse
 import hashlib
 import re
 import shutil
-import sys
 from pathlib import Path
 
 
-ARCHIVES = (
+CLI_ARCHIVES = (
     "unity-asset-cli-aarch64-apple-darwin.tar.xz",
     "unity-asset-cli-x86_64-apple-darwin.tar.xz",
     "unity-asset-cli-x86_64-pc-windows-msvc.zip",
     "unity-asset-cli-x86_64-unknown-linux-musl.tar.xz",
 )
 
+SEARCH_ARCHIVES = (
+    "unity-asset-search-aarch64-apple-darwin.tar.xz",
+    "unity-asset-search-x86_64-apple-darwin.tar.xz",
+    "unity-asset-search-x86_64-pc-windows-msvc.zip",
+    "unity-asset-search-x86_64-unknown-linux-musl.tar.xz",
+)
 
-def sha256_file(path):
+
+def sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as source:
         for chunk in iter(lambda: source.read(1024 * 1024), b""):
@@ -24,8 +31,24 @@ def sha256_file(path):
     return digest.hexdigest()
 
 
-def assemble(downloads, output):
-    expected = set(ARCHIVES) | {f"{archive}.sha256" for archive in ARCHIVES}
+def expected_archives(with_search: bool, unity_package_version: str | None) -> tuple[str, ...]:
+    archives = list(CLI_ARCHIVES)
+    if with_search:
+        archives.extend(SEARCH_ARCHIVES)
+    if unity_package_version:
+        archives.append(f"com.latias94.unity-asset-search-{unity_package_version}.tgz")
+    return tuple(archives)
+
+
+def assemble(
+    downloads: Path,
+    output: Path,
+    *,
+    with_search: bool = False,
+    unity_package_version: str | None = None,
+) -> None:
+    archives = expected_archives(with_search, unity_package_version)
+    expected = set(archives) | {f"{archive}.sha256" for archive in archives}
     assets = {}
     for entry in downloads.glob("dist-*/*"):
         name = entry.name
@@ -38,7 +61,7 @@ def assemble(downloads, output):
         raise ValueError(f"missing dist artifacts: {', '.join(sorted(missing))}")
 
     checksums = []
-    for name in sorted(ARCHIVES):
+    for name in sorted(archives):
         sidecar = assets[f"{name}.sha256"]
         match = re.fullmatch(
             rf"([0-9a-fA-F]{{64}}) [ *]{re.escape(name)}(?:\r?\n){{0,2}}",
@@ -56,10 +79,23 @@ def assemble(downloads, output):
         dest.writelines(checksums)
 
 
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("downloads", type=Path)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--with-search", action="store_true")
+    parser.add_argument("--unity-package-version", default=None)
+    return parser.parse_args()
+
+
 if __name__ == "__main__":
-    if len(sys.argv) != 3:
-        raise SystemExit("usage: assemble_release_assets.py DOWNLOADS OUTPUT")
+    args = parse_args()
     try:
-        assemble(Path(sys.argv[1]), Path(sys.argv[2]))
+        assemble(
+            args.downloads,
+            args.output,
+            with_search=args.with_search,
+            unity_package_version=args.unity_package_version,
+        )
     except (OSError, ValueError) as error:
         raise SystemExit(f"Release asset verification failed: {error}") from None

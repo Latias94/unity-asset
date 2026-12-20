@@ -102,6 +102,8 @@ jobs:
       - run: cargo fmt --manifest-path tools/search/Cargo.toml --all -- --check
       - run: cargo clippy --manifest-path tools/search/Cargo.toml --workspace --all-targets --locked -- -D warnings
       - run: cargo nextest run --manifest-path tools/search/Cargo.toml --workspace --locked
+      - name: Validate Unity Editor UPM package
+        run: python scripts/package_unity_editor.py --check tools/unity-editor
 
   security:
     runs-on: ubuntu-latest

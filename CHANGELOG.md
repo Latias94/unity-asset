@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Search & Indexing (`tools/search`)
+- Parallelized project discovery (`ignore::WalkBuilder::build_parallel`), script symbol extraction, and chunked document preparation across a bounded Rayon pool, cutting full reindex time by ~8.9x and directory scans by ~35x on large Unity repositories while keeping `IndexState` and Tantivy writes strictly deterministic.
+- Eliminated duplicate `File::open` calls during YAML/text extraction, added a 512-byte `.meta` GUID prefix reader with full-read fallback, and skipped unnecessary content opens for known non-Unity binary media formats.
+- Extended the daemon HTTP v1 API with `POST /v1/shutdown`, path-based `GET /v1/references?path=...`, target-resolved `direction=outgoing` references (`target_file_id` + `direction` response metadata), and a token-free per-user endpoint registry (`endpoints.v1.json`) for zero-flag cross-drive index discovery.
+- Redesigned the CLI executable as `unity-asset-search` (`compact` / `json` / `paths` output, upward Unity project-root auto-discovery, `search` aliases & multi-word queries, `refs <GUID|path|path#file_id>` with `--dir` / `--cursor` / `--all`, `reindex --no-wait`, and detached `daemon ensure|start|stop|status`).
+- Added a reusable Agent Skill (`tools/search/skills/unity-asset-search/SKILL.md`) for AI coding agents.
+
+### Unity Editor Package (`tools/unity-editor`)
+- Added an Editor-only Unity Package Manager client (`com.latias94.unity-asset-search`, Unity 2021.3+, zero runtime footprint, zero native DLLs) with quick search (`Ctrl+Shift+K`), incoming/outgoing reference inspection (including Sprite sub-asset `fileID`s), Prefab/Scene hierarchy jump-to-node, and Project Settings daemon management.
+
+### Dependencies & Releases
+- Upgraded root SDK dependencies across major versions: `brotli` 9, `lz4_flex` 0.14, `object` 0.41, and `symphonia` 0.6 (zero-copy stream probing and direct interleaved sample decoding), plus lockfile refreshes.
+- Upgraded `tools/search` dependencies across major versions: `tantivy` 0.27 (`tantivy-v5` / `refs-tantivy-v3` stores), `reqwest` 0.13 (rustls), `notify` 9, `rand` 0.10, and `tower-http` 0.7.
+- Extended the Release workflow to build and attest four-platform `unity-asset-search` binary archives and the reproducible `com.latias94.unity-asset-search-<version>.tgz` UPM tarball alongside `unity-asset-cli`, and removed obsolete legacy scripts and superseded design docs.
+
 ## [0.3.0] - 2026-12-19
 
 ### Architecture

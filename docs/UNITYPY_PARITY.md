@@ -1,4 +1,4 @@
-# UnityPy workflow coverage in v0.4
+# UnityPy workflow coverage
 
 This table describes the Rust SDK and CLI behavior for common UnityPy workflows. Format versions refer to on-disk headers. A Unity editor version such as `2018.4.4f1` is a separate field used for schema and codec selection.
 

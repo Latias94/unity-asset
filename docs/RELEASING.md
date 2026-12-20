@@ -2,7 +2,7 @@
 
 ## Prepare the release
 
-1. Update `workspace.package.version` and the version requirements for local dependencies. Refresh the root `Cargo.lock`. The six release crates inherit the workspace version.
+1. Update `workspace.package.version` (and local dependency requirements) in root `Cargo.toml`, `tools/search/Cargo.toml`, and `tools/unity-editor/package.json`. Refresh `Cargo.lock` and `tools/search/Cargo.lock`. The six published Rust crates inherit the root workspace version.
 2. Update `CHANGELOG.md` with a dated entry for the version, and check format claims against the [UnityPy workflow coverage](UNITYPY_PARITY.md).
 3. In GitHub, create a protected `crates-io-production` environment with required reviewers and restrict deployments to release tags. In crates.io, configure a GitHub Trusted Publisher for each of the six crates: select this repository, `release.yml`, and the `crates-io-production` environment. The workflow obtains a short-lived token from `rust-lang/crates-io-auth-action@v1` via OIDC; it needs no long-lived registry token secret.
 4. Merge a green revision, then push the matching version tag (for example, `v0.3.0`) to start [Release](../.github/workflows/release.yml).
@@ -25,8 +25,8 @@ The package verifier checks all six `.crate` archives for required resources and
 
 ## Tag workflow
 
-1. Validate the tag against the package versions and local dependency requirements. Run the preflight and build the CLI for Linux x86-64 musl, Windows x86-64 MSVC, and both macOS architectures using the SHA-256-verified cargo-dist installer.
-2. Verify each archive against its cargo-dist checksum, generate `SHA256SUMS`, and attest build provenance for the verified bundle. Tests and attestation must pass before registry publication starts.
+1. Validate the tag against root crate versions, `tools/search/Cargo.toml`, `tools/unity-editor/package.json`, and local dependency requirements. Run SDK and search test suites, then build both `unity-asset-cli` (via SHA-256-verified `cargo-dist`) and `unity-asset-search` + `unity-asset-search-daemon` archives for Linux x86-64 musl, Windows x86-64 MSVC, and both macOS architectures.
+2. Package `tools/unity-editor` into a reproducible UPM tarball (`com.latias94.unity-asset-search-<version>.tgz`), verify all 9 archives against their `.sha256` sidecars, generate a unified `SHA256SUMS`, and attest build provenance for the verified bundle before registry publication starts.
 3. In `crates-io-production`, publish `unity-asset-core`, `unity-asset-yaml`, `unity-asset-binary`, `unity-asset-decode`, `unity-asset`, and `unity-asset-cli`, in that order. After each of the first five publishes, wait for the exact version to appear in the sparse index before proceeding.
 4. Create the GitHub Release from the tag's changelog entry and the verified bundle. Check the released CLI version and six registry entries. Use `sha256sum --check SHA256SUMS` to check the archives and `gh attestation verify <archive> --repo Latias94/unity-asset` to verify provenance.
 
