@@ -2421,6 +2421,7 @@ dependencies = [
  "anyhow",
  "arc-swap",
  "ignore",
+ "rayon",
  "regex",
  "serde",
  "serde_json",

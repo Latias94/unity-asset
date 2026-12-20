@@ -18,6 +18,7 @@ serde_json.workspace = true
 regex.workspace = true
 tantivy.workspace = true
 ignore.workspace = true
+rayon.workspace = true
 unity-asset-search-core = { path = "../unity-asset-search-core", version = "0.3.0" }
 unity-asset-core = { path = "../../../../crates/unity-asset-core", version = "0.3.0" }
 unity-asset-yaml = { path = "../../../../crates/unity-asset-yaml", version = "0.3.0" }

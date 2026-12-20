@@ -1,11 +1,14 @@
 use crate::{IndexPaths, IndexProgressState, SearchIndexOptions};
 use anyhow::Result;
-use ignore::WalkBuilder;
+use ignore::{WalkBuilder, WalkState};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs,
+    io::Read,
     path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
 };
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct Fingerprint {
@@ -143,24 +146,29 @@ fn meta_path_for_asset(path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-fn fingerprint_for_path(path: &Path) -> Result<Fingerprint> {
-    fn parts(meta: fs::Metadata) -> (u64, u64) {
-        let mtime_ns = meta
-            .modified()
-            .unwrap_or(std::time::UNIX_EPOCH)
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos()
-            .try_into()
-            .unwrap_or(u64::MAX);
-        (meta.len(), mtime_ns)
+fn metadata_parts(meta: &fs::Metadata) -> (u64, u64) {
+    let mtime_ns = meta
+        .modified()
+        .unwrap_or(std::time::UNIX_EPOCH)
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos()
+        .try_into()
+        .unwrap_or(u64::MAX);
+    (meta.len(), mtime_ns)
+}
+
+fn meta_fingerprint_for_asset(path: &Path) -> Result<(u64, u64)> {
+    match fs::metadata(meta_path_for_asset(path)) {
+        Ok(meta) => Ok(metadata_parts(&meta)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((0, 0)),
+        Err(e) => Err(e.into()),
     }
-    let (size, mtime_ns) = parts(fs::metadata(path)?);
-    let (meta_size, meta_mtime_ns) = match fs::metadata(meta_path_for_asset(path)) {
-        Ok(meta) => parts(meta),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (0, 0),
-        Err(e) => return Err(e.into()),
-    };
+}
+
+fn fingerprint_for_path(path: &Path) -> Result<Fingerprint> {
+    let (size, mtime_ns) = metadata_parts(&fs::metadata(path)?);
+    let (meta_size, meta_mtime_ns) = meta_fingerprint_for_asset(path)?;
     Ok(Fingerprint {
         size,
         mtime_ns,
@@ -169,8 +177,7 @@ fn fingerprint_for_path(path: &Path) -> Result<Fingerprint> {
     })
 }
 
-pub(crate) fn guid(path: &Path) -> Option<String> {
-    let text = fs::read_to_string(meta_path_for_asset(path)).ok()?;
+fn parse_guid_from_text(text: &str) -> Option<String> {
     text.trim_start_matches('\u{feff}')
         .lines()
         .find_map(|line| {
@@ -179,6 +186,30 @@ pub(crate) fn guid(path: &Path) -> Option<String> {
                 .ok()
                 .map(|id| id.to_hex())
         })
+}
+
+pub(crate) fn guid(path: &Path) -> Option<String> {
+    let meta_path = meta_path_for_asset(path);
+    let mut file = fs::File::open(&meta_path).ok()?;
+    let mut head = [0u8; 512];
+    let mut filled = 0;
+    while filled < head.len() {
+        let n = file.read(&mut head[filled..]).ok()?;
+        if n == 0 {
+            break;
+        }
+        filled += n;
+    }
+    if let Some(id) = parse_guid_from_text(&String::from_utf8_lossy(&head[..filled])) {
+        return Some(id);
+    }
+    if filled < head.len() {
+        return None;
+    }
+    let mut rest = Vec::with_capacity(1024);
+    rest.extend_from_slice(&head[..filled]);
+    file.read_to_end(&mut rest).ok()?;
+    parse_guid_from_text(&String::from_utf8_lossy(&rest))
 }
 
 /// Empty relative paths are valid subtree roots (including --scan-all).
@@ -220,14 +251,48 @@ pub(crate) fn file_at(paths: &IndexPaths, rel: &str) -> Result<ScannedFile> {
     })
 }
 
+pub(crate) fn worker_threads() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(1, 8)
+}
+
+fn index_pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(worker_threads())
+            .thread_name(|idx| format!("unity-search-idx-{idx}"))
+            .build()
+            .ok()
+    })
+    .as_ref()
+}
+
+pub(crate) fn run_in_pool<T: Send>(work: impl FnOnce() -> T + Send) -> T {
+    match index_pool() {
+        Some(pool) => pool.install(work),
+        None => work(),
+    }
+}
+
 pub(crate) fn discover(
     paths: &IndexPaths,
     options: SearchIndexOptions,
     scope: &BTreeSet<PathBuf>,
     progress: &IndexProgressState,
 ) -> Result<BTreeMap<String, ScannedFile>> {
+    struct RawEntry {
+        rel_path: String,
+        abs_path: PathBuf,
+        size: u64,
+        mtime_ns: u64,
+    }
+
     let mut builder = WalkBuilder::new(&paths.project_root);
     configure_walk_builder_ignore(&mut builder, options);
+    builder.threads(worker_threads());
     let ancestors: BTreeSet<_> = scope
         .iter()
         .flat_map(|p| p.ancestors().map(Path::to_owned))
@@ -248,28 +313,151 @@ pub(crate) fn discover(
         let Ok(rel) = path.strip_prefix(&project) else {
             return false;
         };
-        (ancestors.contains(rel) || in_scope(rel, &scope))
+        let in_selected_scope = ancestors.contains(rel)
+            || in_scope(rel, &scope)
+            || (path.extension().is_some_and(|ext| ext == "meta")
+                && in_scope(&rel.with_extension(""), &scope));
+        in_selected_scope
             && roots
                 .iter()
                 .any(|r| path.starts_with(r) || r.starts_with(path))
     });
-    let mut files = BTreeMap::new();
-    for entry in builder.build() {
-        let entry = entry?;
-        let path = entry.path();
-        if !entry.file_type().is_some_and(|t| t.is_file())
-            || should_skip_file(path)
-            || path.extension().is_some_and(|e| e == "meta")
-        {
-            continue;
+
+    struct LocalBatch<'a> {
+        assets: Vec<RawEntry>,
+        metas: Vec<(String, (u64, u64))>,
+        shared_assets: &'a Mutex<Vec<RawEntry>>,
+        shared_metas: &'a Mutex<HashMap<String, (u64, u64)>>,
+    }
+    impl LocalBatch<'_> {
+        fn flush(&mut self) {
+            if !self.assets.is_empty() {
+                self.shared_assets
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .append(&mut self.assets);
+            }
+            if !self.metas.is_empty() {
+                self.shared_metas
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .extend(self.metas.drain(..));
+            }
         }
-        let rel = path
-            .strip_prefix(&paths.project_root)?
+    }
+    impl Drop for LocalBatch<'_> {
+        fn drop(&mut self) {
+            self.flush();
+        }
+    }
+
+    let collected_assets = Mutex::new(Vec::<RawEntry>::new());
+    let collected_metas = Mutex::new(HashMap::<String, (u64, u64)>::new());
+    let first_error = Mutex::new(None::<anyhow::Error>);
+    let project_root = &paths.project_root;
+
+    builder.build_parallel().run(|| {
+        let mut batch = LocalBatch {
+            assets: Vec::new(),
+            metas: Vec::new(),
+            shared_assets: &collected_assets,
+            shared_metas: &collected_metas,
+        };
+        let first_error = &first_error;
+        Box::new(move |entry| {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(err) => {
+                    let mut slot = first_error.lock().unwrap_or_else(|e| e.into_inner());
+                    if slot.is_none() {
+                        *slot = Some(err.into());
+                    }
+                    return WalkState::Quit;
+                }
+            };
+            let path = entry.path();
+            if !entry.file_type().is_some_and(|t| t.is_file()) || should_skip_file(path) {
+                return WalkState::Continue;
+            }
+            let meta = match entry.metadata() {
+                Ok(meta) => meta,
+                Err(err) => {
+                    let mut slot = first_error.lock().unwrap_or_else(|e| e.into_inner());
+                    if slot.is_none() {
+                        *slot = Some(err.into());
+                    }
+                    return WalkState::Quit;
+                }
+            };
+            let Ok(rel_path) = path.strip_prefix(project_root) else {
+                return WalkState::Continue;
+            };
+            let rel = rel_path.to_string_lossy().replace('\\', "/");
+            let (size, mtime_ns) = metadata_parts(&meta);
+            if let Some(asset_rel) = rel.strip_suffix(".meta") {
+                batch.metas.push((asset_rel.to_owned(), (size, mtime_ns)));
+                if batch.metas.len() >= 1024 {
+                    batch.flush();
+                }
+                return WalkState::Continue;
+            }
+            batch.assets.push(RawEntry {
+                rel_path: rel,
+                abs_path: path.to_path_buf(),
+                size,
+                mtime_ns,
+            });
+            progress.inc_processed(1);
+            if batch.assets.len() >= 1024 {
+                batch.flush();
+            }
+            WalkState::Continue
+        })
+    });
+
+    if let Some(err) = first_error.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        return Err(err);
+    }
+
+    let raw_assets = collected_assets
+        .into_inner()
+        .unwrap_or_else(|e| e.into_inner());
+    let meta_map = collected_metas
+        .into_inner()
+        .unwrap_or_else(|e| e.into_inner());
+    let build_file = |entry: RawEntry| -> Result<ScannedFile> {
+        let (meta_size, meta_mtime_ns) = match meta_map.get(&entry.rel_path) {
+            Some(&pair) => pair,
+            None => meta_fingerprint_for_asset(&entry.abs_path)?,
+        };
+        let name = entry
+            .abs_path
+            .file_stem()
+            .unwrap_or_default()
             .to_string_lossy()
-            .replace('\\', "/");
-        let file = file_at(paths, &rel)?;
-        files.insert(rel, file);
-        progress.inc_processed(1);
+            .into_owned();
+        let kind = classify_kind(&entry.abs_path);
+        Ok(ScannedFile {
+            rel_path: entry.rel_path,
+            abs_path: entry.abs_path,
+            fingerprint: Fingerprint {
+                size: entry.size,
+                mtime_ns: entry.mtime_ns,
+                meta_size,
+                meta_mtime_ns,
+            },
+            name,
+            kind,
+        })
+    };
+    let scanned: Result<Vec<ScannedFile>> = if raw_assets.len() <= 64 {
+        raw_assets.into_iter().map(build_file).collect()
+    } else {
+        run_in_pool(|| raw_assets.into_par_iter().map(build_file).collect())
+    };
+    let mut files = BTreeMap::new();
+    for file in scanned? {
+        files.insert(file.rel_path.clone(), file);
     }
     Ok(files)
 }

@@ -5,6 +5,7 @@ use crate::{
     state, unix_ms_now,
 };
 use anyhow::{Context, Result};
+use rayon::prelude::*;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
@@ -13,6 +14,9 @@ use std::{
 };
 use tantivy::{TantivyDocument, Term};
 use unity_asset_search_core::{normalize_for_match, to_terms};
+
+const PARALLEL_MIN_FILES: usize = 16;
+const EXTRACT_CHUNK_SIZE: usize = 256;
 
 /// Return the exclusive writers and wake the queue even if an extractor unwinds.
 struct WriterLease<'a> {
@@ -184,11 +188,30 @@ impl SearchIndex {
                     .delete_term(Term::from_field_text(inner.refs_fields.source_id, path));
             }
         }
-        for file in files.values() {
-            index_file(inner, w, file, &mut next)
-                .with_context(|| format!("index {}", file.rel_path))?;
-            next.files.insert(file.rel_path.clone(), file.fingerprint);
-            progress.inc_processed(1);
+        let ordered_files: Vec<ScannedFile> = files.values().cloned().collect();
+        if ordered_files.len() <= PARALLEL_MIN_FILES {
+            for file in &ordered_files {
+                let prepared = prepare_file(inner, file, &next)
+                    .with_context(|| format!("index {}", file.rel_path))?;
+                apply_prepared(w, file, prepared, &mut next)?;
+                progress.inc_processed(1);
+            }
+        } else {
+            for chunk in ordered_files.chunks(EXTRACT_CHUNK_SIZE) {
+                let prepared_chunk: Result<Vec<PreparedDocument>> = scan::run_in_pool(|| {
+                    chunk
+                        .par_iter()
+                        .map(|file| {
+                            prepare_file(inner, file, &next)
+                                .with_context(|| format!("index {}", file.rel_path))
+                        })
+                        .collect()
+                });
+                for (file, prepared) in chunk.iter().zip(prepared_chunk?) {
+                    apply_prepared(w, file, prepared, &mut next)?;
+                    progress.inc_processed(1);
+                }
+            }
         }
         if full || old.state.generation == 0 || !removed.is_empty() || !files.is_empty() {
             progress.set_phase(4, false, 0);
@@ -234,19 +257,32 @@ fn refresh_scripts(
     // of a rename. Unresolved script references stay in the dependency map.
     next.scripts
         .retain(|_, s| !removed.contains(&s.rel_path) && !files.contains_key(&s.rel_path));
-    for file in files.values().filter(|f| f.kind == "Script") {
-        if let Some(guid) = scan::guid(&file.abs_path) {
-            let source = extract::read_bounded(&file.abs_path, limits.max_field_bytes)?;
-            next.scripts.insert(
-                guid,
-                extract::csharp::script(
-                    file,
-                    &String::from_utf8_lossy(&source),
-                    limits.max_symbols,
-                    limits.max_field_bytes,
-                ),
-            );
+    let script_files: Vec<&ScannedFile> = files.values().filter(|f| f.kind == "Script").collect();
+    let extract_script = |file: &ScannedFile| -> Result<_> {
+        if file.fingerprint.meta_size == 0 {
+            return Ok(None);
         }
+        let Some(guid) = scan::guid(&file.abs_path) else {
+            return Ok(None);
+        };
+        let source = extract::read_bounded(&file.abs_path, limits.max_field_bytes)?;
+        Ok(Some((
+            guid,
+            extract::csharp::script(
+                file,
+                &String::from_utf8_lossy(&source),
+                limits.max_symbols,
+                limits.max_field_bytes,
+            ),
+        )))
+    };
+    let extracted_scripts: Result<Vec<_>> = if script_files.len() <= PARALLEL_MIN_FILES {
+        script_files.iter().map(|f| extract_script(f)).collect()
+    } else {
+        scan::run_in_pool(|| script_files.par_iter().map(|f| extract_script(f)).collect())
+    };
+    for (guid, entry) in extracted_scripts?.into_iter().flatten() {
+        next.scripts.insert(guid, entry);
     }
     for (guid, assets) in &next.dependents {
         if old.scripts.get(guid) == next.scripts.get(guid) {
@@ -261,51 +297,57 @@ fn refresh_scripts(
     Ok(())
 }
 
-fn index_file(
+struct PreparedDocument {
+    main_doc: TantivyDocument,
+    container_docs: Vec<TantivyDocument>,
+    refs_doc: Option<TantivyDocument>,
+    scripts: BTreeSet<String>,
+}
+
+fn prepare_file(
     inner: &IndexHandle,
-    w: &Writers,
     file: &ScannedFile,
-    next: &mut IndexState,
-) -> Result<()> {
+    state_snapshot: &IndexState,
+) -> Result<PreparedDocument> {
     let fields = &inner.fields;
-    let guid = scan::guid(&file.abs_path);
+    let guid = (file.fingerprint.meta_size > 0)
+        .then(|| scan::guid(&file.abs_path))
+        .flatten();
     let mut data = extract::extract(file, guid.as_deref(), inner.options).unwrap_or_default();
-    let mut doc = TantivyDocument::default();
+    let mut main_doc = TantivyDocument::default();
     let name = data.primary_name.as_ref().unwrap_or(&file.name);
-    doc.add_text(fields.id, &file.rel_path);
-    doc.add_text(fields.guid, guid.as_deref().unwrap_or_default());
-    doc.add_text(fields.path, &file.rel_path);
-    doc.add_text(fields.normalized_path, normalize_for_match(&file.rel_path));
-    doc.add_text(fields.path_terms, to_terms(&file.rel_path));
-    doc.add_text(fields.name, name);
-    doc.add_text(fields.name_terms, to_terms(name));
-    doc.add_text(fields.kind, &file.kind);
-    doc.add_text(fields.kind_terms, to_terms(&file.kind));
+    main_doc.add_text(fields.id, &file.rel_path);
+    main_doc.add_text(fields.guid, guid.as_deref().unwrap_or_default());
+    main_doc.add_text(fields.path, &file.rel_path);
+    main_doc.add_text(fields.normalized_path, normalize_for_match(&file.rel_path));
+    main_doc.add_text(fields.path_terms, to_terms(&file.rel_path));
+    main_doc.add_text(fields.name, name);
+    main_doc.add_text(fields.name_terms, to_terms(name));
+    main_doc.add_text(fields.kind, &file.kind);
+    main_doc.add_text(fields.kind_terms, to_terms(&file.kind));
     for path in data.hierarchy {
-        doc.add_text(fields.hierarchy, &path);
+        main_doc.add_text(fields.hierarchy, &path);
         data.content.push(path);
     }
     let mut symbols = data.symbols.clone();
-    for script in data.scripts {
-        if let Some(entry) = next.scripts.get(&script) {
+    for script in &data.scripts {
+        if let Some(entry) = state_snapshot.scripts.get(script) {
             data.content.push(entry.terms.clone());
             symbols.extend(entry.symbols.iter().cloned());
         }
-        next.dependents
-            .entry(script)
-            .or_default()
-            .insert(file.rel_path.clone());
     }
     for symbol in symbols {
-        doc.add_text(fields.symbols, symbol);
+        main_doc.add_text(fields.symbols, symbol);
     }
-    doc.add_text(fields.content_terms, to_terms(&data.content.join(" ")));
-    w.writer.add_document(doc)?;
-    for path in data.containers {
-        w.writer
-            .add_document(build_bundle_container_doc(fields, &file.rel_path, &path))?;
-    }
-    if !data.refs.is_empty() {
+    main_doc.add_text(fields.content_terms, to_terms(&data.content.join(" ")));
+    let container_docs = data
+        .containers
+        .into_iter()
+        .map(|path| build_bundle_container_doc(fields, &file.rel_path, &path))
+        .collect();
+    let refs_doc = if data.refs.is_empty() {
+        None
+    } else {
         let fields = &inner.refs_fields;
         let mut doc = TantivyDocument::default();
         doc.add_text(fields.source_id, &file.rel_path);
@@ -319,8 +361,36 @@ fn index_file(
             doc.add_text(fields.ref_guid_fileid, format!("{}:{}", item.guid, item.id));
             doc.add_text(fields.occurrences, serde_json::to_string(&item)?);
         }
-        w.refs_writer.add_document(doc)?;
+        Some(doc)
+    };
+    Ok(PreparedDocument {
+        main_doc,
+        container_docs,
+        refs_doc,
+        scripts: data.scripts,
+    })
+}
+
+fn apply_prepared(
+    w: &Writers,
+    file: &ScannedFile,
+    prepared: PreparedDocument,
+    next: &mut IndexState,
+) -> Result<()> {
+    for script in prepared.scripts {
+        next.dependents
+            .entry(script)
+            .or_default()
+            .insert(file.rel_path.clone());
     }
+    w.writer.add_document(prepared.main_doc)?;
+    for container_doc in prepared.container_docs {
+        w.writer.add_document(container_doc)?;
+    }
+    if let Some(refs_doc) = prepared.refs_doc {
+        w.refs_writer.add_document(refs_doc)?;
+    }
+    next.files.insert(file.rel_path.clone(), file.fingerprint);
     Ok(())
 }
 

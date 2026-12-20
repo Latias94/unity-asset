@@ -31,31 +31,94 @@ pub(crate) struct Extracted {
 
 const MAX_YAML_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
+fn is_non_unity_binary_extension(ext: &str) -> bool {
+    matches!(
+        ext,
+        "png"
+            | "jpg"
+            | "jpeg"
+            | "tga"
+            | "psd"
+            | "gif"
+            | "bmp"
+            | "webp"
+            | "ico"
+            | "tif"
+            | "tiff"
+            | "exr"
+            | "hdr"
+            | "wav"
+            | "mp3"
+            | "ogg"
+            | "aif"
+            | "aiff"
+            | "flac"
+            | "mp4"
+            | "mov"
+            | "avi"
+            | "webm"
+            | "ttf"
+            | "otf"
+            | "woff"
+            | "woff2"
+            | "fbx"
+            | "dll"
+            | "so"
+            | "dylib"
+            | "a"
+            | "pdb"
+            | "exe"
+            | "zip"
+            | "gz"
+            | "7z"
+            | "rar"
+            | "pdf"
+            | "xlsx"
+            | "docx"
+            | "pptx"
+    )
+}
+
 pub(crate) fn extract(
     file: &ScannedFile,
     guid: Option<&str>,
     options: SearchIndexOptions,
 ) -> Result<Extracted> {
     let path = &file.abs_path;
-    let mut prefix = [0; 256];
-    let n = fs::File::open(path)?.read(&mut prefix)?;
-    let prefix = &prefix[..n];
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if file.fingerprint.size == 0 || is_non_unity_binary_extension(&ext) {
+        return Ok(Extracted::default());
+    }
+    let mut reader = fs::File::open(path)?;
+    let mut prefix = [0u8; 256];
+    let mut filled = 0;
+    while filled < prefix.len() {
+        let n = reader.read(&mut prefix[filled..])?;
+        if n == 0 {
+            break;
+        }
+        filled += n;
+    }
+    let prefix = &prefix[..filled];
     let start = String::from_utf8_lossy(prefix);
     let start = start.trim_start_matches('\u{feff}').trim_start();
     if start.starts_with("%YAML") || start.starts_with("--- !u!") || start.starts_with("%TAG !u!") {
         if file.fingerprint.size > MAX_YAML_FILE_BYTES {
             return Ok(Extracted::default());
         }
-        let source = String::from_utf8_lossy(&fs::read(path)?).into_owned();
+        let mut bytes = Vec::with_capacity(file.fingerprint.size as usize);
+        bytes.extend_from_slice(prefix);
+        reader.read_to_end(&mut bytes)?;
+        let source = String::from_utf8_lossy(&bytes);
         return yaml::scan(&source, guid, options.extraction_limits);
     }
     let mut data = Extracted::default();
     if matches!(
-        path.extension()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_ascii_lowercase()
-            .as_str(),
+        ext.as_str(),
         "cs" | "shader"
             | "cginc"
             | "hlsl"
@@ -70,26 +133,25 @@ pub(crate) fn extract(
             | "yaml"
             | "yml"
     ) {
-        let source = String::from_utf8_lossy(&read_bounded(
-            path,
-            options.extraction_limits.max_field_bytes,
-        )?)
-        .into_owned();
-        data.content.push(bounded_string(
-            &source,
-            options.extraction_limits.max_field_bytes,
-        ));
-        if path
-            .extension()
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("cs"))
-        {
+        let limit = options.extraction_limits.max_field_bytes;
+        let head_len = prefix.len().min(limit);
+        let mut bytes = Vec::with_capacity((file.fingerprint.size as usize).min(limit));
+        bytes.extend_from_slice(&prefix[..head_len]);
+        let remaining = limit.saturating_sub(head_len);
+        if remaining > 0 {
+            reader.take(remaining as u64).read_to_end(&mut bytes)?;
+        }
+        let source = String::from_utf8_lossy(&bytes);
+        data.content.push(bounded_string(&source, limit));
+        if ext == "cs" {
             data.symbols.extend(csharp::symbols(
                 &source,
                 options.extraction_limits.max_symbols,
-                options.extraction_limits.max_field_bytes,
+                limit,
             ));
         }
     } else {
+        drop(reader);
         use unity_asset_binary::{UnityFileKind, sniff_unity_file_kind_prefix};
         // The SDK's fast prefix sniff checks only the version word for a
         // SerializedFile. Unrelated binary resources can carry the same word.

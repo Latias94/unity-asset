@@ -1186,3 +1186,118 @@ fn extraction_depth_bounds_hierarchy_and_reference_contexts() {
         );
     }
 }
+
+#[test]
+fn meta_guid_reader_falls_back_past_512_byte_prefix() {
+    let temp = tempfile::tempdir().unwrap();
+    let asset_far = temp.path().join("Far.prefab");
+    let far_guid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    fs::write(&asset_far, "").unwrap();
+    fs::write(
+        temp.path().join("Far.prefab.meta"),
+        format!(
+            "fileFormatVersion: 2\n# {}\nguid: {far_guid}\n",
+            "x".repeat(640)
+        ),
+    )
+    .unwrap();
+    assert_eq!(scan::guid(&asset_far).as_deref(), Some(far_guid));
+
+    let asset_boundary = temp.path().join("Boundary.prefab");
+    let boundary_guid = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let pad = "y".repeat(496);
+    fs::write(&asset_boundary, "").unwrap();
+    fs::write(
+        temp.path().join("Boundary.prefab.meta"),
+        format!("# {pad}\nguid: {boundary_guid}\n"),
+    )
+    .unwrap();
+    assert_eq!(scan::guid(&asset_boundary).as_deref(), Some(boundary_guid));
+}
+
+#[test]
+fn parallel_batch_reindex_produces_deterministic_docs_scripts_and_refs() {
+    let (_temp, paths, index) = project();
+    let assets = paths.project_root.join("Assets");
+    fs::create_dir_all(assets.join("Scripts")).unwrap();
+    fs::create_dir_all(assets.join("Prefabs")).unwrap();
+    fs::create_dir_all(assets.join("Textures")).unwrap();
+
+    for i in 0..24usize {
+        let script_guid = format!("aa{:030}", 1000 + i);
+        let prefab_guid = format!("bb{:030}", 2000 + i);
+        let tex_guid = format!("cc{:030}", 3000 + i);
+        fs::write(
+            assets.join(format!("Scripts/Widget{i:02}.cs")),
+            format!("namespace Demo.Widgets; public class WidgetBehavior{i:02} {{}}"),
+        )
+        .unwrap();
+        fs::write(
+            assets.join(format!("Scripts/Widget{i:02}.cs.meta")),
+            format!("fileFormatVersion: 2\nguid: {script_guid}\n"),
+        )
+        .unwrap();
+        fs::write(
+            assets.join(format!("Prefabs/Panel{i:02}.prefab")),
+            format!(
+                "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!1 &1\nGameObject:\n  m_Name: SharedPanel\n--- !u!114 &2\nMonoBehaviour:\n  m_GameObject: {{fileID: 1}}\n  m_Script: {{fileID: 11500000, guid: {script_guid}, type: 3}}\n  icon: {{fileID: 21300000, guid: {tex_guid}, type: 3}}\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            assets.join(format!("Prefabs/Panel{i:02}.prefab.meta")),
+            format!("fileFormatVersion: 2\nguid: {prefab_guid}\n"),
+        )
+        .unwrap();
+        fs::write(
+            assets.join(format!("Textures/Icon{i:02}.png")),
+            [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a],
+        )
+        .unwrap();
+        fs::write(
+            assets.join(format!("Textures/Icon{i:02}.png.meta")),
+            format!("fileFormatVersion: 2\nguid: {tex_guid}\n"),
+        )
+        .unwrap();
+    }
+
+    index.reindex_full(&paths).unwrap();
+    let status = index.status().unwrap();
+    assert_eq!(status.indexed_files, 72);
+    assert_eq!(status.indexed_docs, 72);
+    assert_eq!(status.indexed_scripts, 24);
+    assert_eq!(status.indexed_ref_sources, 24);
+
+    let panels = index.search("t:Prefab SharedPanel", 50).unwrap();
+    assert_eq!(panels.total_hits, 24);
+    let panel_paths: Vec<_> = panels.hits.iter().map(|h| h.path.as_str()).collect();
+    let mut sorted = panel_paths.clone();
+    sorted.sort();
+    assert_eq!(panel_paths, sorted);
+
+    let by_script = index.search("t:Prefab WidgetBehavior17", 10).unwrap();
+    assert_eq!(by_script.total_hits, 1);
+    assert_eq!(by_script.hits[0].path, "Assets/Prefabs/Panel17.prefab");
+
+    let tex_guid = format!("cc{:030}", 3000 + 17);
+    let tex_hit = index.search("t:Texture Icon17", 10).unwrap();
+    assert_eq!(tex_hit.total_hits, 1);
+    assert_eq!(tex_hit.hits[0].guid.as_deref(), Some(tex_guid.as_str()));
+
+    let refs = index.references(&tex_guid, None, 10).unwrap();
+    assert_eq!(refs.total_hits, 1);
+    assert_eq!(refs.hits[0].source_path, "Assets/Prefabs/Panel17.prefab");
+
+    // Repeated full parallel rebuild must yield the exact same ordered results.
+    index.reindex_full(&paths).unwrap();
+    let panels_again = index.search("t:Prefab SharedPanel", 50).unwrap();
+    let panel_paths_again: Vec<_> = panels_again.hits.iter().map(|h| h.path.as_str()).collect();
+    assert_eq!(panel_paths_again, panel_paths);
+
+    // No-op incremental reconcile must keep everything stable with zero rewrites.
+    index.reindex(&paths).unwrap();
+    let inc = index.status().unwrap();
+    assert_eq!(inc.indexed_files, 72);
+    assert_eq!(inc.updated_docs, Some(0));
+    assert_eq!(inc.removed_docs, Some(0));
+}
