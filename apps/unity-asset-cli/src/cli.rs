@@ -340,7 +340,7 @@ pub enum SkillCommand {
         target: SkillTarget,
         /// Install into the current directory instead of the user's home directory.
         #[arg(long)]
-        project: bool,
+        local: bool,
         /// Override the parent skills directory directly.
         #[arg(long, value_name = "DIR")]
         dir: Option<PathBuf>,

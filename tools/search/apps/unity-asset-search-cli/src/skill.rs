@@ -44,7 +44,7 @@ pub enum SkillCommand {
         target: SkillTarget,
         /// Install into the current Unity project instead of the user's home directory.
         #[arg(long)]
-        project: bool,
+        local: bool,
         /// Override the parent skills directory directly.
         #[arg(long, value_name = "DIR")]
         dir: Option<PathBuf>,
@@ -61,14 +61,10 @@ pub enum SkillOutcome {
 pub fn run(args: &super::Args, skill: &SkillArgs) -> Result<SkillOutcome> {
     match &skill.command {
         SkillCommand::Print => Ok(SkillOutcome::Printed(SKILL_MD)),
-        SkillCommand::Install {
-            target,
-            project,
-            dir,
-        } => {
+        SkillCommand::Install { target, local, dir } => {
             let base = if let Some(explicit) = dir {
                 explicit.clone()
-            } else if *project {
+            } else if *local {
                 args.project_root()?.join(target.rel_dir())
             } else {
                 home_dir()
@@ -134,5 +130,25 @@ mod tests {
         fs::write(&dest, "outdated").unwrap();
         assert_eq!(install_to(&dest).unwrap(), "updated");
         assert_eq!(fs::read_to_string(&dest).unwrap(), SKILL_MD);
+    }
+
+    #[test]
+    fn clap_parses_skill_install_alongside_global_project_flag() {
+        use clap::Parser;
+        let parsed = super::super::Args::try_parse_from([
+            "unity-asset-search",
+            "-p",
+            ".",
+            "skill",
+            "install",
+            "--local",
+            "--target",
+            "claude",
+        ])
+        .unwrap();
+        assert!(matches!(parsed.cmd, super::super::Cmd::Skill(_)));
+        let parsed_default =
+            super::super::Args::try_parse_from(["unity-asset-search", "skill", "install"]).unwrap();
+        assert!(matches!(parsed_default.cmd, super::super::Cmd::Skill(_)));
     }
 }

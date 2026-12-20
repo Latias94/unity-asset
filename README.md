@@ -49,7 +49,7 @@ unity-asset-search refs Assets/UI/ShopPanel.prefab -d outgoing --all
 ```
 
 - **Prebuilt binaries**: Download `unity-asset-search-<target>.{zip,tar.xz}` from [GitHub Releases](https://github.com/Latias94/unity-asset/releases) or build from source (`cargo build --manifest-path tools/search/Cargo.toml --release --locked`).
-- **AI Agent Skills**: Install both skills (`unity-asset` and `unity-asset-search`) online via `npx skills add Latias94/unity-asset`, or offline straight from the binaries via `unity-asset-search skill install` and `unity-asset skill install` (supports `--target agents|claude|codex`, `--project`, and `--dir`). Skill definitions live under [skills/](skills/).
+- **AI Agent Skills**: Install both skills (`unity-asset` and `unity-asset-search`) online via `npx skills add Latias94/unity-asset`, or offline straight from the binaries via `unity-asset-search skill install` and `unity-asset skill install` (supports `--target agents|claude|codex`, `--local`, and `--dir`). Skill definitions live under [skills/](skills/).
 - **Unity Editor UPM Package**: Add via Unity Package Manager **Git URL** (`https://github.com/Latias94/unity-asset.git?path=tools/unity-editor`) or download `com.latias94.unity-asset-search-<version>.tgz` from [GitHub Releases](https://github.com/Latias94/unity-asset/releases) and use **Add package from tarball...**. See [tools/unity-editor/README.md](tools/unity-editor/README.md).
 
 ## Edit YAML

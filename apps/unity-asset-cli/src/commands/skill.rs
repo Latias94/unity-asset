@@ -12,12 +12,8 @@ const SKILL_MD: &str = include_str!("../../SKILL.md");
 pub fn run(args: SkillArgs) -> Result<()> {
     match args.command {
         SkillCommand::Print => write_stdout(SKILL_MD.as_bytes()),
-        SkillCommand::Install {
-            target,
-            project,
-            dir,
-        } => {
-            let dest = resolve_destination(target, project, dir.as_deref())?;
+        SkillCommand::Install { target, local, dir } => {
+            let dest = resolve_destination(target, local, dir.as_deref())?;
             let status = install_to(&dest)?;
             write_stdout(format!("{status} {SKILL_NAME} -> {}\n", dest.display()))
         }
@@ -111,5 +107,23 @@ mod tests {
         fs::write(&dest, "stale").unwrap();
         assert_eq!(install_to(&dest).unwrap(), "updated");
         assert_eq!(fs::read_to_string(&dest).unwrap(), SKILL_MD);
+    }
+
+    #[test]
+    fn clap_parses_skill_install_and_print() {
+        use clap::Parser;
+        assert!(crate::cli::Cli::try_parse_from(["unity-asset", "skill", "install"]).is_ok());
+        assert!(
+            crate::cli::Cli::try_parse_from([
+                "unity-asset",
+                "skill",
+                "install",
+                "--local",
+                "--target",
+                "claude",
+            ])
+            .is_ok()
+        );
+        assert!(crate::cli::Cli::try_parse_from(["unity-asset", "skill", "print"]).is_ok());
     }
 }
