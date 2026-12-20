@@ -7,7 +7,7 @@ use std::{
 };
 
 const SKILL_NAME: &str = "unity-asset-search";
-const SKILL_MD: &str = include_str!("../../../../skills/unity-asset-search/SKILL.md");
+const SKILL_MD: &str = include_str!("../../../../../skills/unity-asset-search/SKILL.md");
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum SkillTarget {
