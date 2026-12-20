@@ -5,13 +5,8 @@ mod ima;
 use crate::{ResourceResolver, Result, StreamingInfo, UnityAssetError as Error, bytes, uint};
 pub use fsb5::{Fsb5, Fsb5Codec, Fsb5Header, Fsb5Subsound, extract_fsb5, inspect_fsb5};
 pub use fsb5_vorbis::extract_fsb5_vorbis_ogg;
-use std::{
-    borrow::Cow,
-    io::{Cursor, ErrorKind},
-};
-use symphonia::core::{
-    audio::SampleBuffer, errors::Error as SymphoniaError, io::MediaSourceStream, probe::Hint,
-};
+use std::{borrow::Cow, io::Cursor};
+use symphonia::core::{formats::probe::Hint, io::MediaSourceStream};
 use unity_asset_core::UnityClass;
 
 /// An individual sample in a multi-subsound bank.
@@ -145,53 +140,43 @@ pub fn decode_audio(data: &[u8], subsound: usize) -> Result<DecodedAudio> {
     }
 }
 fn decode_stream(data: &[u8]) -> Result<DecodedAudio> {
-    let stream = MediaSourceStream::new(Box::new(Cursor::new(data.to_vec())), Default::default());
+    let stream = MediaSourceStream::new(Box::new(Cursor::new(data)), Default::default());
     let err = |e| Error::with_source("decoding audio stream", e);
     let mut format = symphonia::default::get_probe()
-        .format(
-            &Hint::new(),
-            stream,
-            &Default::default(),
-            &Default::default(),
-        )
-        .map_err(err)?
-        .format;
+        .probe(&Hint::new(), stream, Default::default(), Default::default())
+        .map_err(err)?;
     let codecs = symphonia::default::get_codecs();
     let (id, mut decoder) = format
         .tracks()
         .iter()
         .find_map(|track| {
-            codecs
-                .make(&track.codec_params, &Default::default())
-                .ok()
-                .map(|decoder| (track.id, decoder))
+            let params = track.codec_params.as_ref()?.audio()?;
+            let decoder = codecs
+                .make_audio_decoder(params, &Default::default())
+                .ok()?;
+            Some((track.id, decoder))
         })
         .ok_or_else(|| Error::unsupported("no decodable audio track"))?;
     let mut spec = None;
     let mut samples = Vec::new();
-    loop {
-        let packet = match format.next_packet() {
-            Ok(packet) => packet,
-            Err(SymphoniaError::IoError(e)) if e.kind() == ErrorKind::UnexpectedEof => break,
-            Err(e) => return Err(err(e)),
-        };
-        if packet.track_id() != id {
+    while let Some(packet) = format.next_packet().map_err(err)? {
+        if packet.track_id != id {
             continue;
         }
         let decoded = decoder.decode(&packet).map_err(err)?;
-        if *spec.get_or_insert(*decoded.spec()) != *decoded.spec() {
+        if spec.get_or_insert_with(|| decoded.spec().clone()) != decoded.spec() {
             return Err(Error::unsupported("changing audio format"));
         }
-        let mut buffer = SampleBuffer::<f32>::new(decoded.capacity() as u64, *decoded.spec());
-        buffer.copy_interleaved_ref(decoded);
-        samples.extend_from_slice(buffer.samples());
+        let start = samples.len();
+        samples.resize(start + decoded.samples_interleaved(), 0.0);
+        decoded.copy_to_slice_interleaved(&mut samples[start..]);
     }
     let spec = spec
         .filter(|_| !samples.is_empty())
         .ok_or_else(|| Error::invalid_data("no decoded audio frames"))?;
     Ok(DecodedAudio {
-        sample_rate: spec.rate,
-        channels: spec.channels.count() as u16,
+        sample_rate: spec.rate(),
+        channels: spec.channels().count() as u16,
         samples,
     })
 }
