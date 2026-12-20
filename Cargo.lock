@@ -1174,7 +1174,7 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
 name = "unity-asset"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "ignore",
  "indexmap",
@@ -1191,7 +1191,7 @@ dependencies = [
 
 [[package]]
 name = "unity-asset-binary"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aes",
  "anyhow",
@@ -1212,7 +1212,7 @@ dependencies = [
 
 [[package]]
 name = "unity-asset-cli"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1232,7 +1232,7 @@ dependencies = [
 
 [[package]]
 name = "unity-asset-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "indexmap",
  "serde",
@@ -1243,7 +1243,7 @@ dependencies = [
 
 [[package]]
 name = "unity-asset-decode"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "flate2",
  "hex",
@@ -1261,7 +1261,7 @@ dependencies = [
 
 [[package]]
 name = "unity-asset-yaml"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "granit-parser",
  "indexmap",

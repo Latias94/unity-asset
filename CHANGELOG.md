@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-20
+
 ### Search & Indexing (`tools/search`)
 - Parallelized project discovery (`ignore::WalkBuilder::build_parallel`), script symbol extraction, and chunked document preparation across a bounded Rayon pool, cutting full reindex time by ~8.9x and directory scans by ~35x on large Unity repositories while keeping `IndexState` and Tantivy writes strictly deterministic.
 - Eliminated duplicate `File::open` calls during YAML/text extraction, added a 512-byte `.meta` GUID prefix reader with full-read fallback, and skipped unnecessary content opens for known non-Unity binary media formats.
@@ -20,7 +22,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Dependencies & Releases
 - Upgraded root SDK dependencies across major versions: `brotli` 9, `lz4_flex` 0.14, `object` 0.41, and `symphonia` 0.6 (zero-copy stream probing and direct interleaved sample decoding), plus lockfile refreshes.
 - Upgraded `tools/search` dependencies across major versions: `tantivy` 0.27 (`tantivy-v5` / `refs-tantivy-v3` stores), `reqwest` 0.13 (rustls), `notify` 9, `rand` 0.10, and `tower-http` 0.7.
-- Extended the Release workflow to build and attest four-platform `unity-asset-search` binary archives and the reproducible `com.latias94.unity-asset-search-<version>.tgz` UPM tarball alongside `unity-asset-cli`, and removed obsolete legacy scripts and superseded design docs.
+- Extended the Release workflow to build, checksum, and attest four-platform `unity-asset-search` binary archives and the reproducible `com.latias94.unity-asset-search-0.4.0.tgz` UPM tarball alongside `unity-asset-cli`, and removed obsolete legacy scripts and superseded design docs.
+
+### Migration Notes
+- The search CLI binary is now named `unity-asset-search` (Cargo package remains `unity-asset-search-cli`) and defaults to compact human/agent-friendly output; pass `--json` (or `-f json`) for raw JSON payloads.
+- Upgrading from Tantivy 0.25 uses fresh `tantivy-v5` and `refs-tantivy-v3` index subdirectories so existing projects rebuild cleanly on first startup without index format conflicts.
+
+### Release Artifacts
+- **Rust SDK & CLI**: Published on crates.io (`unity-asset-core`, `unity-asset-yaml`, `unity-asset-binary`, `unity-asset-decode`, `unity-asset`, `unity-asset-cli`) plus prebuilt `unity-asset-cli-<target>` archives.
+- **Local Search Binaries**: Prebuilt `unity-asset-search-<target>` archives containing both `unity-asset-search` and `unity-asset-search-daemon`.
+- **Unity Editor UPM Package**: Install online via `https://github.com/Latias94/unity-asset.git?path=tools/unity-editor#v0.4.0` or offline via `com.latias94.unity-asset-search-0.4.0.tgz` (**Package Manager > + > Add package from tarball...**). Verify all release archives with `sha256sum --check SHA256SUMS`.
 
 ## [0.3.0] - 2026-12-19
 
@@ -128,3 +139,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 This project builds upon:
 - [UnityPy](https://github.com/K0lb3/UnityPy) by @K0lb3
 - [unity-rs](https://github.com/yuanyan3060/unity-rs) by @yuanyan3060
+
+[Unreleased]: https://github.com/Latias94/unity-asset/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/Latias94/unity-asset/compare/v0.3.0...v0.4.0
+[0.3.0]: https://github.com/Latias94/unity-asset/compare/v0.2.0...v0.3.0
+[0.2.0]: https://github.com/Latias94/unity-asset/compare/v0.1.0...v0.2.0
+[0.1.0]: https://github.com/Latias94/unity-asset/releases/tag/v0.1.0

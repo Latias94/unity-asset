@@ -2579,7 +2579,7 @@ dependencies = [
 
 [[package]]
 name = "unity-asset-binary"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aes",
  "brotli",
@@ -2596,7 +2596,7 @@ dependencies = [
 
 [[package]]
 name = "unity-asset-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "indexmap",
  "serde",
@@ -2606,7 +2606,7 @@ dependencies = [
 
 [[package]]
 name = "unity-asset-search-cli"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -2620,7 +2620,7 @@ dependencies = [
 
 [[package]]
 name = "unity-asset-search-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "fuzzy-matcher",
  "serde",
@@ -2630,7 +2630,7 @@ dependencies = [
 
 [[package]]
 name = "unity-asset-search-daemon"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -2651,7 +2651,7 @@ dependencies = [
 
 [[package]]
 name = "unity-asset-search-index"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -2670,7 +2670,7 @@ dependencies = [
 
 [[package]]
 name = "unity-asset-yaml"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "granit-parser",
  "indexmap",

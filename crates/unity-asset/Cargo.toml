@@ -22,10 +22,10 @@ exclude = [
 ]
 
 [dependencies]
-unity-asset-core = { path = "../unity-asset-core", version = "0.3.0" }
-unity-asset-yaml = { path = "../unity-asset-yaml", version = "0.3.0" }
-unity-asset-binary = { path = "../unity-asset-binary", version = "0.3.0", default-features = false }
-unity-asset-decode = { path = "../unity-asset-decode", version = "0.3.0", optional = true, features = ["full"] }
+unity-asset-core = { path = "../unity-asset-core", version = "0.4.0" }
+unity-asset-yaml = { path = "../unity-asset-yaml", version = "0.4.0" }
+unity-asset-binary = { path = "../unity-asset-binary", version = "0.4.0", default-features = false }
+unity-asset-decode = { path = "../unity-asset-decode", version = "0.4.0", optional = true, features = ["full"] }
 indexmap.workspace = true
 ignore.workspace = true
 rayon.workspace = true

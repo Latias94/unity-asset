@@ -1,13 +1,22 @@
 # unity-asset
 
-Read Unity editor YAML, inspect compiled assets, export media and save edits from Rust or the `unity-asset` command. The SDK is synchronous. Directory operations in the CLI use Rayon.
+[![CI](https://github.com/Latias94/unity-asset/actions/workflows/ci.yml/badge.svg)](https://github.com/Latias94/unity-asset/actions/workflows/ci.yml)
+[![Crates.io](https://img.shields.io/crates/v/unity-asset.svg)](https://crates.io/crates/unity-asset)
+[![Docs.rs](https://docs.rs/unity-asset/badge.svg)](https://docs.rs/unity-asset)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-## Try the CLI
+Synchronous Rust SDK, CLI, local search daemon, and Unity Editor UPM client for reading, searching, decoding, and losslessly editing Unity YAML and compiled binary assets.
 
-Run from a checkout with stable Rust. The default build supports inspection, raw export and editing. Enable `decode` at build time for media export.
+- **Core SDK & `unity-asset` CLI**: Lossless Unity YAML editing (`granit-parser` spans), compiled AssetBundle / SerializedFile / WebFile reading & writing, 76/76 texture formats + FSB5/Vorbis audio + mesh/sprite export, and UnityPy v1.26.0+ parity.
+- **Local Search (`tools/search`)**: Out-of-process Rust daemon (`unity-asset-search-daemon`) + compact CLI (`unity-asset-search`) + reusable Agent Skill for millisecond asset search and incoming/outgoing GUID/sub-asset reference lookup.
+- **Unity Editor UPM Package (`tools/unity-editor`)**: Editor-only `com.latias94.unity-asset-search` package (Unity 2021.3+, zero runtime code, zero native DLLs) that talks to the local daemon and survives Domain Reloads.
+
+## Install & Try the CLI
+
+Install from crates.io, download prebuilt archives from [GitHub Releases](https://github.com/Latias94/unity-asset/releases), or build from a checkout with stable Rust (MSRV 1.98). Enable `decode` for media export.
 
 ```sh
-cargo install --path apps/unity-asset-cli --locked --features decode
+cargo install unity-asset-cli --locked --features decode
 unity-asset list-bundle tests/samples/banner_1
 unity-asset find-object tests/samples/banner_1 --pattern '*banner_1.png' --json
 unity-asset inspect-object tests/samples/banner_1 --path-id -3875358842991402074 --strict --json
@@ -16,11 +25,34 @@ unity-asset export tests/samples --decode -o out/quickstart
 unity-asset repack tests/samples/banner_1 --packer lz4 --verify -o out/banner.ab
 ```
 
-The banner has a serialized CAB and a `flags=0` stream. Repack verification compares names, flags and the uncompressed bytes of every node. The sample directory has 53 objects across four bundles, including 29 negative path IDs.
+The sample banner has a serialized CAB and a `flags=0` stream. Repack verification compares names, flags, and the uncompressed bytes of every node. The sample directory has 53 objects across four bundles, including 29 negative path IDs.
+
+## Local Search, Agent Skill & Unity Editor
+
+Run fast local asset search and incoming/outgoing reference inspection from any terminal, AI coding agent, or Unity Editor without keeping Unity open or losing the index on Domain Reload:
+
+```sh
+# Start or reuse the background --watch daemon for the current Unity project
+unity-asset-search daemon ensure
+
+# Multi-word search with type and path filters (compact output by default; add --json for full JSON)
+unity-asset-search search Shop Button -t Prefab --in Assets/UI -n 20
+
+# Trace incoming references ("Used By") by asset path or Sprite sub-asset fileID
+unity-asset-search refs Assets/Scripts/PlayerController.cs
+unity-asset-search refs "Assets/UI/Icons.png#21300000" --all
+
+# Trace outgoing dependencies ("Dependencies") of a Prefab or Scene
+unity-asset-search refs Assets/UI/ShopPanel.prefab -d outgoing --all
+```
+
+- **Prebuilt binaries**: Download `unity-asset-search-<target>.{zip,tar.xz}` from [GitHub Releases](https://github.com/Latias94/unity-asset/releases) or build from source (`cargo build --manifest-path tools/search/Cargo.toml --release --locked`).
+- **AI Agent Skill**: Reusable skill instructions live at [tools/search/skills/unity-asset-search/SKILL.md](tools/search/skills/unity-asset-search/SKILL.md).
+- **Unity Editor UPM Package**: Add via Unity Package Manager **Git URL** (`https://github.com/Latias94/unity-asset.git?path=tools/unity-editor`) or download `com.latias94.unity-asset-search-<version>.tgz` from [GitHub Releases](https://github.com/Latias94/unity-asset/releases) and use **Add package from tarball...**. See [tools/unity-editor/README.md](tools/unity-editor/README.md).
 
 ## Edit YAML
 
-`YamlDocument` uses `granit-parser` source spans. Untouched documents round-trip byte for byte, including the BOM, line endings, comments and `stripped` headers. Scalar edits patch the original span. Structural changes can regenerate a body and lose comments or shadowed duplicate keys in that body.
+`YamlDocument` uses `granit-parser` source spans. Untouched documents round-trip byte for byte, including the BOM, line endings, comments, and `stripped` headers. Scalar edits patch the original span. Structural changes can regenerate a body and lose comments or shadowed duplicate keys in that body.
 
 ```rust
 use unity_asset::{PathId, Result, YamlDocument};
@@ -36,7 +68,7 @@ fn main() -> Result<()> {
 
 ## Read binary objects
 
-Add `unity-asset = "0.3.0"` to your dependencies. The facade re-exports the binary API. Directory indices include resource nodes, so check the serialized flag before reading an object table.
+Add `unity-asset = "0.4"` to your dependencies. The facade re-exports the binary API. Directory indices include resource nodes, so check the serialized flag before reading an object table.
 
 ```rust
 use unity_asset::{Result, binary::{AssetBundle, SerializedFile}};
@@ -82,35 +114,35 @@ The default SDK enables the embedded `lzma.tpk` fallback, UnityCN bundle reading
 
 Use `env.get_typed::<generated::GameObjectRef>(id)?` to read a class and `session.edit_typed::<generated::GameObjectMut>(id, |object| object.set_m_name("Hero"))?` to stage a change. Handwritten views in `typed` use the same entry points. Resolve a `typed::TypedPPtr<T>` against the current snapshot or session view.
 
-Configure the environment before loading files. See [UnityCN keys](docs/UNITYCN_NOTES.md), [script schemas](docs/SCRIPT_TYPETREES.md) and [texture editing](docs/EXAMPLES.md).
+Configure the environment before loading files. See [UnityCN keys](docs/UNITYCN_NOTES.md), [script schemas](docs/SCRIPT_TYPETREES.md), and [texture editing](docs/EXAMPLES.md).
 
 ## Media export
 
-`export` writes raw object bytes by default. With `--decode` the manifest distinguishes successful decoding, container extraction, classes without an adapter (`not_applicable`) and failures (`decode_error`). Streamed data can come from bundle nodes, WebFile entries or sibling files.
+`export` writes raw object bytes by default. With `--decode` the manifest distinguishes successful decoding, container extraction, classes without an adapter (`not_applicable`), and failures (`decode_error`). Streamed data can come from bundle nodes, WebFile entries, or sibling files.
 
 | Class | CLI output | Coverage and limits |
 | --- | --- | --- |
 | Texture2D | PNG | 76/76 texture formats decode with the full feature set. Platform-aware reads handle Switch swizzling and Xbox byte order. The encoder supports raw formats and 26 compressed targets. |
-| Sprite | PNG | Packed atlas lookup, rotation, separate alpha and tight mesh masking. |
+| Sprite | PNG | Packed atlas lookup, rotation, separate alpha, and tight mesh masking. |
 | Mesh | OBJ | VertexData and CompressedMesh geometry. |
-| MeshRenderer and SkinnedMeshRenderer | OBJ, MTL, PNG | Resolves MeshFilter or direct mesh links, material slots and referenced textures. |
-| AudioClip | PCM16 WAV or OGG | Pure Rust FSB5 Vorbis reconstruction, PCM, IMA ADPCM and MPEG plus standard WAV, Vorbis, MP3 and MP4/AAC streams. Use --audio-format ogg for lossless FSB5 Vorbis extraction. Unsupported FSB5 codecs retain the bank with status extracted_container. |
-| Shader and Font | ShaderLab or embedded font | Shader source or reconstructed ShaderLab and TTF, OTF, TTC or web font data. |
+| MeshRenderer and SkinnedMeshRenderer | OBJ, MTL, PNG | Resolves MeshFilter or direct mesh links, material slots, and referenced textures. |
+| AudioClip | PCM16 WAV or OGG | Pure Rust FSB5 Vorbis reconstruction, PCM, IMA ADPCM, and MPEG plus standard WAV, Vorbis, MP3, and MP4/AAC streams. Use `--audio-format ogg` for lossless FSB5 Vorbis extraction. Unsupported FSB5 codecs retain the bank with status `extracted_container`. |
+| Shader and Font | ShaderLab or embedded font | Shader source or reconstructed ShaderLab and TTF, OTF, TTC, or web font data. |
 | VideoClip | MP4, WebM, OGV and other containers | Extracts embedded or streamed video. |
-| MonoBehaviour and GameObject | JSON | Decoded properties. Use --cascade with --class-id 1 to follow references. |
+| MonoBehaviour and GameObject | JSON | Decoded properties. Use `--cascade` with `--class-id 1` to follow references. |
 | TextAsset | TXT or BYTES | Exports `m_Script` as `.txt` for valid UTF-8 and `.bytes` otherwise. |
 
 ## Workspace
 
 | Package | Responsibility |
 | --- | --- |
-| `unity-asset-core` | Values, typed arrays, class IDs, signed `PathId(i64)`, pointers and errors |
-| `unity-asset-yaml` | Event scanning, lossless documents and surgical edits |
-| `unity-asset-binary` | SerializedFile, AssetBundle and WebFile readers and writers, TypeTrees and TPK registries |
-| `unity-asset-decode` | Optional media codecs, ShaderLab and font extraction |
-| `unity-asset` | Project indexing, environments, object views, graphs and transactional editing |
+| `unity-asset-core` | Values, typed arrays, class IDs, signed `PathId(i64)`, pointers, and errors |
+| `unity-asset-yaml` | Event scanning, lossless documents, and surgical edits |
+| `unity-asset-binary` | SerializedFile, AssetBundle, and WebFile readers and writers, TypeTrees, and TPK registries |
+| `unity-asset-decode` | Optional media codecs, ShaderLab, and font extraction |
+| `unity-asset` | Project indexing, environments, object views, graphs, and transactional editing |
 | `unity-asset-cli` | One `unity-asset` executable |
 
-The search index, HTTP daemon (`unity-asset-search-daemon`), and CLI (`unity-asset-search`) live in a separate workspace and lockfile under [tools/search](tools/search/). An Editor-only Unity Package Manager (UPM) client for quick search and fast incoming/outgoing reference inspection lives under [tools/unity-editor](tools/unity-editor/). For format versions, command recipes and release checks, see the [documentation](docs/README.md) and [architecture](ARCHITECTURE.md).
+The isolated search workspace lives under [tools/search](tools/search/) and the Unity Editor UPM client lives under [tools/unity-editor](tools/unity-editor/). For format versions, command recipes, and release checks, see the [documentation](docs/README.md) and [architecture](ARCHITECTURE.md).
 
 Inspired by [UnityPy](https://github.com/K0lb3/UnityPy). Licensed under [MIT](LICENSE).

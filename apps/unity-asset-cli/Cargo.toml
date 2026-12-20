@@ -26,11 +26,11 @@ path = "src/main.rs"
 doc = false
 
 [dependencies]
-unity-asset = { path = "../../crates/unity-asset", version = "0.3.0", default-features = false, features = ["write", "builtin-tpk", "unitycn", "typetree-gen"] }
-unity-asset-core = { path = "../../crates/unity-asset-core", version = "0.3.0" }
-unity-asset-yaml = { path = "../../crates/unity-asset-yaml", version = "0.3.0" }
-unity-asset-binary = { path = "../../crates/unity-asset-binary", version = "0.3.0", default-features = false, features = ["builtin-tpk", "unitycn", "typetree-gen"] }
-unity-asset-decode = { path = "../../crates/unity-asset-decode", version = "0.3.0", features = ["full"], optional = true }
+unity-asset = { path = "../../crates/unity-asset", version = "0.4.0", default-features = false, features = ["write", "builtin-tpk", "unitycn", "typetree-gen"] }
+unity-asset-core = { path = "../../crates/unity-asset-core", version = "0.4.0" }
+unity-asset-yaml = { path = "../../crates/unity-asset-yaml", version = "0.4.0" }
+unity-asset-binary = { path = "../../crates/unity-asset-binary", version = "0.4.0", default-features = false, features = ["builtin-tpk", "unitycn", "typetree-gen"] }
+unity-asset-decode = { path = "../../crates/unity-asset-decode", version = "0.4.0", features = ["full"], optional = true }
 anyhow.workspace = true
 clap.workspace = true
 ignore.workspace = true

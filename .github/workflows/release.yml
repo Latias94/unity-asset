@@ -87,10 +87,13 @@ jobs:
         include:
           - os: ubuntu-24.04
             targets: x86_64-unknown-linux-musl
+            search_targets: x86_64-unknown-linux-gnu
           - os: windows-2025
             targets: x86_64-pc-windows-msvc
+            search_targets: x86_64-pc-windows-msvc
           - os: macos-15
             targets: aarch64-apple-darwin,x86_64-apple-darwin
+            search_targets: aarch64-apple-darwin,x86_64-apple-darwin
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -118,11 +121,14 @@ jobs:
         shell: bash
         env:
           DIST_TARGETS: ${{ matrix.targets }}
-          CC_x86_64_unknown_linux_musl: musl-gcc
+          SEARCH_TARGETS: ${{ matrix.search_targets }}
         run: |
           IFS=',' read -ra TARGETS <<< "$DIST_TARGETS"
           for target in "${TARGETS[@]}"; do
             cargo dist build --artifacts=local --tag "$GITHUB_REF_NAME" --target "$target"
+          done
+          IFS=',' read -ra S_TARGETS <<< "$SEARCH_TARGETS"
+          for target in "${S_TARGETS[@]}"; do
             cargo build --manifest-path tools/search/Cargo.toml --release --locked --target "$target" -p unity-asset-search-cli -p unity-asset-search-daemon
             python scripts/package_search_binaries.py "$target" "tools/search/target/$target/release" "target/distrib"
           done

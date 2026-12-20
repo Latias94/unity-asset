@@ -19,7 +19,7 @@ SEARCH_ARCHIVES = (
     "unity-asset-search-aarch64-apple-darwin.tar.xz",
     "unity-asset-search-x86_64-apple-darwin.tar.xz",
     "unity-asset-search-x86_64-pc-windows-msvc.zip",
-    "unity-asset-search-x86_64-unknown-linux-musl.tar.xz",
+    "unity-asset-search-x86_64-unknown-linux-gnu.tar.xz",
 )
 
 
