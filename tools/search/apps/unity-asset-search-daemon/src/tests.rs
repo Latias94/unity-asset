@@ -688,3 +688,62 @@ async fn path_resolution_rejects_escapes_and_shutdown_signals_the_server() {
     assert!(state.draining.load(Ordering::Relaxed));
     assert!(*signal.borrow_and_update());
 }
+
+#[tokio::test]
+async fn references_include_self_and_guid_search_http() {
+    let (_temp, paths) = project();
+    let assets = paths.project_root.join("Assets");
+    let prefab_guid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let tex_guid = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    fs::write(assets.join("Icon.png"), b"").unwrap();
+    fs::write(assets.join("Icon.png.meta"), format!("guid: {tex_guid}\n")).unwrap();
+    fs::write(
+        assets.join("Panel.prefab"),
+        format!(
+            "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!1 &1\nGameObject:\n  m_Name: Panel\n--- !u!114 &2\nMonoBehaviour:\n  m_GameObject: {{fileID: 1}}\n  icon: {{fileID: 21300000, guid: {tex_guid}, type: 3}}\n"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        assets.join("Panel.prefab.meta"),
+        format!("guid: {prefab_guid}\n"),
+    )
+    .unwrap();
+
+    let index = SearchIndex::open_or_create(&paths).unwrap();
+    index.reindex_full(&paths).unwrap();
+    let app = router(AppState::new(index, "test".into(), paths));
+
+    for (uri, expected_total) in [
+        (
+            format!("/v1/references?guid={prefab_guid}&direction=outgoing"),
+            1,
+        ),
+        (
+            format!("/v1/references?guid={prefab_guid}&direction=outgoing&include_self=true"),
+            2,
+        ),
+        (format!("/v1/references?guid={prefab_guid}"), 0),
+        (
+            format!("/v1/references?guid={prefab_guid}&include_self=true"),
+            1,
+        ),
+        (format!("/v1/search?q=guid%3A{tex_guid}"), 1),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get(&uri)
+                    .header("Host", "127.0.0.1:9781")
+                    .header("Authorization", "Bearer test")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        let body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap();
+        assert_eq!(body["total_hits"], expected_total, "{uri}: {body}");
+    }
+}

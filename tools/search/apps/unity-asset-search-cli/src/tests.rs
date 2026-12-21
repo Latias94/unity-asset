@@ -172,6 +172,17 @@ async fn every_subcommand_discovers_endpoint_and_sends_capability() {
         ),
         (
             &[
+                "search",
+                "--guid",
+                "0123456789abcdef0123456789abcdef",
+                "--guid",
+                "fedcba9876543210fedcba9876543210",
+            ],
+            "GET /v1/search?q=guid%3A0123456789abcdef0123456789abcdef+guid%3Afedcba9876543210fedcba9876543210&limit=20",
+            1,
+        ),
+        (
+            &[
                 "refs",
                 "Assets/A B.png#-17",
                 "-d",
@@ -180,6 +191,11 @@ async fn every_subcommand_discovers_endpoint_and_sends_capability() {
                 "guid:a",
             ],
             "GET /v1/references?path=Assets%2FA+B.png&limit=50&file_id=-17&direction=outgoing&cursor=guid%3Aa",
+            1,
+        ),
+        (
+            &["refs", "Assets/Panel.prefab", "--include-self"],
+            "GET /v1/references?path=Assets%2FPanel.prefab&limit=50&direction=incoming&include_self=true",
             1,
         ),
         (&["search", "Button"], "GET /v1/search?q=Button&limit=20", 1),

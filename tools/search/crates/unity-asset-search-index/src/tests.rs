@@ -1363,3 +1363,207 @@ fn outgoing_groups_targets_and_paginates_source_contexts() {
     assert_eq!(filtered.hits[0].contexts[0].doc_file_id, Some(11));
     assert_eq!(query(Some(99), None).total_hits, 0);
 }
+
+#[test]
+fn references_exclude_self_by_default_and_allow_opt_in() {
+    let (_temp, paths, index) = project();
+    let assets = paths.project_root.join("Assets");
+    let prefab_guid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let tex_guid = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let scene_guid = "cccccccccccccccccccccccccccccccc";
+
+    fs::write(assets.join("Icon.png"), b"").unwrap();
+    fs::write(assets.join("Icon.png.meta"), format!("guid: {tex_guid}\n")).unwrap();
+    fs::write(
+        assets.join("Panel.prefab"),
+        format!(
+            "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!1 &1\nGameObject:\n  m_Name: Panel\n--- !u!114 &2\nMonoBehaviour:\n  m_GameObject: {{fileID: 1}}\n  icon: {{fileID: 21300000, guid: {tex_guid}, type: 3}}\n"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        assets.join("Panel.prefab.meta"),
+        format!("guid: {prefab_guid}\n"),
+    )
+    .unwrap();
+    fs::write(
+        assets.join("Main.unity"),
+        format!(
+            "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!114 &10\nMonoBehaviour:\n  panel: {{fileID: 1, guid: {prefab_guid}, type: 3}}\n"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        assets.join("Main.unity.meta"),
+        format!("guid: {scene_guid}\n"),
+    )
+    .unwrap();
+
+    index.reindex_full(&paths).unwrap();
+
+    // File-level incoming excludes self by default.
+    let inc_default = index
+        .references_enriched_paginated_with_self(
+            &paths.project_root,
+            prefab_guid,
+            None,
+            20,
+            None,
+            ReferenceDirection::Incoming,
+            None,
+        )
+        .unwrap();
+    assert_eq!(inc_default.total_hits, 1);
+    assert_eq!(inc_default.hits.len(), 1);
+    assert_eq!(inc_default.hits[0].source_path, "Assets/Main.unity");
+
+    // Opting into include_self=true surfaces the intra-file {fileID} self-reference too.
+    let inc_self = index
+        .references_enriched_paginated_with_self(
+            &paths.project_root,
+            prefab_guid,
+            None,
+            20,
+            None,
+            ReferenceDirection::Incoming,
+            Some(true),
+        )
+        .unwrap();
+    assert_eq!(inc_self.total_hits, 2);
+    assert!(
+        inc_self
+            .hits
+            .iter()
+            .any(|h| h.source_path == "Assets/Panel.prefab")
+    );
+
+    // Sub-object incoming (`path#file_id`) keeps intra-file callers by default, unless include_self=false.
+    let inc_sub_default = index
+        .references_enriched_paginated_with_self(
+            &paths.project_root,
+            prefab_guid,
+            Some(1),
+            20,
+            None,
+            ReferenceDirection::Incoming,
+            None,
+        )
+        .unwrap();
+    assert_eq!(inc_sub_default.total_hits, 2);
+    let inc_sub_external = index
+        .references_enriched_paginated_with_self(
+            &paths.project_root,
+            prefab_guid,
+            Some(1),
+            20,
+            None,
+            ReferenceDirection::Incoming,
+            Some(false),
+        )
+        .unwrap();
+    assert_eq!(inc_sub_external.total_hits, 1);
+    assert_eq!(inc_sub_external.hits[0].source_path, "Assets/Main.unity");
+
+    // Outgoing excludes self by default and includes it when include_self=true.
+    let out_default = index
+        .references_enriched_paginated_with_self(
+            &paths.project_root,
+            prefab_guid,
+            None,
+            20,
+            None,
+            ReferenceDirection::Outgoing,
+            None,
+        )
+        .unwrap();
+    assert_eq!(out_default.total_hits, 1);
+    assert_eq!(out_default.hits[0].source_path, "Assets/Icon.png");
+
+    let out_self = index
+        .references_enriched_paginated_with_self(
+            &paths.project_root,
+            prefab_guid,
+            None,
+            20,
+            None,
+            ReferenceDirection::Outgoing,
+            Some(true),
+        )
+        .unwrap();
+    assert_eq!(out_self.total_hits, 2);
+    assert!(
+        out_self
+            .hits
+            .iter()
+            .any(|h| h.source_path == "Assets/Panel.prefab")
+    );
+}
+
+#[test]
+fn search_guid_filter_and_bare_guid_ranking() {
+    let (_temp, paths, index) = project();
+    let assets = paths.project_root.join("Assets");
+    let tex_guid = "11112222333344445555666677778888";
+    let audio_guid = "aaaa1111bbbb2222cccc3333dddd4444";
+    let scene_guid = "99990000eeeeffff1234567890abcdef";
+
+    fs::write(assets.join("TexA.png"), b"").unwrap();
+    fs::write(assets.join("TexA.png.meta"), format!("guid: {tex_guid}\n")).unwrap();
+    fs::write(assets.join("Bgm.mp3"), b"").unwrap();
+    fs::write(assets.join("Bgm.mp3.meta"), format!("guid: {audio_guid}\n")).unwrap();
+    fs::write(
+        assets.join("Title.unity"),
+        format!(
+            "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!114 &1\nMonoBehaviour:\n  tex: {{fileID: 21300000, guid: {tex_guid}, type: 3}}\n  bgm: {{fileID: 8300000, guid: {audio_guid}, type: 3}}\n"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        assets.join("Title.unity.meta"),
+        format!("guid: {scene_guid}\n"),
+    )
+    .unwrap();
+
+    index.reindex_full(&paths).unwrap();
+
+    // Exact single guid: filter matches ONLY the owning asset, never referencing scenes.
+    let single = index.search(&format!("guid:{tex_guid}"), 10).unwrap();
+    assert_eq!(single.total_hits, 1);
+    assert_eq!(single.hits.len(), 1);
+    assert_eq!(single.hits[0].path, "Assets/TexA.png");
+    assert!(!single.fallback_used);
+
+    // Multi-GUID OR batch lookup (repeated or comma-separated, case-insensitive).
+    let batch = index
+        .search(
+            &format!("guid:{} guid:{}", tex_guid.to_ascii_uppercase(), audio_guid),
+            10,
+        )
+        .unwrap();
+    assert_eq!(batch.total_hits, 2);
+    let paths_found: Vec<_> = batch.hits.iter().map(|h| h.path.as_str()).collect();
+    assert_eq!(paths_found, ["Assets/Bgm.mp3", "Assets/TexA.png"]);
+
+    let comma_batch = index
+        .search(&format!("guid:{tex_guid},{audio_guid}"), 10)
+        .unwrap();
+    assert_eq!(comma_batch.total_hits, 2);
+
+    // Invalid guid: filter matches zero docs and emits a diagnostic note (never falls back to AllQuery).
+    let invalid = index.search("guid:not-a-guid", 10).unwrap();
+    assert_eq!(invalid.total_hits, 0);
+    assert!(
+        invalid
+            .diagnostics
+            .filter_notes
+            .iter()
+            .any(|note| note.contains("invalid guid filter"))
+    );
+
+    // Bare 32-hex GUID search ranks the owning asset #1 above referencing scenes.
+    let bare = index.search(tex_guid, 10).unwrap();
+    assert!(bare.total_hits >= 1);
+    assert_eq!(bare.hits[0].path, "Assets/TexA.png");
+    assert_eq!(bare.hits[0].guid.as_deref(), Some(tex_guid));
+    assert!(!bare.fallback_used);
+}

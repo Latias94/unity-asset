@@ -85,6 +85,25 @@ impl SearchIndex {
             }
         }
 
+        if !prepared.spec.guid_filters.is_empty() {
+            let clauses = prepared
+                .spec
+                .guid_filters
+                .iter()
+                .map(|guid| {
+                    let term = Term::from_field_text(inner.fields.guid, guid);
+                    (
+                        Occur::Should,
+                        Box::new(TermQuery::new(
+                            term,
+                            tantivy::schema::IndexRecordOption::Basic,
+                        )) as Box<dyn Query>,
+                    )
+                })
+                .collect();
+            filters.push(Box::new(BooleanQuery::new(clauses)));
+        }
+
         let with_filters = |query: Box<dyn Query>| -> Box<dyn Query> {
             if filters.is_empty() {
                 return query;
@@ -95,7 +114,8 @@ impl SearchIndex {
                     .collect(),
             ))
         };
-        let strict_query = with_filters(build_retrieval_query(&inner.fields, &tokens));
+        let raw_tokens: Vec<&str> = prepared.spec.tokens.iter().map(String::as_str).collect();
+        let strict_query = with_filters(build_retrieval_query(&inner.fields, &tokens, &raw_tokens));
 
         let strict_limit = policy
             .candidate_budget
@@ -116,6 +136,7 @@ impl SearchIndex {
                 bm25,
                 0,
                 &tokens,
+                &raw_tokens,
                 enriched,
             ));
         }
@@ -148,8 +169,15 @@ impl SearchIndex {
             diagnostics.fuzzy_budget_truncated = fuzzy_total > fuzzy_docs.len();
             for (bm25, address) in fuzzy_docs {
                 let retrieved: TantivyDocument = searcher.doc(address)?;
-                let candidate =
-                    candidate_from_document(&inner.fields, &retrieved, bm25, 1, &tokens, enriched);
+                let candidate = candidate_from_document(
+                    &inner.fields,
+                    &retrieved,
+                    bm25,
+                    1,
+                    &tokens,
+                    &raw_tokens,
+                    enriched,
+                );
                 if existing.insert(candidate.facts.stable_id.clone()) {
                     candidates.push(candidate);
                 }
@@ -257,6 +285,7 @@ fn candidate_from_document(
     bm25: f32,
     stage: u8,
     tokens: &[&str],
+    raw_tokens: &[&str],
     enriched: bool,
 ) -> Candidate {
     let guid = retrieved
@@ -301,7 +330,15 @@ fn candidate_from_document(
         file_id: None,
         class_id: None,
     };
-    let field_boost = field_boost(&name, &path, &kind, &symbols, tokens);
+    let field_boost = field_boost(
+        &name,
+        &path,
+        &kind,
+        guid.as_deref(),
+        &symbols,
+        tokens,
+        raw_tokens,
+    );
     Candidate {
         facts: CoreCandidateFacts {
             stable_id: stable_id.clone(),
@@ -351,8 +388,23 @@ fn candidate_from_document(
     }
 }
 
-fn field_boost(name: &str, path: &str, kind: &str, symbols: &[String], tokens: &[&str]) -> f32 {
+fn field_boost(
+    name: &str,
+    path: &str,
+    kind: &str,
+    guid: Option<&str>,
+    symbols: &[String],
+    tokens: &[&str],
+    raw_tokens: &[&str],
+) -> f32 {
     let mut boost: f32 = 0.0;
+    if let Some(asset_guid) = guid
+        && raw_tokens
+            .iter()
+            .any(|token| is_hex_guid(token) && asset_guid.eq_ignore_ascii_case(token))
+    {
+        boost = boost.max(10.0);
+    }
     for token in tokens {
         if normalize_for_match(name).contains(token) {
             boost = boost.max(4.0);
@@ -385,7 +437,15 @@ fn compare_hits(left: &SearchHit, right: &SearchHit) -> Ordering {
         .then_with(|| left.stable_id.cmp(&right.stable_id))
 }
 
-fn build_retrieval_query(fields: &SearchFields, tokens: &[&str]) -> Box<dyn Query> {
+fn is_hex_guid(value: &str) -> bool {
+    value.len() == 32 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn build_retrieval_query(
+    fields: &SearchFields,
+    tokens: &[&str],
+    raw_tokens: &[&str],
+) -> Box<dyn Query> {
     if tokens.is_empty() {
         return Box::new(AllQuery);
     }
@@ -397,11 +457,28 @@ fn build_retrieval_query(fields: &SearchFields, tokens: &[&str]) -> Box<dyn Quer
             must.push((Occur::Must, per_token_query(fields, token)));
         }
     }
-    if must.is_empty() {
+    let text_query: Box<dyn Query> = if must.is_empty() {
         Box::new(AllQuery)
     } else {
         Box::new(BooleanQuery::new(must))
+    };
+
+    if raw_tokens.len() == 1 && is_hex_guid(raw_tokens[0]) {
+        let term = Term::from_field_text(fields.guid, &raw_tokens[0].to_ascii_lowercase());
+        let exact_guid = BoostQuery::new(
+            Box::new(TermQuery::new(
+                term,
+                tantivy::schema::IndexRecordOption::Basic,
+            )),
+            10.0,
+        );
+        return Box::new(BooleanQuery::new(vec![
+            (Occur::Should, Box::new(exact_guid)),
+            (Occur::Should, text_query),
+        ]));
     }
+
+    text_query
 }
 
 fn per_token_query(fields: &SearchFields, token: &str) -> Box<dyn Query> {

@@ -7,7 +7,7 @@ use std::{collections::BTreeMap, collections::BTreeSet, path::Path, time::Instan
 use tantivy::{
     TantivyDocument, Term,
     collector::{Count, DocSetCollector, TopDocs},
-    query::TermQuery,
+    query::{BooleanQuery, Occur, Query, TermQuery},
     schema::Value as _,
 };
 
@@ -25,6 +25,7 @@ impl SearchIndex {
             None,
             ReferenceDirection::Incoming,
             false,
+            None,
         )
     }
 
@@ -42,6 +43,7 @@ impl SearchIndex {
             None,
             ReferenceDirection::Incoming,
             true,
+            None,
         )
     }
 
@@ -54,9 +56,24 @@ impl SearchIndex {
         cursor: Option<&str>,
         direction: ReferenceDirection,
     ) -> Result<ReferencesResponse> {
-        self.lookup(guid, file_id, limit, cursor, direction, true)
+        self.lookup(guid, file_id, limit, cursor, direction, true, None)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn references_enriched_paginated_with_self(
+        &self,
+        _project_root: &Path,
+        guid: &str,
+        file_id: Option<i64>,
+        limit: usize,
+        cursor: Option<&str>,
+        direction: ReferenceDirection,
+        include_self: Option<bool>,
+    ) -> Result<ReferencesResponse> {
+        self.lookup(guid, file_id, limit, cursor, direction, true, include_self)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn lookup(
         &self,
         raw_guid: &str,
@@ -65,6 +82,7 @@ impl SearchIndex {
         cursor: Option<&str>,
         direction: ReferenceDirection,
         enrich: bool,
+        include_self: Option<bool>,
     ) -> Result<ReferencesResponse> {
         let guid = normalize_guid_string(raw_guid)?;
         let view = self.snapshot();
@@ -72,11 +90,18 @@ impl SearchIndex {
         let start = Instant::now();
         let limit = limit.clamp(1, 500);
         let cursor = cursor.unwrap_or_default();
+        // Exclude intra-file {fileID} self-references by default for file-level incoming
+        // and all outgoing queries; keep them by default when querying a specific incoming
+        // sub-object (`path#file_id`) so scene/bundle internal object callers remain visible.
+        let include_self =
+            include_self.unwrap_or(direction == ReferenceDirection::Incoming && file_id.is_some());
         let (mut hits, total_hits, capped) = match direction {
             ReferenceDirection::Incoming => {
-                self.incoming(searcher, &guid, file_id, enrich, limit)?
+                self.incoming(searcher, &guid, file_id, enrich, include_self, limit)?
             }
-            ReferenceDirection::Outgoing => self.outgoing(&view, &guid, file_id, cursor, limit)?,
+            ReferenceDirection::Outgoing => {
+                self.outgoing(&view, &guid, file_id, cursor, include_self, limit)?
+            }
         };
         hits.sort_by(|left, right| {
             (&left.stable_id, &left.source_path, &left.source_kind).cmp(&(
@@ -114,6 +139,7 @@ impl SearchIndex {
         guid: &str,
         file_id: Option<i64>,
         enrich: bool,
+        include_self: bool,
         limit: usize,
     ) -> Result<(Vec<ReferenceHit>, usize, bool)> {
         let inner = &self.inner;
@@ -123,10 +149,22 @@ impl SearchIndex {
             }
             None => Term::from_field_text(inner.refs_fields.ref_guid, guid),
         };
-        let query = TermQuery::new(term, tantivy::schema::IndexRecordOption::Basic);
+        let base_query = TermQuery::new(term, tantivy::schema::IndexRecordOption::Basic);
+        let query: Box<dyn Query> = if include_self {
+            Box::new(base_query)
+        } else {
+            let self_query = TermQuery::new(
+                Term::from_field_text(inner.refs_fields.source_guid, guid),
+                tantivy::schema::IndexRecordOption::Basic,
+            );
+            Box::new(BooleanQuery::new(vec![
+                (Occur::Must, Box::new(base_query)),
+                (Occur::MustNot, Box::new(self_query)),
+            ]))
+        };
         let fetch_limit = limit + 1024;
         let (raw_total, top_docs) = searcher.search(
-            &query,
+            query.as_ref(),
             &(Count, TopDocs::with_limit(fetch_limit).order_by_score()),
         )?;
         let mut hits = Vec::with_capacity(top_docs.len());
@@ -189,6 +227,7 @@ impl SearchIndex {
         guid: &str,
         file_id: Option<i64>,
         cursor: &str,
+        include_self: bool,
         limit: usize,
     ) -> Result<(Vec<ReferenceHit>, usize, bool)> {
         let fields = &self.inner.refs_fields;
@@ -206,6 +245,9 @@ impl SearchIndex {
             for value in source.get_all(fields.occurrences) {
                 let mut item: Occurrence =
                     serde_json::from_str(value.as_str().unwrap_or_default())?;
+                if !include_self && item.guid.eq_ignore_ascii_case(guid) {
+                    continue;
+                }
                 if file_id.is_some_and(|id| id != item.id) {
                     continue;
                 }

@@ -720,6 +720,7 @@ struct ReferencesQuery {
     limit: Option<usize>,
     cursor: Option<String>,
     direction: Option<String>,
+    include_self: Option<bool>,
 }
 
 async fn references(
@@ -749,13 +750,14 @@ async fn references(
             (None, Some(path)) => guid_for_asset_path(&project_root, &path)?,
             (None, None) => anyhow::bail!("guid or path is required"),
         };
-        index.references_enriched_paginated(
+        index.references_enriched_paginated_with_self(
             &project_root,
             &guid,
             file_id,
             limit,
             cursor.as_deref(),
             direction,
+            q.include_self,
         )
     })
     .await

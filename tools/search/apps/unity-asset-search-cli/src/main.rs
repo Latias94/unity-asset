@@ -73,6 +73,9 @@ enum Cmd {
         r#type: Option<String>,
         #[arg(long = "in", value_name = "PREFIX", visible_alias = "in-path")]
         in_path: Option<String>,
+        /// Match exact asset .meta GUID(s) (repeatable or comma-separated).
+        #[arg(long = "guid", value_name = "GUID")]
+        guid: Vec<String>,
         #[arg(short = 'n', long, default_value_t = 20)]
         limit: usize,
     },
@@ -127,6 +130,9 @@ struct RefsArgs {
     /// Follow at most 20 pages.
     #[arg(long)]
     all: bool,
+    /// Include intra-file {fileID} self-references.
+    #[arg(long)]
+    include_self: bool,
 }
 
 impl Args {
@@ -167,10 +173,19 @@ async fn run(args: Args) -> Result<()> {
             query,
             r#type,
             in_path,
+            guid,
             limit,
         } => {
-            let query = build_search_query(&query.join(" "), r#type.as_deref(), in_path.as_deref());
-            anyhow::ensure!(!query.is_empty(), "supply a search query, --type or --in");
+            let query = build_search_query(
+                &query.join(" "),
+                r#type.as_deref(),
+                in_path.as_deref(),
+                guid,
+            );
+            anyhow::ensure!(
+                !query.is_empty(),
+                "supply a search query, --type, --in or --guid"
+            );
             fetch_json(client.search(&query, *limit), "GET /v1/search").await?
         }
         Cmd::Refs(options) => references(&client, options).await?,
@@ -374,7 +389,12 @@ fn read_discovery_file(index_dirs: &[PathBuf], name: &str) -> Result<Option<Vec<
     Ok(None)
 }
 
-fn build_search_query(raw: &str, kind: Option<&str>, in_path: Option<&str>) -> String {
+fn build_search_query(
+    raw: &str,
+    kind: Option<&str>,
+    in_path: Option<&str>,
+    guids: &[String],
+) -> String {
     let mut parts = Vec::new();
     if let Some(kind) = kind.map(str::trim).filter(|s| !s.is_empty()) {
         parts.push(format!("type:{kind}"));
@@ -386,6 +406,9 @@ fn build_search_query(raw: &str, kind: Option<&str>, in_path: Option<&str>) -> S
             prefix.to_string()
         };
         parts.push(format!("in:\"{quoted}\""));
+    }
+    for guid in guids.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        parts.push(format!("guid:{guid}"));
     }
     let raw = raw.trim();
     if !raw.is_empty() {
@@ -417,6 +440,9 @@ async fn references(client: &ApiClient, options: &RefsArgs) -> Result<Value> {
         params.push(("file_id", id.to_string()));
     }
     params.push(("direction", options.direction.clone()));
+    if options.include_self {
+        params.push(("include_self", "true".to_owned()));
+    }
     let mut cursor = options.cursor.clone();
     let mut merged = Vec::new();
     let mut generation = None;

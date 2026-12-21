@@ -35,7 +35,7 @@ Use `rg` directly when searching inside C# method bodies or non-asset config fil
    unity-asset-search status
    ```
 
-3. **Search assets, hierarchy paths, and script symbols**:
+3. **Search assets, hierarchy paths, script symbols, and exact `.meta` GUIDs**:
    ```sh
    # Multi-word search with type and folder filters (compact output by default)
    unity-asset-search search Shop Button -t Prefab --in Assets/UI -n 20
@@ -43,20 +43,27 @@ Use `rg` directly when searching inside C# method bodies or non-asset config fil
    # Find all Prefabs referencing a MonoBehaviour class name
    unity-asset-search s PlayerController -t Prefab
 
+   # Resolve one or more exact .meta GUIDs without matching referencing files (single 1 ms call)
+   unity-asset-search search guid:0123456789abcdef0123456789abcdef
+   unity-asset-search search --guid 0123456789abcdef0123456789abcdef --guid fedcba9876543210fedcba9876543210 --json
+
    # Bare paths for shell pipelines
    unity-asset-search find -t Script --in Assets/Scripts -f paths
    ```
 
 4. **Inspect incoming & outgoing references**:
    ```sh
-   # Who references this script, prefab, or texture? (resolves .meta GUID automatically)
+   # Who references this script, prefab, or texture? (resolves .meta GUID automatically; excludes self-references by default)
    unity-asset-search refs Assets/Scripts/PlayerController.cs
 
-   # Who references a specific Sprite sub-asset inside a texture atlas?
+   # Who references a specific Sprite sub-asset or internal object inside a scene/prefab?
    unity-asset-search refs "Assets/UI/Icons.png#21300000" --all
 
-   # What assets does a Prefab or Scene depend on?
+   # What external assets does a Prefab or Scene depend on? (excludes intra-file {fileID} self-links by default)
    unity-asset-search refs Assets/UI/ShopPanel.prefab -d outgoing --all
+
+   # Include intra-file {fileID} self-references when needed
+   unity-asset-search refs Assets/UI/ShopPanel.prefab -d outgoing --include-self
 
    # Full structured JSON (exact doc_file_id, doc_class_id, hierarchy_path, field_hint, source_line)
    unity-asset-search refs Assets/Scripts/PlayerController.cs --json

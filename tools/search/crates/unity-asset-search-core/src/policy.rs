@@ -26,6 +26,8 @@ pub struct QuerySpec {
     pub free_text: String,
     pub type_filter: Option<String>,
     pub path_prefix: Option<String>,
+    #[serde(default)]
+    pub guid_filters: Vec<String>,
     pub tokens: Vec<String>,
     #[serde(default)]
     pub terms: Vec<QueryTerm>,
@@ -161,10 +163,22 @@ fn rank_candidate(
     candidate: &CandidateFacts,
     scorer: &mut FuzzyScorer,
 ) -> RankedScore {
-    if prepared.query_text.trim().is_empty() {
+    let trimmed = prepared.query_text.trim();
+    if trimmed.is_empty() {
         return RankedScore {
             kind: MatchKind::None,
             fuzzy_score: 0,
+        };
+    }
+    if is_hex_guid(trimmed)
+        && candidate
+            .stable_id
+            .strip_prefix("guid:")
+            .is_some_and(|guid| guid.eq_ignore_ascii_case(trimmed))
+    {
+        return RankedScore {
+            kind: MatchKind::Exact,
+            fuzzy_score: i64::MAX,
         };
     }
     let mut best = rank_match_with_scorer(
@@ -265,6 +279,7 @@ fn parse_query_with_diagnostic(input: &str) -> (QuerySpec, SearchDiagnostic) {
 
     let mut type_filter = None;
     let mut path_prefix = None;
+    let mut guid_filters = Vec::new();
     let mut free_tokens = Vec::new();
     let mut highlight_tokens = Vec::new();
     let mut diagnostics = SearchDiagnostic {
@@ -297,6 +312,42 @@ fn parse_query_with_diagnostic(input: &str) -> (QuerySpec, SearchDiagnostic) {
             }
             continue;
         }
+        if let Some(raw_guids) = term
+            .value
+            .strip_prefix("guid:")
+            .or_else(|| term.value.strip_prefix("GUID:"))
+        {
+            let raw_guids = raw_guids.trim();
+            if raw_guids.is_empty() {
+                diagnostics
+                    .filter_notes
+                    .push("empty guid filter ignored".to_string());
+            } else {
+                let mut added = false;
+                for part in raw_guids.split(',') {
+                    let trimmed = part.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let normalized = trimmed.to_ascii_lowercase();
+                    if !is_hex_guid(&normalized) {
+                        diagnostics
+                            .filter_notes
+                            .push(format!("invalid guid filter: {trimmed}"));
+                    }
+                    if !guid_filters.contains(&normalized) {
+                        guid_filters.push(normalized);
+                    }
+                    added = true;
+                }
+                if !added {
+                    diagnostics
+                        .filter_notes
+                        .push("empty guid filter ignored".to_string());
+                }
+            }
+            continue;
+        }
 
         if term.quoted {
             free_tokens.push(format!("\"{}\"", term.value));
@@ -313,11 +364,16 @@ fn parse_query_with_diagnostic(input: &str) -> (QuerySpec, SearchDiagnostic) {
         free_text: free_tokens.join(" ").trim().to_string(),
         type_filter,
         path_prefix,
+        guid_filters,
         tokens: highlight_tokens,
         terms,
         diagnostics: diagnostics.clone(),
     };
     (spec, diagnostics)
+}
+
+fn is_hex_guid(value: &str) -> bool {
+    value.len() == 32 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 pub fn parse_query(input: &str) -> QuerySpec {
@@ -364,8 +420,60 @@ mod tests {
 
     #[test]
     fn policy_reports_empty_filters() {
-        let prepared = SearchPolicy::default().prepare("type: in:");
-        assert!(prepared.diagnostics.filter_notes.len() >= 2);
+        let prepared = SearchPolicy::default().prepare("type: in: guid:");
+        assert!(prepared.diagnostics.filter_notes.len() >= 3);
+    }
+
+    #[test]
+    fn parse_query_handles_guid_filters_and_exact_guid_ranking() {
+        let g1 = "0123456789ABCDEF0123456789ABCDEF";
+        let g2 = "fedcba9876543210fedcba9876543210";
+        let query = parse_query(&format!("guid:{g1},{g2} guid:bad"));
+        assert_eq!(
+            query.guid_filters,
+            vec![g1.to_ascii_lowercase(), g2.to_owned(), "bad".to_owned()]
+        );
+        assert!(query.free_text.is_empty());
+        assert!(
+            query
+                .diagnostics
+                .filter_notes
+                .iter()
+                .any(|note| note.contains("invalid guid filter: bad"))
+        );
+
+        let policy = SearchPolicy::default();
+        let prepared = policy.prepare(g2);
+        let execution = policy.execute(
+            &prepared,
+            &[
+                CandidateFacts {
+                    stable_id: "guid:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+                    path: "Assets/Scene.unity".to_string(),
+                    name: "Scene".to_string(),
+                    kind: "Scene".to_string(),
+                    symbols: Vec::new(),
+                    content: String::new(),
+                    field_boost: 1.0,
+                    stage: 0,
+                    bm25: 5.0,
+                },
+                CandidateFacts {
+                    stable_id: format!("guid:{g2}"),
+                    path: "Assets/Bgm.mp3".to_string(),
+                    name: "Bgm".to_string(),
+                    kind: "Audio".to_string(),
+                    symbols: Vec::new(),
+                    content: String::new(),
+                    field_boost: 10.0,
+                    stage: 0,
+                    bm25: 1.0,
+                },
+            ],
+        );
+        assert_eq!(execution.scores[0].match_kind, MatchKind::None);
+        assert_eq!(execution.scores[1].match_kind, MatchKind::Exact);
+        assert_eq!(execution.scores[1].fuzzy_score, i64::MAX);
     }
 
     #[test]
